@@ -12,7 +12,7 @@
   "scripts": {
     "build": "tsc",
     "prepack": "npm run build",
-    "lint": "eslint \"src/**/*.ts\"",
+    "lint": "ESLINT_USE_FLAT_CONFIG=false eslint src --ext .ts",
     "format": "prettier --write \"src/**/*.ts\"",
     "test": "jest --coverage"
   },
