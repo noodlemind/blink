@@ -1,0 +1,22 @@
+{
+  "name": "@clype/blink",
+  "version": "0.0.0",
+  "description": "blink command line interface",
+  "type": "module",
+  "bin": "bin/run",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "files": ["lib"],
+  "scripts": {
+    "build": "tsc",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@oclif/core": "^3.29.1",
+    "tslib": "^2.6.2"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "ts-node": "^10.9.2"
+  }
+}

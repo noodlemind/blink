@@ -1,0 +1,10 @@
+#!/usr/bin/env node
+const fs = require('fs');
+const path = require('path');
+const tsconfig = path.join(__dirname, '../tsconfig.json');
+const dev = fs.existsSync(tsconfig);
+if (dev) {
+  require('ts-node').register({project: tsconfig});
+}
+const main = dev ? '../src' : '../lib';
+require(main).run().catch(require('@oclif/core/handle'));
