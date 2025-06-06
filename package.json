@@ -12,7 +12,7 @@
   "scripts": {
     "build": "tsc",
     "prepack": "npm run build",
-    "lint": "ESLINT_USE_FLAT_CONFIG=false eslint src --ext .ts",
+    "lint": "cross-env ESLINT_USE_FLAT_CONFIG=false eslint src --ext .ts",
     "format": "prettier --write \"src/**/*.ts\"",
     "test": "jest --coverage"
   },
@@ -24,6 +24,7 @@
     "@types/jest": "^29.5.14",
     "@typescript-eslint/eslint-plugin": "^8.33.1",
     "@typescript-eslint/parser": "^8.33.1",
+    "cross-env": "^7.0.3",
     "eslint": "^9.28.0",
     "eslint-config-airbnb-base": "^15.0.0",
     "eslint-config-prettier": "^10.1.5",
