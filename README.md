@@ -121,7 +121,7 @@ Blink is a keyboard‑first, text‑only CLI that lets you capture ideas in a bl
 
 ### 11.1 Bootstrap & Tooling
 
-**Feature F‑0: Project Scaffold**
+**Feature F‑0: Project Scaffold ✔**
 
 | Task‑ID   | Description                                                         | Deliverables                                               |
 | --------- | ------------------------------------------------------------------- | ---------------------------------------------------------- |
