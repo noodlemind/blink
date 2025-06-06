@@ -1,6 +1,6 @@
 import * as os from 'os';
 import * as path from 'path';
-import ConfigService from './config';
+import ConfigService from './config.js';
 
 export class PathService {
   private static instanceRef: PathService;
