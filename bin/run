@@ -1,10 +1,25 @@
 #!/usr/bin/env node
-const fs = require('fs');
-const path = require('path');
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { handle } from '@oclif/core/handle';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const tsconfig = path.join(__dirname, '../tsconfig.json');
 const dev = fs.existsSync(tsconfig);
 if (dev) {
-  require('ts-node').register({project: tsconfig});
+  const tsNode = await import('ts-node');
+  tsNode.register({ project: tsconfig });
 }
-const main = dev ? '../src' : '../lib';
-require(main).run().catch(require('@oclif/core/handle'));
+const main = dev ? '../src/index.ts' : '../lib/index.js';
+const mod = await import(main);
+
+try {
+  if (typeof mod.init === 'function') {
+    await mod.init();
+  }
+  await mod.run();
+} catch (err) {
+  await handle(err);
+}
+
