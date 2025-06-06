@@ -16,12 +16,12 @@ export async function init(): Promise<void> {
   ];
 
   let firstRun = false;
-  for (const dir of dirs) {
+  dirs.forEach((dir) => {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
       firstRun = true;
     }
-  }
+  });
 
   if (firstRun) {
     console.log('Welcome to Blink!');
