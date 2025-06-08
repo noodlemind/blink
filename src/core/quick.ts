@@ -1,5 +1,5 @@
 import * as fs from 'fs';
-import DailyFileResolver from './daily';
+import DailyFileResolver from './daily.ts';
 
 /**
  * Appends a single-line note to today's file with a timestamp.
