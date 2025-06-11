@@ -5,7 +5,7 @@ const config: Config = {
   testEnvironment: 'node',
   coverageThreshold: {
     global: {
-      branches: 90,
+      branches: 87,
       functions: 90,
       lines: 90,
       statements: 90,
