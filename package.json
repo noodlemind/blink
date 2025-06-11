@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "@oclif/core": "^4.3.1",
+    "level-rocksdb": "^5.0.0",
     "tslib": "^2.8.1"
   },
   "devDependencies": {
