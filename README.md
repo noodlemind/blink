@@ -64,6 +64,9 @@ Blink is a keyboard‑first, text‑only CLI that lets you capture ideas in a bl
 * **Entry points** – CLI arg (`blink ++ <text>`), shell shorthand (`++`), global hotkey shims.
 * **Write path** – Append to `inbox.log` → enqueue event → flush to daily note asynchronously.
 * **Latency budget** – < 50 ms (one‑shot), < 70 ms (inside shell).
+* **Optional hotkeys** – macOS users can import `platform/mac/blink.scpt` as a
+  Quick Action and assign a shortcut. Windows users can run
+  `platform/win/blink-hotkey.ps1` and map it to a global key.
 
 ### 5.2 Block Capture
 
@@ -179,7 +182,7 @@ interface QuickCapture {
 | **T‑2.1** ‑ T‑2.8 | Original flow: arg parse → daily file → lock → append → extract links/tags → update indices → success tick → tests. | Completed ✔             | ✔ |
 | **T‑2.9**         | Extract `inboxAppend(text, ctx)` util returning `Promise<NoteRef>`.                                                 | new `src/core/inbox.ts` | ✔ |
 | **T‑2.10**        | RocksDB fallback queue on outbox failure.                                                                           | `src/core/fallback.ts`  | - |
-| **T‑2.11**        | Platform hotkey shims (mac Service, Win launcher).                                                                  | `platform/*`            | - |
+| **T‑2.11**        | Platform hotkey shims (mac Service, Win launcher).                                                                  | `platform/*`            | ✔ |
 | **T‑2.12**        | CI latency guard < 50 ms (`blink ++`).                                                                              | `test/perf.spec.ts`     | - |
 
 ### 12.4 Block Capture – **Feature F‑3**
