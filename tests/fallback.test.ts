@@ -19,7 +19,11 @@ describe('FallbackQueue', () => {
     delete (FallbackQueue as any).instanceRef;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // Close database connection if it exists
+    if ((FallbackQueue as any).instanceRef) {
+      await FallbackQueue.instance.close();
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
     delete process.env.BLINK_HOME;
   });
@@ -64,7 +68,19 @@ describe('FallbackQueue', () => {
     await FallbackQueue.instance.enqueue(entry);
     const count = await FallbackQueue.instance.flush(async () => {});
     expect(count).toBe(1);
+    await FallbackQueue.instance.close();
     fs.rmSync(home, { recursive: true, force: true });
     (os.homedir as jest.Mock).mockRestore();
+  });
+
+  it('validates note text is not empty', async () => {
+    const entry: QuickCapture = {
+      id: '1',
+      ts: new Date().toISOString(),
+      text: '',
+      layer: 'user',
+    };
+    
+    await expect(FallbackQueue.instance.enqueue(entry)).rejects.toThrow('Note text cannot be empty');
   });
 });
