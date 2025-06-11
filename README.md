@@ -1,45 +1,49 @@
-# Blink – Ambient CLI Note‑Taking Tool
+# Blink – Ambient CLI Note‑Taking Tool (v0.10)
 
-## 1. Product Overview
+## 1 · Product Overview
 
-Blink is a keyboard‑first, text‑only CLI that lets you capture ideas in a blink, organise them with backlinks & tags, and keep everything in plain‑text Markdown files on your local drive.  It is deliberately offline‑first and minimal, yet extensible through a future plugin system (voice, AI, sync).
-
----
-
-## 2. Design Principles
-
-1. **Instant Utility** – one command, idea captured.
-2. **Invisible Complexity** – defaults are sane; power lies behind simple flags.
-3. **Quiet Aesthetics** (Ive) – terse output, soft colours, no banners.
-4. **Less, but Better** (Rams) – every feature must remove friction, not add options.
-5. **Future‑Proof Plain Text** – Markdown + ISO filenames = readable in 20 years.
+Blink is a keyboard‑first, text‑only CLI that lets you capture ideas in a blink, organise them with backlinks & tags, and keep everything in plain‑text Markdown files on your local drive. It is deliberately offline‑first and minimal, yet extensible through a plugin system (voice, AI, sync, visual‑graph). fileciteturn0file0
 
 ---
 
-## 3. Core Functionality (v1)
+## 2 · Design Principles
 
-| Area                   | Behaviour                                               | Commands                           |
-| ---------------------- | ------------------------------------------------------- | ---------------------------------- |
-| **Quick Capture**      | Single‑line append straight to today’s note.            | `blink <text…>`                    |
-| **Block Capture**      | Multiline via `$EDITOR` or heredoc.                     | `blink block`                      |
-| **Session Capture**    | Buffered meeting/session notes (`start /end`).          | `blink meet start`, `/end`         |
-| **Templates**          | Markdown templates with `{{placeholders}}`.             | `blink template use <name>`        |
-| **Backlinks & Tags**   | Auto‑extract `[[links]]` & `#tags`, store JSON indices. | *internal*                         |
-| **Search**             | Regex / fuzzy search in active notebook.                | `blink search <query>`             |
-| **Archive / Notebook** | Move old notes to an archive folder.                    | `blink archive`, `blink notebooks` |
-| **Recovery**           | Unfinished session buffers offered for resume.          | auto on launch                     |
-| **Concurrency Lock**   | Atomic append across windows.                           | *internal*                         |
-| **Help & Docs**        | Conversational `--help` with examples.                  | `blink --help`                     |
+|  #  |  Principle                                                                               |  Practical Test                          |
+| --- | ---------------------------------------------------------------------------------------- | ---------------------------------------- |
+|  1  | **Instant Utility** – one command, idea captured.                                        | `blink ++ "idea"` completes < 50 ms.     |
+|  2  | **Invisible Complexity** – sane defaults; power behind simple flags *or* optional shell. | `blink --help` fits one screen.          |
+|  3  | **Quiet Aesthetics** *(Ive)* – terse output, soft colours, no banners.                   | Success = `✔`, error = single red line.  |
+|  4  | **Less, but Better** *(Rams)* – each feature eliminates friction, never piles options.   | New sub‑command must shorten a workflow. |
+|  5  | **Future‑Proof Plain Text** – Markdown + ISO filenames survive decades.                  | Open a note with `cat`; still readable.  |
 
 ---
 
-## 4. File Layout
+## 3 · Core Functionality (v1)
+
+| Area                    | Behaviour                                          | Commands                       |
+| ----------------------- | -------------------------------------------------- | ------------------------------ |
+| **Quick Capture**       | Single‑line append to today’s note.                | `blink <text…>` / `blink ++`   |
+| **Interactive Shell**   | Optional REPL with `/commands` and `++` shorthand. | `blink shell` or plain `blink` |
+| **Block Capture**       | Multiline via `$EDITOR` or piped stdin.            | `blink block`                  |
+| **Session Capture**     | Buffered meeting notes (`start /end`).             | `blink meet start`, `/end`     |
+| **Templates**           | Handlebars Markdown templates.                     | `blink template …`             |
+| **Backlinks & Tags**    | Auto‑extract, update JSON index.                   | *internal*                     |
+| **Search**              | Regex / fuzzy search within active notebook.       | `blink search <q>`             |
+| **Plot / Graph Export** | Stats to plot‑cli → ASCII/SVG/live graphs.         | `blink plot <type>`            |
+| **Archive / Notebook**  | Rotate or switch notebooks.                        | `blink archive`, `blink use`   |
+| **Recovery**            | Resume unfinished buffers on launch.               | *startup*                      |
+| **Concurrency Lock**    | Atomic append across windows.                      | *internal*                     |
+| **Help & Docs**         | Narrative help, `/help` in shell.                  | `blink --help`                 |
+
+---
+
+## 4 · File Layout
 
 ```text
 ~/blink/
 ├── notebooks/
 │   ├── active/            # default context
-│   │   ├── 2025-06-05.md
+│   │   ├── 2025-06-11.md
 │   │   ├── backlinks.json
 │   │   └── tags.json
 │   └── 2024/              # archived notebook
@@ -53,210 +57,258 @@ Blink is a keyboard‑first, text‑only CLI that lets you capture ideas in a bl
 
 ---
 
-## 5. Capture Modes
+## 5 · Capture Modes
 
-### 5.1 Quick
+### 5.1 Universal Quick Capture ("++")
 
-* Alias: **default** – any free‑text argument becomes a quick note.
-* Output: `✓ added to 2025-06-05.md`.
+* **Entry points** – CLI arg (`blink ++ <text>`), shell shorthand (`++`), global hotkey shims.
+* **Write path** – Append to `inbox.log` → enqueue event → flush to daily note asynchronously.
+* **Latency budget** – < 50 ms (one‑shot), < 70 ms (inside shell).
 
-### 5.2 Block
+### 5.2 Block Capture
 
-* Opens editor defined by `$EDITOR`; on save, content is appended.
-* Extract links & tags post‑save.
+* Launches `$EDITOR` when stdin is TTY; otherwise reads piped stdin.
+* Upon save, content is parsed for links & tags, then appended atomically.
 
-### 5.3 Session
+### 5.3 Session / Meeting
 
-* Commands: `blink meet start <title>` → raw mode buffer.
-* Slash helpers inside buffer: `/todo`, `/tag`, `/link`, `/end`, `/cancel`.
-* On `/end`, header `### 📝 <title> (10:02–10:55)` inserted above body.
-
----
-
-## 6. Templates
-
-* Stored as Markdown with Handlebars placeholders.
-* Required placeholder: `{{title}}`; all others optional.
-* CLI prompts for missing fields with **inquirer**.
-* User may create new template: `blink template new <name>`.
+* `blink meet start <title>` opens raw‑mode buffer; slash helpers `/todo`, `/tag`, `/link`, `/end`, `/cancel`.
+* Header `### 📝 <title> (start–end)` inserted on `/end`.
 
 ---
 
-## 7. Index Strategy
+## 6 · Interactive Shell
 
-* `Index` interface abstracts storage.
-* **Default** implementation: JSON flushed at shutdown.
-* Future flag `--index sqlite` can drop in without API change.
-
----
-
-## 8. Archive Rotation
-
-* `blink archive --before <date>` moves matching notes & indices to `notebooks/<slug>/`.
-* `blink use <slug>` switches active notebook.
-
----
-
-## 9. CLI Aesthetics
-
-* 80‑col soft grey headings, unicode bullets.
-* Only one‑line success ticks; verbose behind `-v`.
-* Errors wrapped: `✗ could not acquire file lock (is another blink writing?)`.
+| Aspect             | Detail                                                                                   |
+| ------------------ | ---------------------------------------------------------------------------------------- |
+| **Invocation**     | `blink shell` or bare `blink` (no args).                                                 |
+| **Prompt**         | `blink ▸ `                                                                               |
+| **Shorthands**     | `++` quick‑capture; `/search`, `/plan`, `/meet`, `/quit`.                                |
+| **History**        | Readline history saved to `~/.blink/history`.                                            |
+| **Tab‑completion** | Disabled until first `<TAB>` to keep first keystroke immediate; then cycles `/commands`. |
+| **Performance**    | Startup < 300 ms; in‑shell `++` < 70 ms.                                                 |
+| **Exit**           | `/quit`, `Ctrl‑D`.                                                                       |
 
 ---
 
-## 10. Future Extensions (v2+)
+## 7 · Plot Integration
 
-* Voice pipe (`blink voice | blink`) – plugin.
-* AI summariser (`blink summary <note>`) – plugin.
-* Graph view export via `mermaid-cli`.
+| Graph Type                                                                                | Purpose                            | Command                         |
+| ----------------------------------------------------------------------------------------- | ---------------------------------- | ------------------------------- |
+| `activity‑timeline`                                                                       | Sparkline of daily note counts.    | `blink plot activity-timeline`  |
+| `tag‑constellations`                                                                      | Tag co‑occurrence network.         | `blink plot tag-constellations` |
+| `project‑radar`                                                                           | Open tasks per project vs time.    | `blink plot project-radar`      |
+| `knowledge‑diff`                                                                          | Histogram of added/modified notes. | `blink plot knowledge-diff`     |
+| *Default renderer* = inline ASCII; `--svg` writes SVG; `--live` streams via plot‑cli TUI. |                                    |                                 |
 
 ---
 
-## 11. Task Breakdown – Implementation‑Ready
+## 8 · Index Strategy & Data Pipeline
 
-*(Each task includes explicit file paths, function signatures, and test expectations so that an autonomous agent like OpenAI Codex can code & verify the work without additional guidance.)*
+* **Schema v1**
 
-> **Folder convention**: `src/` for runtime, `test/` for Jest specs, `bin/run` is oclif bootstrap.  All TypeScript files use ES modules.
+```ts
+interface QuickCapture {
+  id: ULID;
+  ts: ISODateString;
+  text: string;
+  context?: {
+    cwd?: string;
+    git?: string;
+    window?: string;
+  };
+  layer: 'session' | 'project' | 'user';
+}
+```
 
-### 11.1 Bootstrap & Tooling
+* **Fallback queue** – RocksDB ring buffer beside `inbox.log`; drained via `blink --flush`.
+* **JSON indices** – `backlinks.json`, `tags.json` updated on every write; atomic temp+rename.
 
-**Feature F‑0: Project Scaffold ✔**
+---
+
+## 9 · Archive Rotation
+
+* `blink archive --before <YYYY‑MM‑DD>` moves matching notes & indices to `notebooks/<slug>/`.
+* `blink use <slug>` switches active notebook via `config.json`.
+
+---
+
+## 10 · CLI Aesthetics
+
+* 80‑column layout; headings in soft grey; unicode bullets.
+* Success = solitary `✔`; errors = single red line; stack traces only behind `-v`.
+* SVG graphs follow 4‑pt baseline grid; ASCII graphs respect terminal theme.
+
+---
+
+## 11 · Future Extensions (v2+)
+
+* Voice capture pipe: `blink voice | blink`.
+* AI summariser: `blink summary <note>`.
+* Real‑time collaborative notebook sync.
+
+---
+
+## 12 · Task Breakdown – Implementation‑Ready
+
+> *All tasks include explicit file paths, function signatures, and test expectations so an autonomous agent (e.g., OpenAI Codex) can implement and verify without extra guidance.*
+>
+> **Folder convention**: `src/` runtime · `test/` Jest specs · `bin/run` oclif bootstrap · TypeScript ESM.
+
+### 12.1 Bootstrap & Tooling – **Feature F‑0 (✔)**
 
 | Task‑ID   | Description                                                         | Deliverables                                               |
 | --------- | ------------------------------------------------------------------- | ---------------------------------------------------------- |
 | **T‑0.1** | Initialise oclif TS project `@clype/blink`.                         | `package.json`, `tsconfig.json`, `bin/run`, `src/index.ts` |
-| **T‑0.2** | Configure ESLint + Prettier with Airbnb base.                       | `.eslintrc.cjs`, `.prettierrc`                             |
-| **T‑0.3** | Add Jest w/ ts‑jest + 100 % coverage gate.                          | `jest.config.ts`, GitHub Action fails if `<90 %`           |
+| **T‑0.2** | Configure ESLint + Prettier (Airbnb).                               | `.eslintrc.cjs`, `.prettierrc`                             |
+| **T‑0.3** | Add Jest w/ ts‑jest; CI fails < 90 % coverage.                      | `jest.config.ts`, GitHub Action                            |
 | **T‑0.4** | GitHub Actions matrix: ubuntu‑latest, macos‑latest, windows‑latest. | `.github/workflows/ci.yml`                                 |
 
-### 11.2 Runtime Foundation
+### 12.2 Runtime Foundation – **Feature F‑1 (✔)**
 
-**Feature F‑1: Config & Paths**
+| Task‑ID   | Description                                                      | Tests                   |
+| --------- | ---------------------------------------------------------------- | ----------------------- |
+| **T‑1.1** | `ConfigService` loads `~/blink/config.json` or returns defaults. | Mock FS → defaults path |
+| **T‑1.2** | `PathService` resolves notebook dirs (`active/`, `archive/…`).   | Cross‑OS unit           |
+| **T‑1.3** | `init()` bootstrap creates folder tree on first run.             | tmp‑dir integration     |
 
-| Task‑ID   | Description                                                                  | Implementation hints                                | Tests                                                             |
-| --------- | ---------------------------------------------------------------------------- | --------------------------------------------------- | ----------------------------------------------------------------- |
-| **T‑1.1** | `ConfigService` (singleton) loads `~/blink/config.json` or returns defaults. | `src/core/config.ts` export `interface UserConfig`. | Mock FS → missing file returns defaults.                          |
-| **T‑1.2** | `PathService` resolves notebook dirs (`active/`, `archive/…`).               | `src/core/paths.ts`                                 | Unit: paths join correctly per OS.                                |
-| **T‑1.3** | `init()` bootstrap creates folder tree on first run.                         | Called from `bin/run` pre‑hook.                     | Integration: run in tmp dir ⇒ folders exist, banner printed once. |
+### 12.3 Quick Capture – **Feature F‑2**
 
-### 11.3 Capture Modes
+| Task‑ID           | Steps                                                                                                               | Notes                   |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------- | ----------------------- |
+| **T‑2.1** ‑ T‑2.8 | Original flow: arg parse → daily file → lock → append → extract links/tags → update indices → success tick → tests. | Completed ✔             |
+| **T‑2.9**         | Extract `inboxAppend(text, ctx)` util returning `Promise<NoteRef>`.                                                 | new `src/core/inbox.ts` |
+| **T‑2.10**        | RocksDB fallback queue on outbox failure.                                                                           | `src/core/fallback.ts`  |
+| **T‑2.11**        | Platform hotkey shims (mac Service, Win launcher).                                                                  | `platform/*`            |
+| **T‑2.12**        | CI latency guard < 50 ms (`blink ++`).                                                                              | `test/perf.spec.ts`     |
 
-**Feature F‑2: Quick Capture**
+### 12.4 Block Capture – **Feature F‑3**
 
-| Task‑ID   | Steps                                                                                                    | Code outline                                           |
-| --------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| **T‑2.1** | CLI arg parser maps free‑text into `noteBody: string`.                                                   | Commander parse in `src/commands/quick.ts`             |
-| **T‑2.2** | `DailyFileResolver.today(): string` returns `YYYY-MM-DD.md` path (create if absent with `# 2025-06-05`). | `src/core/daily.ts`                                    |
-| **T‑2.3** | Acquire append lock via `proper-lockfile`.                                                               | `withFileLock(file, fn)` helper.                       |
-| **T‑2.4** | Append timestamped line `HH:mm text`.                                                                    | Use `Date.toLocaleTimeString('en-US',{hour12:false})`. |
-| **T‑2.5** | Invoke `LinkTagExtractor.extract(body)` → returns `{links,tags}`.                                        | `src/core/extract.ts`                                  |
-| **T‑2.6** | Update `backlinks.json`, `tags.json` via `IndexJSON`.                                                    | `src/index/json.ts`                                    |
-| **T‑2.7** | Print "✓ note added to …"                                                                                | grey colour via `chalk`                                |
-| **T‑2.8** | **Tests**:                                                                                               |                                                        |
+| Task‑ID   | Description                                               |
+| --------- | --------------------------------------------------------- |
+| **T‑3.1** | If stdin TTY → open `$EDITOR`; else read piped stdin.     |
+| **T‑3.2** | On save, reuse F‑2 pipeline for multiline body.           |
+| **T‑3.3** | Tests: editor mocked, heredoc pipe, newline preservation. |
 
-1. Append creates file if absent.
-2. `[[Foo]]` produces backlink entry.
-3. Lock prevents race (simulate with two async writes). |
+### 12.5 Session / Meeting – **Feature F‑4**
 
-**Feature F‑3: Block Capture**
-
-| Task‑ID   | Steps                                                                     |
+| Task‑ID   | Description                                                               |
 | --------- | ------------------------------------------------------------------------- |
-| **T‑3.1** | If stdin is a TTY → launch `$EDITOR` on temp file; else read piped stdin. |
-| **T‑3.2** | On save, repeat T‑2.3 → T‑2.7 for multiline body.                         |
-| **T‑3.3** | Tests: editor mocked; heredoc pipe captured; ensure newlines preserved.   |
+| **T‑4.1** | `blink meet start <title>` creates in‑mem `SessionContext`.               |
+| **T‑4.2** | Raw‑mode readline; recognise `/end`, `/cancel`, `/todo`, `/tag`, `/link`. |
+| **T‑4.3** | On `/end`, compute header and write via F‑2 flow.                         |
+| **T‑4.4** | Crash recovery → `.buf` file; prompt on next launch.                      |
+| **T‑4.5** | Tests: happy path, cancel, crash recovery.                                |
 
-**Feature F‑4: Session / Meeting**
+### 12.6 Templates – **Feature F‑5**
 
-| Task‑ID   | Steps                                                                                            |
-| --------- | ------------------------------------------------------------------------------------------------ |
-| **T‑4.1** | `blink meet start <title>` creates in‑mem buffer `SessionContext` (stored in process singleton). |
-| **T‑4.2** | Raw‑mode readline loop; recognise `/end`, `/cancel`, `/todo`, `/tag`, `/link`.                   |
-| **T‑4.3** | On `/end`, compute header with start/end timestamps, write block via T‑2 flow.                   |
-| **T‑4.4** | On unexpected exit, write `.buf` file in `recovery/`; next launch prompt.                        |
-| **T‑4.5** | Tests: happy path write, cancel, crash recovery (simulate `process.kill`).                       |
+| Task‑ID   | Detail                                                                               |
+| --------- | ------------------------------------------------------------------------------------ |
+| **T‑5.1** | `TemplateService.loadAll()` reads `.md` templates.                                   |
+| **T‑5.2** | `blink template list` shows names & description.                                     |
+| **T‑5.3** | `blink template use <name> [args]` prompts via **inquirer**, renders via Handlebars. |
+| **T‑5.4** | `blink template new <name>` copies stub and opens editor.                            |
+| **T‑5.5** | Tests: placeholder injection, interactive mock, error cases.                         |
 
-### 11.4 Templates
+### 12.7 Indexing – **Feature F‑6**
 
-| Task‑ID   | Detail                                                                                                               |
-| --------- | -------------------------------------------------------------------------------------------------------------------- |
-| **T‑5.1** | `TemplateService.loadAll()` reads `.md` files in `templates/` + user folder.                                         |
-| **T‑5.2** | `blink template list` prints names & description (first comment line).                                               |
-| **T‑5.3** | `blink template use <name> [args]` collects missing placeholders with **inquirer**, renders via Handlebars, appends. |
-| **T‑5.4** | `blink template new <name>` copies `template.stub.md` and opens `$EDITOR`.                                           |
-| **T‑5.5** | Tests: placeholder injection, interactive mock, unknown template error.                                              |
+| Task‑ID   | Detail                                                    |
+| --------- | --------------------------------------------------------- |
+| **T‑6.1** | Implement `JsonIndex` with `addLink`, `addTag`, `query*`. |
+| **T‑6.2** | Writes atomic (temp + rename).                            |
+| **T‑6.3** | Tests: backlink round‑trip, tag queries, auto‑repair.     |
 
-### 11.5 Indexing
+### 12.8 Search – **Feature F‑7**
 
-| Task‑ID   | Detail                                                                                |
-| --------- | ------------------------------------------------------------------------------------- |
-| **T‑6.1** | Implement `JsonIndex` with contract `addLink(src,dst)`, `addTag(note,tag)`, `query…`. |
-| **T‑6.2** | File writes are atomic (temp + rename).                                               |
-| **T‑6.3** | Tests: backlink round‑trip, tag queries, corrupted json auto‑repair.                  |
+| Task‑ID   | Detail                                                             |
+| --------- | ------------------------------------------------------------------ |
+| **T‑7.1** | `blink search <query>` uses `ripgrep` if available else JS stream. |
+| **T‑7.2** | Flags: `--date`, `--tag`, `--regex`, `--json`.                     |
+| **T‑7.3** | Tests: date filter, tag filter, fallback path.                     |
 
-### 11.6 Search
+### 12.9 Archive / Notebook Rotation – **Feature F‑8**
 
-| Task‑ID   | Detail                                                                |
-| --------- | --------------------------------------------------------------------- |
-| **T‑7.1** | `blink search <query>` uses `ripgrep` if present else JS stream scan. |
-| **T‑7.2** | Flags: `--date`, `--tag`, `--regex`, `--json`.                        |
-| **T‑7.3** | Tests: date filter, tag filter, stream fallback path.                 |
+| Task‑ID   | Detail                                                               |
+| --------- | -------------------------------------------------------------------- |
+| **T‑8.1** | `blink archive --before <date> --name <slug>` moves files & indices. |
+| **T‑8.2** | `blink notebooks` lists notebooks with counts, last modified.        |
+| **T‑8.3** | `blink use <slug>` updates config & env var.                         |
+| **T‑8.4** | Tests: dry‑run, force overwrite, config persistence.                 |
 
-### 11.7 Archive / Notebook Rotation
+### 12.10 Concurrency & Recovery – **Feature F‑9**
 
-| Task‑ID   | Detail                                                                                |
-| --------- | ------------------------------------------------------------------------------------- |
-| **T‑8.1** | `blink archive --before <date> --name <slug>` moves note files + indices inside lock. |
-| **T‑8.2** | `blink notebooks` lists folders with note counts, last modified.                      |
-| **T‑8.3** | `blink use <slug>` updates config and env var `BLINK_NOTEBOOK=<slug>`.                |
-| **T‑8.4** | Tests: dry‑run, force overwrite, config persistence.                                  |
+| Task‑ID   | Detail                                                     |
+| --------- | ---------------------------------------------------------- |
+| **T‑9.1** | `withFileLock` wrapper (UNIX flock + Win32 mutex).         |
+| **T‑9.2** | Integration: two procs writing concurrently; assert order. |
+| **T‑9.3** | Startup recovery scanner for stale `.buf` files.           |
 
-### 11.8 Concurrency & Recovery
+### 12.11 Help, UX, Aesthetics – **Feature F‑10**
 
-| Task‑ID   | Detail                                                                                                    |
-| --------- | --------------------------------------------------------------------------------------------------------- |
-| **T‑9.1** | `withFileLock` wrapper (UNIX flock + Win32 mutex).                                                        |
-| **T‑9.2** | Unit test: spawn two child procs concurrently writing 10 lines each; assert interleaving order preserved. |
-| **T‑9.3** | Recovery scanner on startup detects `.buf` files >TTL, prompts user.                                      |
+| Task‑ID    | Detail                                             |
+| ---------- | -------------------------------------------------- |
+| **T‑10.1** | Narrative‑first `--help` rewrite.                  |
+| **T‑10.2** | `ErrorHandler`: single‑line errors, stack on `-v`. |
+| **T‑10.3** | Success tick & colour utilities in `src/ui/`.      |
+| **T‑10.4** | Snapshot tests for help output.                    |
 
-### 11.9 Help, UX, Aesthetics
+### 12.12 Distribution – **Feature F‑11**
 
-| Task‑ID    | Detail                                                               |
-| ---------- | -------------------------------------------------------------------- |
-| **T‑10.1** | Rewrite auto‑generated help to narrative examples first.             |
-| **T‑10.2** | `ErrorHandler` wrapper: prints single‑line msg; `-v` includes stack. |
-| **T‑10.3** | Success tick & colour utilities in `src/ui/`.                        |
-| **T‑10.4** | Snapshot tests for help output.                                      |
+| Task‑ID    | Detail                                                   |
+| ---------- | -------------------------------------------------------- |
+| **T‑11.1** | GitHub Action: `npm version` + `npm publish` on tag.     |
+| **T‑11.2** | `goreleaser.yaml` produces single‑binary + Homebrew tap. |
 
-### 11.10 Distribution
+### 12.13 Interactive Shell – **Feature F‑12**
 
-| Task‑ID    | Detail                                                                        |
-| ---------- | ----------------------------------------------------------------------------- |
-| **T‑11.1** | `npm version` + `npm publish` GitHub Action on tagged commit.                 |
-| **T‑11.2** | `goreleaser.yaml` builds pkg single‑binary for macOS/Linux/Win, Homebrew tap. |
+| Task‑ID    | Description                                        |
+| ---------- | -------------------------------------------------- |
+| **T‑12.1** | `shell` entry in `bin/run`; fallback when no args. |
+| **T‑12.2** | Command router for `/search`, `/help`, `/quit`.    |
+| **T‑12.3** | Persist readline history (`~/.blink/history`).     |
+| **T‑12.4** | Tab‑completion for `/commands`.                    |
+| **T‑12.5** | CI perf: shell startup < 300 ms.                   |
+
+### 12.14 Plot‑CLI Integration – **Feature F‑13**
+
+| Task‑ID    | Description                                     |
+| ---------- | ----------------------------------------------- |
+| **T‑13.1** | `PlotService` converts stats → plot‑cli JSON.   |
+| **T‑13.2** | `blink plot <type>` command with ASCII default. |
+| **T‑13.3** | Flags `--svg`, `--live` proxy to plot‑cli.      |
+| **T‑13.4** | Docs with sample graphs & asciicast.            |
+
+### 12.15 Latency Benchmark – **Feature F‑14**
+
+| Task‑ID    | Description                                                                |
+| ---------- | -------------------------------------------------------------------------- |
+| **T‑14.1** | `benchmark.ts` runs 100× capture, asserts P95 < 50 ms (CI fail otherwise). |
 
 ---
 
-## 12. Acceptance Criteria
+## 13 · Acceptance Criteria · Acceptance Criteria
 
-Blink v1 is considered **complete** only when every point below is satisfied **and verified by CI**:
-
-1. **Cross‑platform parity** – All commands run without error on macOS (Intel+Apple Silicon), Ubuntu LTS, and Windows 10/11 PowerShell.
-2. **Performance** – A single quick‑capture append completes in **< 50 ms** (measured on 2019 MacBook Pro, Node 20, notebook with 10 k notes).
-3. **Reliability** – No unhandled promise rejections; process exits non‑zero on failure with a human‑readable error.
-4. **Data integrity** – Simultaneous writes from two Node processes never corrupt the daily note or JSON indices (tested in **T‑9.2**).
-5. **Coverage** – Jest coverage ≥ 90 % lines & ≥ 85 % branches, enforced in CI.
-6. **Idempotent bootstrap** – Running Blink twice in a clean directory does not duplicate banner messages or recreate files.
-7. **Archival rotation** – `blink archive --before` moves > 5 k files in < 30 s and leaves active notebook functional.
-8. **Help UX** – `blink --help` and each sub‑command `--help` show at least one concrete example.
-9. **No global pollution** – Blink writes only inside `~/blink` (or `BLINK_HOME` override) and spawns no background daemons.
-10. **Clean uninstall** – Deleting `~/blink` and the npm global package leaves no processes or shell‑rc changes.
+1. **Cross‑platform parity** – All commands function on macOS (Intel+Apple Silicon), Ubuntu LTS, Windows 10/11.
+2. **Performance** – Quick‑capture < 50 ms; shell startup < 300 ms; in‑shell capture < 70 ms.
+3. **Reliability** – No unhandled rejections; non‑zero exit on failure with friendly message.
+4. **Data integrity** – Concurrent writes never corrupt notes or indices (tested in **T‑9.2**).
+5. **Coverage** – Jest ≥ 90 % lines / 85 % branches.
+6. **Idempotent bootstrap** – Running Blink twice in a clean dir yields identical state.
+7. **Archival rotation** – `blink archive --before` moves 5 k+ files in < 30 s without regression.
+8. **Help UX** – `blink --help` and every sub‑command `--help` include concrete examples.
+9. **No global pollution** – Blink writes solely inside `~/blink` (or `BLINK_HOME`).
+10. **Clean uninstall** – Removing `~/blink` and npm package leaves zero residue.
 
 ---
 
-## 13. Glossary
+## 14 · Glossary
 
-* **Note** – A block of markdown in a daily file.
-* **Session** – Buffered capture mode (meeting) tied to one terminal process.
-* **Notebook** – A folder under `~/blink/notebooks` containing notes and indices.
+| Term               | Meaning                                                      |
+| ------------------ | ------------------------------------------------------------ |
+| **Note**           | Markdown block inside a daily file.                          |
+| **Quick Capture**  | Instant note entry via `blink ++` or shell `++`.             |
+| **Session**        | Buffered capture mode tied to one terminal instance.         |
+| **Shell**          | Optional REPL invoked with `blink shell` or bare `blink`.    |
+| **Plot**           | Visual graph export powered by plot‑cli.                     |
+| **Fallback Queue** | RocksDB store buffering events until outbox available.       |
+| **Notebook**       | Folder under `~/blink/notebooks` containing notes & indices. |
