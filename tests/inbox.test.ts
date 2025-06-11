@@ -86,31 +86,61 @@ describe('inboxAppend', () => {
   });
 
   it('should handle non-existent file by treating it as empty', async () => {
-    // Mock fs.existsSync to return false for the daily file path
-    const originalExistsSync = fs.existsSync;
-    const existsSyncMock = jest.fn((path: fs.PathLike) => {
-      const pathStr = path.toString();
-      // Return false only for daily files, true for everything else (directories, etc.)
-      if (pathStr.includes('.md') && pathStr.includes('notebooks/active/')) {
-        return false;
-      }
-      return originalExistsSync(path);
-    });
-    
-    jest.spyOn(fs, 'existsSync').mockImplementation(existsSyncMock);
+    // Create a completely fresh environment
+    const isolatedTempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'blink-isolated-'));
+    const originalEnv = process.env.BLINK_HOME;
     
     try {
-      const noteRef = await inboxAppend('First note in non-existent file');
-      expect(noteRef.lineNumber).toBe(1); // First line when file is treated as empty
-      expect(existsSyncMock).toHaveBeenCalled();
+      // Set up isolated environment
+      process.env.BLINK_HOME = isolatedTempDir;
       
-      // Verify the branch was tested
-      const callsToFileCheck = existsSyncMock.mock.calls.some(call => 
-        call[0].toString().includes('.md') && call[0].toString().includes('notebooks/active/')
+      // Clear singleton instances to ensure fresh state
+      delete (require('../src/core/paths').default as any).instanceRef;
+      delete (require('../src/core/config').default as any).instanceRef;
+      
+      // Mock fs.existsSync to return false specifically for the markdown file
+      const originalExistsSync = fs.existsSync;
+      const existsSyncSpy = jest.spyOn(fs, 'existsSync').mockImplementation((path: fs.PathLike) => {
+        const pathStr = path.toString();
+        // Always return false for .md files to test the non-existent file branch
+        if (pathStr.endsWith('.md')) {
+          return false;
+        }
+        // Return true for directories (they need to exist for the test to work)
+        return originalExistsSync(path);
+      });
+      
+      // Also mock readFileSync to never be called since existsSync returns false
+      const readFileSyncSpy = jest.spyOn(fs, 'readFileSync');
+      
+      const noteRef = await inboxAppend('First note in non-existent file');
+      
+      // When file doesn't exist, currentContent should be '', so lineNumber should be 1
+      expect(noteRef.lineNumber).toBe(1);
+      
+      // Verify that existsSync was called for the .md file
+      const mdFileChecks = existsSyncSpy.mock.calls.filter(call => 
+        call[0].toString().endsWith('.md')
       );
-      expect(callsToFileCheck).toBe(true);
+      expect(mdFileChecks.length).toBeGreaterThan(0);
+      
+      // Verify readFileSync was NOT called since file doesn't exist
+      const mdFileReads = readFileSyncSpy.mock.calls.filter(call => 
+        call[0].toString().endsWith('.md')
+      );
+      expect(mdFileReads.length).toBe(0);
+      
     } finally {
       jest.restoreAllMocks();
+      fs.rmSync(isolatedTempDir, { recursive: true, force: true });
+      if (originalEnv) {
+        process.env.BLINK_HOME = originalEnv;
+      } else {
+        delete process.env.BLINK_HOME;
+      }
+      // Reset singletons
+      delete (require('../src/core/paths').default as any).instanceRef;
+      delete (require('../src/core/config').default as any).instanceRef;
     }
   });
 });
