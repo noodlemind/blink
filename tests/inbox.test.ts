@@ -84,4 +84,33 @@ describe('inboxAppend', () => {
     
     expect(noteRef.timestamp).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
   });
+
+  it('should handle non-existent file by treating it as empty', async () => {
+    // Mock fs.existsSync to return false for the daily file path
+    const originalExistsSync = fs.existsSync;
+    const existsSyncMock = jest.fn((path: fs.PathLike) => {
+      const pathStr = path.toString();
+      // Return false only for daily files, true for everything else (directories, etc.)
+      if (pathStr.includes('.md') && pathStr.includes('notebooks/active/')) {
+        return false;
+      }
+      return originalExistsSync(path);
+    });
+    
+    jest.spyOn(fs, 'existsSync').mockImplementation(existsSyncMock);
+    
+    try {
+      const noteRef = await inboxAppend('First note in non-existent file');
+      expect(noteRef.lineNumber).toBe(1); // First line when file is treated as empty
+      expect(existsSyncMock).toHaveBeenCalled();
+      
+      // Verify the branch was tested
+      const callsToFileCheck = existsSyncMock.mock.calls.some(call => 
+        call[0].toString().includes('.md') && call[0].toString().includes('notebooks/active/')
+      );
+      expect(callsToFileCheck).toBe(true);
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
 });

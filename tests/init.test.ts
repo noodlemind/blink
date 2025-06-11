@@ -38,4 +38,23 @@ describe('init integration', () => {
     out = await runInit();
     expect(out).not.toMatch(/Welcome to Blink!/);
   });
+
+  it('uses home directory when BLINK_HOME is not set', async () => {
+    delete process.env.BLINK_HOME;
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'blink-home-'));
+    const blinkDir = path.join(homeDir, 'blink');
+    
+    jest.spyOn(os, 'homedir').mockReturnValue(homeDir);
+    delete (PathService as any).instanceRef;
+    
+    try {
+      await runInit();
+      expect(fs.existsSync(path.join(blinkDir, 'notebooks', 'active'))).toBe(true);
+      expect(fs.existsSync(path.join(blinkDir, 'templates'))).toBe(true);
+      expect(fs.existsSync(path.join(blinkDir, 'recovery'))).toBe(true);
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+      (os.homedir as jest.Mock).mockRestore();
+    }
+  });
 });

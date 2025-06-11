@@ -83,4 +83,45 @@ describe('FallbackQueue', () => {
     
     await expect(FallbackQueue.instance.enqueue(entry)).rejects.toThrow('Note text cannot be empty');
   });
+
+  it('handles non-Error exceptions in quick capture', async () => {
+    const spy = jest
+      .spyOn(inbox, 'inboxAppend')
+      .mockRejectedValueOnce('non-error string');
+
+    const consoleSpy = jest.spyOn(console, 'error').mockImplementation();
+
+    await quickCapture('queued note with string error');
+    
+    expect(consoleSpy).toHaveBeenCalledWith('Failed to append note:', 'non-error string');
+    expect(spy).toHaveBeenCalled();
+
+    consoleSpy.mockRestore();
+  });
+
+  it('enqueues entry with valid text', async () => {
+    const entry: QuickCapture = {
+      id: '1',
+      ts: new Date().toISOString(),
+      text: 'valid note text',
+      layer: 'user',
+    };
+    
+    await expect(FallbackQueue.instance.enqueue(entry)).resolves.toBeUndefined();
+    
+    // Verify it was actually queued
+    const count = await FallbackQueue.instance.flush(async () => {});
+    expect(count).toBe(1);
+  });
+
+  it('validates entry with whitespace text is empty', async () => {
+    const entry: QuickCapture = {
+      id: '1',
+      ts: new Date().toISOString(),
+      text: '   \t\n   ',
+      layer: 'user',
+    };
+    
+    await expect(FallbackQueue.instance.enqueue(entry)).rejects.toThrow('Note text cannot be empty');
+  });
 });
