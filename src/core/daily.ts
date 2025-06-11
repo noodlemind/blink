@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import PathService from './paths.ts';
+import PathService from './paths';
 
 export class DailyFileResolver {
   /**

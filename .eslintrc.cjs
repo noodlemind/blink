@@ -17,6 +17,12 @@ module.exports = {
   rules: {
     'import/prefer-default-export': 'off',
     'import/no-unresolved': 'off',
+    'import/extensions': ['error', 'ignorePackages', {
+      js: 'never',
+      ts: 'never',
+    }],
+    'no-console': 'off',
+    '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
   },
   env: {
     node: true,

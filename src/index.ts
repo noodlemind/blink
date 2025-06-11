@@ -1,4 +1,5 @@
 export { run } from '@oclif/core';
-export * from './core/config.ts';
-export * from './core/paths.ts';
-export * from './core/init.ts';
+export * from './core/config';
+export * from './core/paths';
+export * from './core/init';
+export * from './core/inbox';

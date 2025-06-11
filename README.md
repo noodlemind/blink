@@ -157,132 +157,132 @@ interface QuickCapture {
 
 ### 12.1 Bootstrap & Tooling – **Feature F‑0 (✔)**
 
-| Task‑ID   | Description                                                         | Deliverables                                               |
-| --------- | ------------------------------------------------------------------- | ---------------------------------------------------------- |
-| **T‑0.1** | Initialise oclif TS project `@clype/blink`.                         | `package.json`, `tsconfig.json`, `bin/run`, `src/index.ts` |
-| **T‑0.2** | Configure ESLint + Prettier (Airbnb).                               | `.eslintrc.cjs`, `.prettierrc`                             |
-| **T‑0.3** | Add Jest w/ ts‑jest; CI fails < 90 % coverage.                      | `jest.config.ts`, GitHub Action                            |
-| **T‑0.4** | GitHub Actions matrix: ubuntu‑latest, macos‑latest, windows‑latest. | `.github/workflows/ci.yml`                                 |
+| Task‑ID   | Description                                                         | Deliverables                                               | Status |
+| --------- | ------------------------------------------------------------------- | ---------------------------------------------------------- | ------ |
+| **T‑0.1** | Initialise oclif TS project `@clype/blink`.                         | `package.json`, `tsconfig.json`, `bin/run`, `src/index.ts` | ✔ |
+| **T‑0.2** | Configure ESLint + Prettier (Airbnb).                               | `eslint.config.js`, `.prettierrc`                             | ✔ |
+| **T‑0.3** | Add Jest w/ ts‑jest; CI fails < 90 % coverage.                      | `jest.config.ts`, GitHub Action                            | ✔ |
+| **T‑0.4** | GitHub Actions matrix: ubuntu‑latest, macos‑latest, windows‑latest. | `.github/workflows/ci.yml`                                 | ✔ |
 
 ### 12.2 Runtime Foundation – **Feature F‑1 (✔)**
 
-| Task‑ID   | Description                                                      | Tests                   |
-| --------- | ---------------------------------------------------------------- | ----------------------- |
-| **T‑1.1** | `ConfigService` loads `~/blink/config.json` or returns defaults. | Mock FS → defaults path |
-| **T‑1.2** | `PathService` resolves notebook dirs (`active/`, `archive/…`).   | Cross‑OS unit           |
-| **T‑1.3** | `init()` bootstrap creates folder tree on first run.             | tmp‑dir integration     |
+| Task‑ID   | Description                                                      | Tests                   | Status |
+| --------- | ---------------------------------------------------------------- | ----------------------- | ------ |
+| **T‑1.1** | `ConfigService` loads `~/blink/config.json` or returns defaults. | Mock FS → defaults path | ✔ |
+| **T‑1.2** | `PathService` resolves notebook dirs (`active/`, `archive/…`).   | Cross‑OS unit           | ✔ |
+| **T‑1.3** | `init()` bootstrap creates folder tree on first run.             | tmp‑dir integration     | ✔ |
 
 ### 12.3 Quick Capture – **Feature F‑2**
 
-| Task‑ID           | Steps                                                                                                               | Notes                   |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------- | ----------------------- |
-| **T‑2.1** ‑ T‑2.8 | Original flow: arg parse → daily file → lock → append → extract links/tags → update indices → success tick → tests. | Completed ✔             |
-| **T‑2.9**         | Extract `inboxAppend(text, ctx)` util returning `Promise<NoteRef>`.                                                 | new `src/core/inbox.ts` |
-| **T‑2.10**        | RocksDB fallback queue on outbox failure.                                                                           | `src/core/fallback.ts`  |
-| **T‑2.11**        | Platform hotkey shims (mac Service, Win launcher).                                                                  | `platform/*`            |
-| **T‑2.12**        | CI latency guard < 50 ms (`blink ++`).                                                                              | `test/perf.spec.ts`     |
+| Task‑ID           | Steps                                                                                                               | Notes                   | Status |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------- | ----------------------- | ------ |
+| **T‑2.1** ‑ T‑2.8 | Original flow: arg parse → daily file → lock → append → extract links/tags → update indices → success tick → tests. | Completed ✔             | ✔ |
+| **T‑2.9**         | Extract `inboxAppend(text, ctx)` util returning `Promise<NoteRef>`.                                                 | new `src/core/inbox.ts` | ✔ |
+| **T‑2.10**        | RocksDB fallback queue on outbox failure.                                                                           | `src/core/fallback.ts`  | - |
+| **T‑2.11**        | Platform hotkey shims (mac Service, Win launcher).                                                                  | `platform/*`            | - |
+| **T‑2.12**        | CI latency guard < 50 ms (`blink ++`).                                                                              | `test/perf.spec.ts`     | - |
 
 ### 12.4 Block Capture – **Feature F‑3**
 
-| Task‑ID   | Description                                               |
-| --------- | --------------------------------------------------------- |
-| **T‑3.1** | If stdin TTY → open `$EDITOR`; else read piped stdin.     |
-| **T‑3.2** | On save, reuse F‑2 pipeline for multiline body.           |
-| **T‑3.3** | Tests: editor mocked, heredoc pipe, newline preservation. |
+| Task‑ID   | Description                                               | Status |
+| --------- | --------------------------------------------------------- | ------ |
+| **T‑3.1** | If stdin TTY → open `$EDITOR`; else read piped stdin.     | - |
+| **T‑3.2** | On save, reuse F‑2 pipeline for multiline body.           | - |
+| **T‑3.3** | Tests: editor mocked, heredoc pipe, newline preservation. | - |
 
 ### 12.5 Session / Meeting – **Feature F‑4**
 
-| Task‑ID   | Description                                                               |
-| --------- | ------------------------------------------------------------------------- |
-| **T‑4.1** | `blink meet start <title>` creates in‑mem `SessionContext`.               |
-| **T‑4.2** | Raw‑mode readline; recognise `/end`, `/cancel`, `/todo`, `/tag`, `/link`. |
-| **T‑4.3** | On `/end`, compute header and write via F‑2 flow.                         |
-| **T‑4.4** | Crash recovery → `.buf` file; prompt on next launch.                      |
-| **T‑4.5** | Tests: happy path, cancel, crash recovery.                                |
+| Task‑ID   | Description                                                               | Status |
+| --------- | ------------------------------------------------------------------------- | ------ |
+| **T‑4.1** | `blink meet start <title>` creates in‑mem `SessionContext`.               | - |
+| **T‑4.2** | Raw‑mode readline; recognise `/end`, `/cancel`, `/todo`, `/tag`, `/link`. | - |
+| **T‑4.3** | On `/end`, compute header and write via F‑2 flow.                         | - |
+| **T‑4.4** | Crash recovery → `.buf` file; prompt on next launch.                      | - |
+| **T‑4.5** | Tests: happy path, cancel, crash recovery.                                | - |
 
 ### 12.6 Templates – **Feature F‑5**
 
-| Task‑ID   | Detail                                                                               |
-| --------- | ------------------------------------------------------------------------------------ |
-| **T‑5.1** | `TemplateService.loadAll()` reads `.md` templates.                                   |
-| **T‑5.2** | `blink template list` shows names & description.                                     |
-| **T‑5.3** | `blink template use <name> [args]` prompts via **inquirer**, renders via Handlebars. |
-| **T‑5.4** | `blink template new <name>` copies stub and opens editor.                            |
-| **T‑5.5** | Tests: placeholder injection, interactive mock, error cases.                         |
+| Task‑ID   | Detail                                                                               | Status |
+| --------- | ------------------------------------------------------------------------------------ | ------ |
+| **T‑5.1** | `TemplateService.loadAll()` reads `.md` templates.                                   | - |
+| **T‑5.2** | `blink template list` shows names & description.                                     | - |
+| **T‑5.3** | `blink template use <name> [args]` prompts via **inquirer**, renders via Handlebars. | - |
+| **T‑5.4** | `blink template new <name>` copies stub and opens editor.                            | - |
+| **T‑5.5** | Tests: placeholder injection, interactive mock, error cases.                         | - |
 
 ### 12.7 Indexing – **Feature F‑6**
 
-| Task‑ID   | Detail                                                    |
-| --------- | --------------------------------------------------------- |
-| **T‑6.1** | Implement `JsonIndex` with `addLink`, `addTag`, `query*`. |
-| **T‑6.2** | Writes atomic (temp + rename).                            |
-| **T‑6.3** | Tests: backlink round‑trip, tag queries, auto‑repair.     |
+| Task‑ID   | Detail                                                    | Status |
+| --------- | --------------------------------------------------------- | ------ |
+| **T‑6.1** | Implement `JsonIndex` with `addLink`, `addTag`, `query*`. | - |
+| **T‑6.2** | Writes atomic (temp + rename).                            | - |
+| **T‑6.3** | Tests: backlink round‑trip, tag queries, auto‑repair.     | - |
 
 ### 12.8 Search – **Feature F‑7**
 
-| Task‑ID   | Detail                                                             |
-| --------- | ------------------------------------------------------------------ |
-| **T‑7.1** | `blink search <query>` uses `ripgrep` if available else JS stream. |
-| **T‑7.2** | Flags: `--date`, `--tag`, `--regex`, `--json`.                     |
-| **T‑7.3** | Tests: date filter, tag filter, fallback path.                     |
+| Task‑ID   | Detail                                                             | Status |
+| --------- | ------------------------------------------------------------------ | ------ |
+| **T‑7.1** | `blink search <query>` uses `ripgrep` if available else JS stream. | - |
+| **T‑7.2** | Flags: `--date`, `--tag`, `--regex`, `--json`.                     | - |
+| **T‑7.3** | Tests: date filter, tag filter, fallback path.                     | - |
 
 ### 12.9 Archive / Notebook Rotation – **Feature F‑8**
 
-| Task‑ID   | Detail                                                               |
-| --------- | -------------------------------------------------------------------- |
-| **T‑8.1** | `blink archive --before <date> --name <slug>` moves files & indices. |
-| **T‑8.2** | `blink notebooks` lists notebooks with counts, last modified.        |
-| **T‑8.3** | `blink use <slug>` updates config & env var.                         |
-| **T‑8.4** | Tests: dry‑run, force overwrite, config persistence.                 |
+| Task‑ID   | Detail                                                               | Status |
+| --------- | -------------------------------------------------------------------- | ------ |
+| **T‑8.1** | `blink archive --before <date> --name <slug>` moves files & indices. | - |
+| **T‑8.2** | `blink notebooks` lists notebooks with counts, last modified.        | - |
+| **T‑8.3** | `blink use <slug>` updates config & env var.                         | - |
+| **T‑8.4** | Tests: dry‑run, force overwrite, config persistence.                 | - |
 
 ### 12.10 Concurrency & Recovery – **Feature F‑9**
 
-| Task‑ID   | Detail                                                     |
-| --------- | ---------------------------------------------------------- |
-| **T‑9.1** | `withFileLock` wrapper (UNIX flock + Win32 mutex).         |
-| **T‑9.2** | Integration: two procs writing concurrently; assert order. |
-| **T‑9.3** | Startup recovery scanner for stale `.buf` files.           |
+| Task‑ID   | Detail                                                     | Status |
+| --------- | ---------------------------------------------------------- | ------ |
+| **T‑9.1** | `withFileLock` wrapper (UNIX flock + Win32 mutex).         | - |
+| **T‑9.2** | Integration: two procs writing concurrently; assert order. | - |
+| **T‑9.3** | Startup recovery scanner for stale `.buf` files.           | - |
 
 ### 12.11 Help, UX, Aesthetics – **Feature F‑10**
 
-| Task‑ID    | Detail                                             |
-| ---------- | -------------------------------------------------- |
-| **T‑10.1** | Narrative‑first `--help` rewrite.                  |
-| **T‑10.2** | `ErrorHandler`: single‑line errors, stack on `-v`. |
-| **T‑10.3** | Success tick & colour utilities in `src/ui/`.      |
-| **T‑10.4** | Snapshot tests for help output.                    |
+| Task‑ID    | Detail                                             | Status |
+| ---------- | -------------------------------------------------- | ------ |
+| **T‑10.1** | Narrative‑first `--help` rewrite.                  | - |
+| **T‑10.2** | `ErrorHandler`: single‑line errors, stack on `-v`. | - |
+| **T‑10.3** | Success tick & colour utilities in `src/ui/`.      | - |
+| **T‑10.4** | Snapshot tests for help output.                    | - |
 
 ### 12.12 Distribution – **Feature F‑11**
 
-| Task‑ID    | Detail                                                   |
-| ---------- | -------------------------------------------------------- |
-| **T‑11.1** | GitHub Action: `npm version` + `npm publish` on tag.     |
-| **T‑11.2** | `goreleaser.yaml` produces single‑binary + Homebrew tap. |
+| Task‑ID    | Detail                                                   | Status |
+| ---------- | -------------------------------------------------------- | ------ |
+| **T‑11.1** | GitHub Action: `npm version` + `npm publish` on tag.     | - |
+| **T‑11.2** | `goreleaser.yaml` produces single‑binary + Homebrew tap. | - |
 
 ### 12.13 Interactive Shell – **Feature F‑12**
 
-| Task‑ID    | Description                                        |
-| ---------- | -------------------------------------------------- |
-| **T‑12.1** | `shell` entry in `bin/run`; fallback when no args. |
-| **T‑12.2** | Command router for `/search`, `/help`, `/quit`.    |
-| **T‑12.3** | Persist readline history (`~/.blink/history`).     |
-| **T‑12.4** | Tab‑completion for `/commands`.                    |
-| **T‑12.5** | CI perf: shell startup < 300 ms.                   |
+| Task‑ID    | Description                                        | Status |
+| ---------- | -------------------------------------------------- | ------ |
+| **T‑12.1** | `shell` entry in `bin/run`; fallback when no args. | - |
+| **T‑12.2** | Command router for `/search`, `/help`, `/quit`.    | - |
+| **T‑12.3** | Persist readline history (`~/.blink/history`).     | - |
+| **T‑12.4** | Tab‑completion for `/commands`.                    | - |
+| **T‑12.5** | CI perf: shell startup < 300 ms.                   | - |
 
 ### 12.14 Plot‑CLI Integration – **Feature F‑13**
 
-| Task‑ID    | Description                                     |
-| ---------- | ----------------------------------------------- |
-| **T‑13.1** | `PlotService` converts stats → plot‑cli JSON.   |
-| **T‑13.2** | `blink plot <type>` command with ASCII default. |
-| **T‑13.3** | Flags `--svg`, `--live` proxy to plot‑cli.      |
-| **T‑13.4** | Docs with sample graphs & asciicast.            |
+| Task‑ID    | Description                                     | Status |
+| ---------- | ----------------------------------------------- | ------ |
+| **T‑13.1** | `PlotService` converts stats → plot‑cli JSON.   | - |
+| **T‑13.2** | `blink plot <type>` command with ASCII default. | - |
+| **T‑13.3** | Flags `--svg`, `--live` proxy to plot‑cli.      | - |
+| **T‑13.4** | Docs with sample graphs & asciicast.            | - |
 
 ### 12.15 Latency Benchmark – **Feature F‑14**
 
-| Task‑ID    | Description                                                                |
-| ---------- | -------------------------------------------------------------------------- |
-| **T‑14.1** | `benchmark.ts` runs 100× capture, asserts P95 < 50 ms (CI fail otherwise). |
+| Task‑ID    | Description                                                                | Status |
+| ---------- | -------------------------------------------------------------------------- | ------ |
+| **T‑14.1** | `benchmark.ts` runs 100× capture, asserts P95 < 50 ms (CI fail otherwise). | - |
 
 ---
 

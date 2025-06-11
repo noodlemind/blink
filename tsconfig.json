@@ -6,8 +6,7 @@
     "importHelpers": true,
     "outDir": "lib",
     "rootDir": "src",
-    "strict": true,
-    "allowImportingTsExtensions": true
+    "strict": true
   },
   "include": [
     "src/**/*"

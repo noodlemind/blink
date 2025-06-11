@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import PathService from './paths.ts';
+import PathService from './paths';
 
 /**
  * Ensures required Blink directories exist. Prints a banner only the first time.

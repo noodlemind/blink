@@ -30,7 +30,14 @@ describe('quickCapture', () => {
     const file = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
     const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
     expect(lines[0]).toBe('# 2025-06-07');
-    expect(lines[1]).toBe('15:04 hello');
+    
+    // Expect the time in local timezone format
+    const expectedTime = fakeNow.toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+    expect(lines[1]).toBe(`${expectedTime} hello`);
 
     jest.useRealTimers();
   });

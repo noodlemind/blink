@@ -1,5 +1,5 @@
 import { Command } from '@oclif/core';
-import { quickCapture } from '../core/quick.ts';
+import { quickCapture } from '../core/quick';
 
 export default class Quick extends Command {
   static description = 'capture a quick note';
