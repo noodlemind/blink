@@ -183,7 +183,7 @@ interface QuickCapture {
 | **T‑2.9**         | Extract `inboxAppend(text, ctx)` util returning `Promise<NoteRef>`.                                                 | new `src/core/inbox.ts` | ✔ |
 | **T‑2.10**        | RocksDB fallback queue on outbox failure.                                                                           | `src/core/fallback.ts`  | ✔ |
 | **T‑2.11**        | Platform hotkey shims (mac Service, Win launcher).                                                                  | `platform/*`            | ✔ |
-| **T‑2.12**        | CI latency guard < 50 ms (`blink ++`).                                                                              | `test/perf.spec.ts`     | - |
+| **T‑2.12**        | CI latency guard < 50 ms (`blink ++`).                                                                              | `tests/perf.test.ts`     | ✔ |
 
 ### 12.4 Block Capture – **Feature F‑3**
 
