@@ -27,6 +27,11 @@ describe('performance - quick capture latency', () => {
     // suppress console.log noise
     const spy = jest.spyOn(console, 'log').mockImplementation();
 
+    // warm up to avoid first-run overhead
+    for (let i = 0; i < 5; i += 1) {
+      await quickCapture(`warm ${i}`);
+    }
+
     for (let i = 0; i < 100; i += 1) {
       const start = performance.now();
       await quickCapture(`note ${i}`);
