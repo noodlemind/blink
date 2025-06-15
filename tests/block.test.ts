@@ -1,6 +1,5 @@
 import * as fs from 'fs';
 import * as os from 'os';
-import * as path from 'path';
 import * as child_process from 'child_process';
 import { Readable } from 'stream';
 import { captureBlockInput } from '../src/core/block';
@@ -27,17 +26,18 @@ describe('captureBlockInput', () => {
     Object.defineProperty(process.stdin, 'isTTY', { value: true });
     Object.defineProperty(process, 'platform', { value: 'linux' });
     jest.spyOn(os, 'tmpdir').mockReturnValue('/tmp');
-    jest.spyOn(Date, 'now').mockReturnValue(123);
 
-    const file = path.join('/tmp', 'blink-123.txt');
     const spawnSpy = jest
       .spyOn(child_process, 'spawnSync')
-      .mockImplementation(() => {
-        fs.writeFileSync(file, 'hello');
+      .mockImplementation((cmd: string, args?: readonly string[]) => {
+        if (args && args[0]) {
+          fs.writeFileSync(args[0], 'hello');
+        }
         return {} as any;
       });
 
     const result = await captureBlockInput();
+    const file = spawnSpy.mock.calls[0][1]?.[0] as string;
     expect(spawnSpy).toHaveBeenCalledWith('nano', [file], { stdio: 'inherit' });
     expect(result).toBe('hello');
   });
@@ -46,29 +46,35 @@ describe('captureBlockInput', () => {
     Object.defineProperty(process.stdin, 'isTTY', { value: true });
     Object.defineProperty(process, 'platform', { value: 'win32' });
     jest.spyOn(os, 'tmpdir').mockReturnValue('/tmp');
-    jest.spyOn(Date, 'now').mockReturnValue(42);
 
-    const file = path.join('/tmp', 'blink-42.txt');
     const spawnSpy = jest
       .spyOn(child_process, 'spawnSync')
-      .mockImplementation(() => {
-        fs.writeFileSync(file, 'win');
+      .mockImplementation((cmd: string, args?: readonly string[]) => {
+        if (args && args[0]) {
+          fs.writeFileSync(args[0], 'win');
+        }
         return {} as any;
       });
 
     const result = await captureBlockInput();
-    expect(spawnSpy).toHaveBeenCalledWith('notepad', [file], {
-      stdio: 'inherit',
-    });
+    const file = spawnSpy.mock.calls[0][1]?.[0] as string;
+    expect(spawnSpy).toHaveBeenCalledWith('notepad', [file], { stdio: 'inherit' });
     expect(result).toBe('win');
+  });
+
+  it('throws when editor spawn fails', async () => {
+    Object.defineProperty(process.stdin, 'isTTY', { value: true });
+    jest.spyOn(child_process, 'spawnSync').mockReturnValue({ error: new Error('fail') } as any);
+    await expect(captureBlockInput()).rejects.toThrow('fail');
   });
 });
 
 describe('blockCapture', () => {
-  it('splits lines and forwards to quickCapture', async () => {
+  it('forwards entire body to quickCapture once', async () => {
     const quick = require('../src/core/quick');
     const spy = jest.spyOn(quick, 'quickCapture').mockResolvedValue(undefined);
     await require('../src/core/block').blockCapture('a\nb');
-    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith('a\nb');
   });
 });

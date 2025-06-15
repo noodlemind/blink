@@ -11,15 +11,23 @@ export async function captureBlockInput(
   if (isTTY) {
     const editor =
       process.env.EDITOR || (process.platform === 'win32' ? 'notepad' : 'nano');
-    const tmpFile = path.join(os.tmpdir(), `blink-${Date.now()}.txt`);
-    fs.writeFileSync(tmpFile, '');
-    spawnSync(editor, [tmpFile], { stdio: 'inherit' });
-    const text = fs.readFileSync(tmpFile, 'utf8');
-    fs.unlinkSync(tmpFile);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'blink-'));
+    const tmpFile = path.join(dir, 'note.txt');
+    fs.writeFileSync(tmpFile, '', { mode: 0o600 });
+
+    const result = spawnSync(editor, [tmpFile], { stdio: 'inherit' });
+
+    let text = '';
+    try {
+      if (result.error) throw result.error;
+      text = fs.readFileSync(tmpFile, 'utf8');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
     return text;
   }
 
-  return new Promise<string>((resolve) => {
+  return new Promise<string>((resolve, reject) => {
     let data = '';
     stdin.setEncoding('utf8');
     stdin.on('data', (chunk) => {
@@ -28,16 +36,14 @@ export async function captureBlockInput(
     stdin.on('end', () => {
       resolve(data);
     });
+    stdin.on('error', (err) => {
+      reject(err);
+    });
   });
 }
 
 export async function blockCapture(body: string): Promise<void> {
-  const lines = body.replace(/\r\n/g, '\n').split('\n');
-  // eslint-disable-next-line no-restricted-syntax
-  for (const line of lines) {
-    if (line.trim()) {
-      // eslint-disable-next-line no-await-in-loop
-      await quickCapture(line);
-    }
-  }
+  const normalized = body.replace(/\r\n/g, '\n').trim();
+  if (!normalized) return;
+  await quickCapture(normalized);
 }
