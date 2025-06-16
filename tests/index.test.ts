@@ -22,10 +22,11 @@ describe('JsonIndex', () => {
     delete process.env.BLINK_HOME;
   });
 
-  it('writes and queries tags and backlinks', () => {
+  it('writes and queries tags and backlinks', async () => {
     const index = JsonIndex.instance;
     index.addLink('note1', 'NoteB');
     index.addTag('note1', 'tag1');
+    await new Promise((r) => process.nextTick(r));
 
     const active = path.join(tmpDir, 'notebooks', 'active');
     const backlinks = JSON.parse(
@@ -44,10 +45,11 @@ describe('JsonIndex', () => {
     expect(tmpFiles).toHaveLength(0);
   });
 
-  it('loads existing data on new instance', () => {
+  it('loads existing data on new instance', async () => {
     const first = JsonIndex.instance;
     first.addLink('a', 'b');
     first.addTag('a', 'x');
+    await new Promise((r) => process.nextTick(r));
 
     delete (JsonIndex as any).instanceRef;
     const second = JsonIndex.instance;
@@ -55,12 +57,13 @@ describe('JsonIndex', () => {
     expect(second.queryTags('x')).toEqual(['a']);
   });
 
-  it('returns empty arrays for missing keys and dedupes entries', () => {
+  it('returns empty arrays for missing keys and dedupes entries', async () => {
     const index = JsonIndex.instance;
     index.addLink('n1', 'B');
     index.addLink('n1', 'B');
     index.addTag('n1', 't');
     index.addTag('n1', 't');
+    await new Promise((r) => process.nextTick(r));
 
     expect(index.queryBacklinks('B')).toEqual(['n1']);
     expect(index.queryTags('t')).toEqual(['n1']);

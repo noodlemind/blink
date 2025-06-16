@@ -94,6 +94,7 @@ describe('blockCapture', () => {
     jest.useFakeTimers().setSystemTime(fakeNow);
 
     await blockCapture('line with [[Foo]] and #bar');
+    jest.runAllTicks();
 
     const file = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
     const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');

@@ -13,6 +13,8 @@ export class JsonIndex {
 
   private tags: Record<string, string[]>;
 
+  private saveQueued = false;
+
   private constructor() {
     const dir = PathService.instance.activeNotebook;
     this.backlinksPath = path.join(dir, 'backlinks.json');
@@ -32,7 +34,11 @@ export class JsonIndex {
     try {
       const raw = fs.readFileSync(file, 'utf8');
       const parsed = JSON.parse(raw);
-      if (typeof parsed === 'object' && parsed) {
+      if (
+        typeof parsed === 'object' &&
+        parsed &&
+        Object.values(parsed).every((v) => Array.isArray(v))
+      ) {
         return parsed as Record<string, string[]>;
       }
     } catch {
@@ -52,18 +58,28 @@ export class JsonIndex {
     JsonIndex.atomicWrite(this.tagsPath, this.tags);
   }
 
+  private queueSave(): void {
+    if (!this.saveQueued) {
+      this.saveQueued = true;
+      process.nextTick(() => {
+        this.save();
+        this.saveQueued = false;
+      });
+    }
+  }
+
   public addLink(from: string, to: string): void {
     const arr = this.backlinks[to] ?? [];
     if (!arr.includes(from)) arr.push(from);
     this.backlinks[to] = arr;
-    this.save();
+    this.queueSave();
   }
 
   public addTag(file: string, tag: string): void {
     const arr = this.tags[tag] ?? [];
     if (!arr.includes(file)) arr.push(file);
     this.tags[tag] = arr;
-    this.save();
+    this.queueSave();
   }
 
   public queryBacklinks(target: string): string[] {
