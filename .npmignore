@@ -1,0 +1,46 @@
+# Source files (not needed in published package)
+src/
+tests/
+test/
+
+# Configuration files
+.eslintrc*
+.prettierrc*
+jest.config.ts
+tsconfig.json
+eslint.config.js
+
+# Git files
+.git/
+.gitignore
+.github/
+
+# Documentation files (keep README.md)
+CLAUDE.md
+TASK_PLANNING.md
+RECENT_UPDATES.md
+tasks.json
+
+# Build artifacts
+*.tgz
+coverage/
+.nyc_output/
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Development dependencies
+node_modules/
+
+# Platform-specific files (optional - you may want to include these)
+# platform/
+
+# Test files
+test-run.mjs

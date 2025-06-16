@@ -1,7 +1,7 @@
 {
   "name": "@clype/blink",
-  "version": "0.0.0",
-  "description": "blink command line interface",
+  "version": "0.1.0",
+  "description": "Ambient CLI note-taking tool for instant idea capture",
   "type": "module",
   "bin": "bin/run",
   "main": "lib/index.js",
@@ -20,6 +20,37 @@
     "@oclif/core": "^4.3.1",
     "classic-level": "^3.0.0",
     "tslib": "^2.8.1"
+  },
+  "oclif": {
+    "bin": "blink",
+    "dirname": "blink",
+    "commands": "./lib/commands",
+    "topicSeparator": " "
+  },
+  "keywords": [
+    "cli",
+    "notes",
+    "note-taking",
+    "markdown",
+    "productivity",
+    "oclif"
+  ],
+  "author": "noodlemind",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/noodlemind/clype.git",
+    "directory": "blink"
+  },
+  "publishConfig": {
+    "@noodlemind:registry": "https://npm.pkg.github.com"
+  },
+  "bugs": {
+    "url": "https://github.com/noodlemind/clype/issues"
+  },
+  "homepage": "https://github.com/noodlemind/clype/tree/main/blink#readme",
+  "engines": {
+    "node": ">=18.0.0"
   },
   "devDependencies": {
     "@types/jest": "^29.5.14",
