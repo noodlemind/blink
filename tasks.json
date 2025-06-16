@@ -1,0 +1,636 @@
+{
+  "metadata": {
+    "version": "1.0.0",
+    "lastUpdated": "2025-06-16",
+    "description": "Blink CLI task tracking for features F-3 through F-14"
+  },
+  "features": {
+    "F-3": {
+      "name": "Block Capture",
+      "description": "Multiline input via editor or stdin",
+      "tasks": [
+        {
+          "id": "T-3.1",
+          "title": "Editor/Stdin Block Capture",
+          "status": "open",
+          "priority": "high",
+          "dependencies": ["T-2.9"],
+          "implementation": {
+            "files": ["src/commands/block.ts"],
+            "steps": [
+              "Create block command with oclif structure",
+              "Implement TTY detection for stdin",
+              "Launch $EDITOR for interactive mode",
+              "Read from stdin for piped input",
+              "Parse content for links and tags"
+            ]
+          },
+          "acceptanceCriteria": [
+            "Cross-platform parity",
+            "Graceful error handling",
+            "Atomic writes"
+          ]
+        },
+        {
+          "id": "T-3.2",
+          "title": "Block Save Pipeline",
+          "status": "open",
+          "priority": "high",
+          "dependencies": ["T-2.9", "T-6.1"],
+          "implementation": {
+            "files": ["src/core/block.ts"],
+            "steps": [
+              "Create blockCapture() function",
+              "Extract multiline content",
+              "Parse [[links]] and #tags",
+              "Call inboxAppend()",
+              "Update indices atomically"
+            ]
+          }
+        },
+        {
+          "id": "T-3.3",
+          "title": "Block Capture Tests",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": ["T-3.1", "T-3.2"],
+          "implementation": {
+            "files": ["test/commands/block.test.ts"],
+            "steps": [
+              "Mock editor launch",
+              "Test pipe input",
+              "Verify multiline preservation",
+              "Test error scenarios"
+            ]
+          }
+        }
+      ]
+    },
+    "F-4": {
+      "name": "Session/Meeting Capture",
+      "description": "Real-time buffered note-taking with slash commands",
+      "tasks": [
+        {
+          "id": "T-4.1",
+          "title": "Session Context Creation",
+          "status": "open",
+          "priority": "high",
+          "dependencies": [],
+          "implementation": {
+            "files": ["src/commands/meet.ts", "src/core/session.ts"],
+            "steps": [
+              "Create meet command with start subcommand",
+              "Implement SessionContext class",
+              "Store session metadata",
+              "Create in-memory buffer",
+              "Setup raw-mode readline"
+            ]
+          }
+        },
+        {
+          "id": "T-4.2",
+          "title": "Raw-mode Slash Commands",
+          "status": "open",
+          "priority": "high",
+          "dependencies": ["T-4.1"],
+          "implementation": {
+            "files": ["src/core/session.ts"],
+            "commands": {
+              "/end": "Finalize and save session",
+              "/cancel": "Discard session",
+              "/todo": "Mark line as todo",
+              "/tag": "Add tag to current line",
+              "/link": "Create backlink"
+            }
+          }
+        },
+        {
+          "id": "T-4.3",
+          "title": "Session Save with Header",
+          "status": "open",
+          "priority": "high",
+          "dependencies": ["T-4.2", "T-2.9"],
+          "implementation": {
+            "files": ["src/core/session.ts"],
+            "headerFormat": "### 📝 {title} ({start}-{end})"
+          }
+        },
+        {
+          "id": "T-4.4",
+          "title": "Crash Recovery Buffer",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": ["T-4.1"],
+          "implementation": {
+            "files": ["src/core/session.ts"],
+            "recoveryPath": "~/blink/recovery/"
+          }
+        },
+        {
+          "id": "T-4.5",
+          "title": "Session Tests",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": ["T-4.1", "T-4.2", "T-4.3", "T-4.4"],
+          "implementation": {
+            "files": ["test/commands/meet.test.ts"]
+          }
+        }
+      ]
+    },
+    "F-5": {
+      "name": "Templates",
+      "description": "Reusable content structures with Handlebars placeholders",
+      "tasks": [
+        {
+          "id": "T-5.1",
+          "title": "Template Service Implementation",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": [],
+          "implementation": {
+            "files": ["src/core/template.ts"],
+            "templatePath": "~/blink/templates/*.md"
+          }
+        },
+        {
+          "id": "T-5.2",
+          "title": "Template List Command",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": ["T-5.1"],
+          "implementation": {
+            "files": ["src/commands/template.ts"]
+          }
+        },
+        {
+          "id": "T-5.3",
+          "title": "Template Use with Inquirer",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": ["T-5.1", "T-2.9"],
+          "implementation": {
+            "files": ["src/commands/template.ts"],
+            "library": "inquirer"
+          }
+        },
+        {
+          "id": "T-5.4",
+          "title": "Template Creation",
+          "status": "open",
+          "priority": "low",
+          "dependencies": ["T-5.1"],
+          "implementation": {
+            "files": ["src/commands/template.ts"]
+          }
+        },
+        {
+          "id": "T-5.5",
+          "title": "Template Tests",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": ["T-5.1", "T-5.2", "T-5.3", "T-5.4"],
+          "issue": "#29",
+          "implementation": {
+            "files": ["test/core/template.test.ts"]
+          }
+        }
+      ]
+    },
+    "F-6": {
+      "name": "Indexing",
+      "description": "JSON-based index for links and tags",
+      "tasks": [
+        {
+          "id": "T-6.1",
+          "title": "JsonIndex Implementation",
+          "status": "open",
+          "priority": "high",
+          "dependencies": [],
+          "issue": "#30",
+          "implementation": {
+            "files": ["src/core/index.ts"],
+            "methods": [
+              "addLink(from, to)",
+              "addTag(file, tag)",
+              "queryBacklinks(target)",
+              "queryTags(tag)"
+            ]
+          }
+        },
+        {
+          "id": "T-6.2",
+          "title": "Atomic Index Writes",
+          "status": "open",
+          "priority": "high",
+          "dependencies": ["T-6.1"],
+          "issue": "#31",
+          "implementation": {
+            "files": ["src/core/index.ts"],
+            "technique": "write-rename pattern"
+          }
+        },
+        {
+          "id": "T-6.3",
+          "title": "Index Tests",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": ["T-6.1", "T-6.2"],
+          "issue": "#32",
+          "implementation": {
+            "files": ["test/core/index.test.ts"]
+          }
+        }
+      ]
+    },
+    "F-7": {
+      "name": "Search",
+      "description": "Content search with ripgrep fallback",
+      "tasks": [
+        {
+          "id": "T-7.1",
+          "title": "Search with Ripgrep Fallback",
+          "status": "open",
+          "priority": "high",
+          "dependencies": [],
+          "issue": "#33",
+          "implementation": {
+            "files": ["src/commands/search.ts"],
+            "fallback": "Node.js stream search"
+          }
+        },
+        {
+          "id": "T-7.2",
+          "title": "Search Flags",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": ["T-7.1"],
+          "issue": "#34",
+          "implementation": {
+            "flags": {
+              "--date": "Filter by date range",
+              "--tag": "Filter by specific tags",
+              "--regex": "Enable regex mode",
+              "--json": "Output as JSON"
+            }
+          }
+        },
+        {
+          "id": "T-7.3",
+          "title": "Search Tests",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": ["T-7.1", "T-7.2"],
+          "issue": "#35",
+          "implementation": {
+            "files": ["test/commands/search.test.ts"]
+          }
+        }
+      ]
+    },
+    "F-8": {
+      "name": "Archive/Notebook Rotation",
+      "description": "Move old notes to separate notebooks",
+      "tasks": [
+        {
+          "id": "T-8.1",
+          "title": "Archive Command",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": [],
+          "issue": "#36",
+          "implementation": {
+            "files": ["src/commands/archive.ts"],
+            "performance": "< 30s for 5k files"
+          }
+        },
+        {
+          "id": "T-8.2",
+          "title": "Notebook List Command",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": [],
+          "issue": "#37",
+          "implementation": {
+            "files": ["src/commands/notebooks.ts"]
+          }
+        },
+        {
+          "id": "T-8.3",
+          "title": "Notebook Switch Command",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": [],
+          "issue": "#38",
+          "implementation": {
+            "files": ["src/commands/notebooks.ts"],
+            "configKey": "activeNotebook"
+          }
+        },
+        {
+          "id": "T-8.4",
+          "title": "Archive Tests",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": ["T-8.1", "T-8.2", "T-8.3"],
+          "issue": "#39",
+          "implementation": {
+            "files": ["test/commands/archive.test.ts"]
+          }
+        }
+      ]
+    },
+    "F-9": {
+      "name": "Concurrency & Recovery",
+      "description": "File locking and crash recovery",
+      "tasks": [
+        {
+          "id": "T-9.1",
+          "title": "File Lock Wrapper",
+          "status": "open",
+          "priority": "high",
+          "dependencies": [],
+          "issue": "#40",
+          "implementation": {
+            "files": ["src/core/lock.ts"],
+            "unix": "flock",
+            "windows": "Win32 mutex"
+          }
+        },
+        {
+          "id": "T-9.2",
+          "title": "Concurrent Write Test",
+          "status": "open",
+          "priority": "high",
+          "dependencies": ["T-9.1"],
+          "issue": "#41",
+          "implementation": {
+            "files": ["test/integration/concurrent.test.ts"]
+          }
+        },
+        {
+          "id": "T-9.3",
+          "title": "Recovery Scanner",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": ["T-4.4"],
+          "issue": "#42",
+          "implementation": {
+            "files": ["src/core/recovery.ts"]
+          }
+        }
+      ]
+    },
+    "F-10": {
+      "name": "Help, UX, Aesthetics",
+      "description": "Improve user experience and documentation",
+      "tasks": [
+        {
+          "id": "T-10.1",
+          "title": "Help Text Rewrite",
+          "status": "open",
+          "priority": "low",
+          "dependencies": [],
+          "issue": "#43",
+          "implementation": {
+            "style": "narrative with examples",
+            "width": "80 columns"
+          }
+        },
+        {
+          "id": "T-10.2",
+          "title": "Error Handler",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": [],
+          "issue": "#44",
+          "implementation": {
+            "files": ["src/core/error.ts"]
+          }
+        },
+        {
+          "id": "T-10.3",
+          "title": "UI Utilities",
+          "status": "open",
+          "priority": "low",
+          "dependencies": [],
+          "issue": "#45",
+          "implementation": {
+            "files": ["src/ui/"],
+            "symbols": {
+              "success": "✔",
+              "error": "red text"
+            }
+          }
+        },
+        {
+          "id": "T-10.4",
+          "title": "Help Snapshot Tests",
+          "status": "open",
+          "priority": "low",
+          "dependencies": ["T-10.1"],
+          "issue": "#46",
+          "implementation": {
+            "files": ["test/help.snapshot.test.ts"]
+          }
+        }
+      ]
+    },
+    "F-11": {
+      "name": "Distribution",
+      "description": "NPM and binary distribution",
+      "tasks": [
+        {
+          "id": "T-11.1",
+          "title": "NPM Publish Action",
+          "status": "open",
+          "priority": "low",
+          "dependencies": [],
+          "issue": "#47",
+          "implementation": {
+            "files": [".github/workflows/publish.yml"]
+          }
+        },
+        {
+          "id": "T-11.2",
+          "title": "GoReleaser Configuration",
+          "status": "open",
+          "priority": "low",
+          "dependencies": [],
+          "issue": "#48",
+          "implementation": {
+            "files": ["goreleaser.yaml"]
+          }
+        }
+      ]
+    },
+    "F-12": {
+      "name": "Interactive Shell",
+      "description": "REPL mode with slash commands",
+      "tasks": [
+        {
+          "id": "T-12.1",
+          "title": "Shell Entry Point",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": [],
+          "issue": "#49",
+          "implementation": {
+            "files": ["src/commands/shell.ts"],
+            "performance": "< 300ms startup"
+          }
+        },
+        {
+          "id": "T-12.2",
+          "title": "Command Router",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": ["T-12.1"],
+          "issue": "#50",
+          "implementation": {
+            "commands": {
+              "/search": "Invoke search",
+              "/help": "Show help",
+              "/quit": "Exit shell",
+              "++": "Quick capture shorthand"
+            }
+          }
+        },
+        {
+          "id": "T-12.3",
+          "title": "Shell History",
+          "status": "open",
+          "priority": "low",
+          "dependencies": ["T-12.1"],
+          "issue": "#51",
+          "implementation": {
+            "historyFile": "~/.blink/history",
+            "maxLines": 1000
+          }
+        },
+        {
+          "id": "T-12.4",
+          "title": "Tab Completion",
+          "status": "open",
+          "priority": "low",
+          "dependencies": ["T-12.1", "T-12.2"],
+          "issue": "#52",
+          "implementation": {
+            "behavior": "Complete slash commands"
+          }
+        },
+        {
+          "id": "T-12.5",
+          "title": "Shell Performance Test",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": ["T-12.1"],
+          "issue": "#53",
+          "implementation": {
+            "files": ["test/performance/shell.test.ts"],
+            "target": "P95 < 300ms"
+          }
+        }
+      ]
+    },
+    "F-13": {
+      "name": "Plot-CLI Integration",
+      "description": "ASCII and SVG charts for note statistics",
+      "tasks": [
+        {
+          "id": "T-13.1",
+          "title": "Plot Service",
+          "status": "open",
+          "priority": "low",
+          "dependencies": [],
+          "issue": "#54",
+          "implementation": {
+            "files": ["src/core/plot.ts"]
+          }
+        },
+        {
+          "id": "T-13.2",
+          "title": "Plot Command",
+          "status": "open",
+          "priority": "low",
+          "dependencies": ["T-13.1"],
+          "issue": "#55",
+          "implementation": {
+            "files": ["src/commands/plot.ts"],
+            "chartTypes": [
+              "activity-timeline",
+              "tag-constellations",
+              "project-radar",
+              "knowledge-diff"
+            ]
+          }
+        },
+        {
+          "id": "T-13.3",
+          "title": "Plot Output Flags",
+          "status": "open",
+          "priority": "low",
+          "dependencies": ["T-13.1", "T-13.2"],
+          "issue": "#56",
+          "implementation": {
+            "flags": {
+              "--svg": "Generate SVG output",
+              "--live": "Launch interactive TUI"
+            }
+          }
+        },
+        {
+          "id": "T-13.4",
+          "title": "Plot Documentation",
+          "status": "open",
+          "priority": "low",
+          "dependencies": ["T-13.1", "T-13.2", "T-13.3"],
+          "issue": "#57",
+          "implementation": {
+            "deliverables": ["examples", "asciicast demo"]
+          }
+        }
+      ]
+    },
+    "F-14": {
+      "name": "Latency Benchmark",
+      "description": "Performance validation for quick capture",
+      "tasks": [
+        {
+          "id": "T-14.1",
+          "title": "Performance Benchmark",
+          "status": "open",
+          "priority": "medium",
+          "dependencies": [],
+          "issue": "#58",
+          "implementation": {
+            "files": ["test/benchmark.ts"],
+            "target": "P95 < 50ms for quick capture"
+          }
+        }
+      ]
+    }
+  },
+  "phases": [
+    {
+      "name": "Phase 1: Core Features",
+      "features": ["F-3", "F-4", "F-5"],
+      "description": "Foundation for multiline and session capture"
+    },
+    {
+      "name": "Phase 2: Data Management",
+      "features": ["F-6", "F-7", "F-8"],
+      "description": "Indexing, search, and organization"
+    },
+    {
+      "name": "Phase 3: Reliability",
+      "features": ["F-9", "F-10"],
+      "description": "Concurrency, recovery, and UX"
+    },
+    {
+      "name": "Phase 4: Advanced Features",
+      "features": ["F-11", "F-12", "F-13", "F-14"],
+      "description": "Distribution, shell, visualization, performance"
+    }
+  ]
+}
