@@ -25,7 +25,6 @@ describe('captureBlockInput', () => {
   it('spawns default editor when TTY on unix', async () => {
     Object.defineProperty(process.stdin, 'isTTY', { value: true });
     Object.defineProperty(process, 'platform', { value: 'linux' });
-    jest.spyOn(os, 'tmpdir').mockReturnValue('/tmp');
 
     const spawnSpy = jest
       .spyOn(child_process, 'spawnSync')
@@ -45,7 +44,6 @@ describe('captureBlockInput', () => {
   it('uses notepad on windows when EDITOR unset', async () => {
     Object.defineProperty(process.stdin, 'isTTY', { value: true });
     Object.defineProperty(process, 'platform', { value: 'win32' });
-    jest.spyOn(os, 'tmpdir').mockReturnValue('/tmp');
 
     const spawnSpy = jest
       .spyOn(child_process, 'spawnSync')
