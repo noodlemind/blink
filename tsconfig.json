@@ -1,7 +1,8 @@
 {
   "compilerOptions": {
     "target": "es2017",
-    "module": "commonjs",
+    "module": "es2022",
+    "moduleResolution": "node",
     "declaration": true,
     "importHelpers": true,
     "outDir": "lib",
