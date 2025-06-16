@@ -31,7 +31,7 @@ describe('captureBlockInput (command tests)', () => {
         if (args && args[0]) {
           fs.writeFileSync(args[0], 'hello\nworld\n');
         }
-        return {} as any;
+        return { status: 0 } as child_process.SpawnSyncReturns<Buffer>;
       });
 
     const result = await captureBlockInput();
@@ -46,7 +46,9 @@ describe('captureBlockInput (command tests)', () => {
       .spyOn(child_process, 'spawnSync')
       .mockReturnValue({ error: new Error('fail') } as any);
 
-    await expect(captureBlockInput()).rejects.toThrow('fail');
+    await expect(captureBlockInput()).rejects.toThrow(
+      'Editor spawn failed: fail',
+    );
   });
 
   it('rejects when piped stream errors', async () => {

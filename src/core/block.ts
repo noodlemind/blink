@@ -20,7 +20,9 @@ export async function captureBlockInput(
 
     let text = '';
     try {
-      if (result.error) throw result.error;
+      if (result.error) {
+        throw new Error(`Editor spawn failed: ${result.error.message}`);
+      }
       text = fs.readFileSync(tmpFile, 'utf8');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
