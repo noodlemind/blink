@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as os from 'os';
+import * as path from 'path';
 import * as child_process from 'child_process';
 import { Readable } from 'stream';
 import { captureBlockInput } from '../src/core/block';
@@ -67,12 +68,53 @@ describe('captureBlockInput', () => {
   });
 });
 
+import PathService from '../src/core/paths';
+import ConfigService from '../src/core/config';
+import JsonIndex from '../src/core/index';
+import { blockCapture } from '../src/core/block';
+
 describe('blockCapture', () => {
-  it('forwards entire body to quickCapture once', async () => {
-    const quick = require('../src/core/quick');
-    const spy = jest.spyOn(quick, 'quickCapture').mockResolvedValue(undefined);
-    await require('../src/core/block').blockCapture('a\nb');
-    expect(spy).toHaveBeenCalledTimes(1);
-    expect(spy).toHaveBeenCalledWith('a\nb');
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'blink-block-'));
+    process.env.BLINK_HOME = tmpDir;
+    delete (PathService as any).instanceRef;
+    delete (ConfigService as any).instanceRef;
+    delete (JsonIndex as any).instanceRef;
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    delete process.env.BLINK_HOME;
+  });
+
+  it('appends note and updates indices', async () => {
+    const fakeNow = new Date('2025-06-07T15:04:00Z');
+    jest.useFakeTimers().setSystemTime(fakeNow);
+
+    await blockCapture('line with [[Foo]] and #bar');
+    jest.runAllTicks();
+
+    const file = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
+
+    const expectedTime = fakeNow.toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+
+    expect(lines[0]).toBe('# 2025-06-07');
+    expect(lines[1]).toBe(`${expectedTime} line with [[Foo]] and #bar`);
+
+    const active = path.join(tmpDir, 'notebooks', 'active');
+    const backlinks = JSON.parse(fs.readFileSync(path.join(active, 'backlinks.json'), 'utf8'));
+    const tags = JSON.parse(fs.readFileSync(path.join(active, 'tags.json'), 'utf8'));
+
+    expect(backlinks.Foo).toHaveLength(1);
+    expect(tags.bar).toHaveLength(1);
+
+    jest.useRealTimers();
   });
 });
