@@ -54,11 +54,11 @@ export async function blockCapture(body: string): Promise<void> {
 
   const index = JsonIndex.instance;
 
-  for (const match of normalized.matchAll(linkRe)) {
-    index.addLink(noteRef.id, match[1]);
-  }
+  Array.from(normalized.matchAll(linkRe)).forEach((m) => {
+    index.addLink(noteRef.id, m[1]);
+  });
 
-  for (const match of normalized.matchAll(tagRe)) {
-    index.addTag(noteRef.id, match[1]);
-  }
+  Array.from(normalized.matchAll(tagRe)).forEach((m) => {
+    index.addTag(noteRef.id, m[1]);
+  });
 }

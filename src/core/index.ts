@@ -6,17 +6,19 @@ export class JsonIndex {
   private static instanceRef: JsonIndex;
 
   private backlinksPath: string;
+
   private tagsPath: string;
 
   private backlinks: Record<string, string[]>;
+
   private tags: Record<string, string[]>;
 
   private constructor() {
     const dir = PathService.instance.activeNotebook;
     this.backlinksPath = path.join(dir, 'backlinks.json');
     this.tagsPath = path.join(dir, 'tags.json');
-    this.backlinks = this.readIndex(this.backlinksPath);
-    this.tags = this.readIndex(this.tagsPath);
+    this.backlinks = JsonIndex.readIndex(this.backlinksPath);
+    this.tags = JsonIndex.readIndex(this.tagsPath);
   }
 
   public static get instance(): JsonIndex {
@@ -26,7 +28,7 @@ export class JsonIndex {
     return JsonIndex.instanceRef;
   }
 
-  private readIndex(file: string): Record<string, string[]> {
+  private static readIndex(file: string): Record<string, string[]> {
     try {
       const raw = fs.readFileSync(file, 'utf8');
       const parsed = JSON.parse(raw);
@@ -39,15 +41,15 @@ export class JsonIndex {
     return {};
   }
 
-  private atomicWrite(file: string, data: unknown): void {
+  private static atomicWrite(file: string, data: unknown): void {
     const tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
     fs.renameSync(tmp, file);
   }
 
   private save(): void {
-    this.atomicWrite(this.backlinksPath, this.backlinks);
-    this.atomicWrite(this.tagsPath, this.tags);
+    JsonIndex.atomicWrite(this.backlinksPath, this.backlinks);
+    JsonIndex.atomicWrite(this.tagsPath, this.tags);
   }
 
   public addLink(from: string, to: string): void {
