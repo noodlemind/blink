@@ -31,13 +31,26 @@ jobs:
           cache: 'npm'
       
       - name: Install dependencies
-        run: npm ci --legacy-peer-deps --legacy-peer-deps
+        run: npm ci --legacy-peer-deps
       
       - name: Run tests
         run: npm test
       
       - name: Build
         run: npm run build
+
+      - name: Pack artifact
+        run: |
+          VERSION=${{ github.ref_name }}
+          [ -z "$VERSION" ] && VERSION=$(npm pkg get version | tr -d '"')
+          npm pack
+          mv *.tgz clype-blink-${VERSION}.tgz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blink-tarball
+          path: clype-blink-*.tgz
 
   publish-github:
     needs: build
@@ -51,19 +64,17 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
-      
+
       - name: Setup Node.js for GitHub Packages
         uses: actions/setup-node@v4
         with:
           node-version: '18'
           registry-url: 'https://npm.pkg.github.com'
-          cache: 'npm'
-      
-      - name: Install dependencies
-        run: npm ci --legacy-peer-deps
-      
-      - name: Build
-        run: npm run build
+
+      - name: Download package
+        uses: actions/download-artifact@v4
+        with:
+          name: blink-tarball
       
       - name: Verify package configuration
         run: |
@@ -72,7 +83,7 @@ jobs:
           echo "Registry: $(npm pkg get publishConfig.registry)"
       
       - name: Publish to GitHub Packages
-        run: npm publish
+        run: npm publish clype-blink-*.tgz --ignore-scripts
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -80,30 +91,30 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     if: |
+      github.event_name == 'release' ||
+      github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && (github.event.inputs.registry == 'npm' || github.event.inputs.registry == 'both'))
     steps:
       - uses: actions/checkout@v4
-      
+
       - name: Setup Node.js for npm
         uses: actions/setup-node@v4
         with:
           node-version: '18'
           registry-url: 'https://registry.npmjs.org'
-          cache: 'npm'
-      
-      - name: Install dependencies
-        run: npm ci --legacy-peer-deps
-      
-      - name: Build
-        run: npm run build
-      
+
+      - name: Download package
+        uses: actions/download-artifact@v4
+        with:
+          name: blink-tarball
+
       - name: Publish to npm
-        run: npm publish --access public
+        run: npm publish clype-blink-*.tgz --access public --ignore-scripts
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   create-release-notes:
-    needs: [publish-github]
+    needs: [publish-github, publish-npm]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     permissions:
