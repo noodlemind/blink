@@ -2,7 +2,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { spawnSync } from 'child_process';
-import { quickCapture } from './quick';
+import { inboxAppend } from './inbox';
+import JsonIndex from './index';
 
 export async function captureBlockInput(
   stdin: NodeJS.ReadStream = process.stdin,
@@ -45,5 +46,19 @@ export async function captureBlockInput(
 export async function blockCapture(body: string): Promise<void> {
   const normalized = body.replace(/\r\n/g, '\n').trim();
   if (!normalized) return;
-  await quickCapture(normalized);
+
+  const noteRef = await inboxAppend(normalized);
+
+  const linkRe = /\[\[([^\]]+)\]\]/g;
+  const tagRe = /#([A-Za-z0-9_-]+)/g;
+
+  const index = JsonIndex.instance;
+
+  for (const match of normalized.matchAll(linkRe)) {
+    index.addLink(noteRef.id, match[1]);
+  }
+
+  for (const match of normalized.matchAll(tagRe)) {
+    index.addTag(noteRef.id, match[1]);
+  }
 }
