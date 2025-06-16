@@ -1,6 +1,6 @@
 {
-  "name": "@clype/blink",
-  "version": "0.1.0",
+  "name": "@noodlemind/blink",
+  "version": "0.1.2",
   "description": "Ambient CLI note-taking tool for instant idea capture",
   "type": "module",
   "bin": "bin/run",
@@ -42,7 +42,9 @@
     "url": "https://github.com/noodlemind/clype.git",
     "directory": "blink"
   },
+  "private": false,
   "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
     "@noodlemind:registry": "https://npm.pkg.github.com"
   },
   "bugs": {

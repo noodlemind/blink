@@ -65,14 +65,11 @@ jobs:
       - name: Build
         run: npm run build
       
-      - name: Configure package.json for GitHub Packages
+      - name: Verify package configuration
         run: |
-          # Ensure the package name includes the scope
-          npm pkg set name="@${{ github.repository_owner }}/blink"
-          # Set the repository URL
-          npm pkg set repository.url="git+https://github.com/${{ github.repository }}.git"
-          # Add publish config for GitHub Packages
-          npm pkg set publishConfig.registry="https://npm.pkg.github.com"
+          # Package should already be configured as @noodlemind/blink
+          echo "Package name: $(npm pkg get name)"
+          echo "Registry: $(npm pkg get publishConfig.registry)"
       
       - name: Publish to GitHub Packages
         run: npm publish
