@@ -14,7 +14,11 @@ export default class Meet extends Command {
 
     if (args.subcommand === 'start') {
       const title = args.title ?? 'untitled';
-      await startSession(title);
+      try {
+        await startSession(title);
+      } catch (err) {
+        this.error((err as Error).message);
+      }
     } else {
       this.error(`Unknown subcommand: ${args.subcommand}`);
     }
