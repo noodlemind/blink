@@ -3,8 +3,11 @@ import DailyFileResolver from './daily';
 
 export class SessionContext {
   title: string;
+
   start: Date;
+
   end?: Date;
+
   buffer: string[];
 
   constructor(title: string) {
@@ -61,7 +64,7 @@ export async function startSession(
       input.setRawMode(true);
     }
 
-    output.write(`Starting session \"${sanitized}\". Type /end to finish\n`);
+    output.write(`Starting session "${sanitized}". Type /end to finish\n`);
 
     iface.on('line', (line: string) => {
       if (line.trim() === '/end') {
