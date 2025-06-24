@@ -33,7 +33,7 @@ export function saveSession(ctx: SessionContext): string {
   });
   const header = `### 📝 ${ctx.title} (${startStr}-${endStr})`;
   const body = ctx.buffer.join('\n');
-  fs.appendFileSync(file, `${header}\n${body}\n`);
+  fs.appendFileSync(file, `${header}\n${body}\n\n`);
   return file;
 }
 
