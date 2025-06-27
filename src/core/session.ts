@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as readline from 'node:readline';
 import DailyFileResolver from './daily';
 
 export class SessionContext {
@@ -51,8 +52,7 @@ export async function startSession(
   }
 
   const ctx = new SessionContext(sanitized);
-  const rl = await import('node:readline');
-  const iface = rl.createInterface({ input, output, terminal: true });
+  const iface = readline.createInterface({ input, output, terminal: true });
 
   const restoreRaw =
     input.isTTY && typeof input.setRawMode === 'function'
