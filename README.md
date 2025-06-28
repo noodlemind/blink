@@ -197,11 +197,11 @@ interface QuickCapture {
 
 | Task‑ID   | Description                                                               | Status |
 | --------- | ------------------------------------------------------------------------- | ------ |
-| **T‑4.1** | `blink meet start <title>` creates in‑mem `SessionContext`.               | - |
-| **T‑4.2** | Raw‑mode readline; recognise `/end`, `/cancel`, `/todo`, `/tag`, `/link`. | - |
-| **T‑4.3** | On `/end`, compute header and write via F‑2 flow.                         | - |
-| **T‑4.4** | Crash recovery → `.buf` file; prompt on next launch.                      | - |
-| **T‑4.5** | Tests: happy path, cancel, crash recovery.                                | - |
+| **T‑4.1** | `blink meet start <title>` creates in‑mem `SessionContext`.               | completed |
+| **T‑4.2** | Raw‑mode readline; recognise `/end`, `/cancel`, `/todo`, `/tag`, `/link`. | open |
+| **T‑4.3** | On `/end`, compute header and write via F‑2 flow.                         | open |
+| **T‑4.4** | Crash recovery → `.buf` file; prompt on next launch.                      | open |
+| **T‑4.5** | Tests: happy path, cancel, crash recovery.                                | open |
 
 ### 12.6 Templates – **Feature F‑5**
 
