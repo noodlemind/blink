@@ -129,7 +129,7 @@
         {
           "id": "T-4.2",
           "title": "Raw-mode Slash Commands",
-          "status": "open",
+          "status": "completed",
           "priority": "high",
           "dependencies": ["T-4.1"],
           "implementation": {
