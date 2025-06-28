@@ -11,6 +11,8 @@ export class SessionContext {
 
   buffer: string[];
 
+  cancelled = false;
+
   constructor(title: string) {
     this.title = title;
     this.start = new Date();
@@ -64,14 +66,49 @@ export async function startSession(
       input.setRawMode(true);
     }
 
-    output.write(`Starting session "${sanitized}". Type /end to finish\n`);
+    output.write(`Starting session "${sanitized}". Type /end to finish or /cancel to abort\n`);
 
     iface.on('line', (line: string) => {
-      if (line.trim() === '/end') {
-        iface.close();
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('/')) {
+        ctx.addLine(line);
         return;
       }
-      ctx.addLine(line);
+
+      const [cmd, ...restParts] = trimmed.split(' ');
+      const rest = restParts.join(' ');
+
+      switch (cmd) {
+        case '/end':
+          iface.close();
+          break;
+        case '/cancel':
+          ctx.cancelled = true;
+          ctx.buffer = [];
+          iface.close();
+          break;
+        case '/todo':
+          if (rest) {
+            ctx.addLine(`- [ ] ${rest}`);
+          } else if (ctx.buffer.length > 0) {
+            ctx.buffer[ctx.buffer.length - 1] = `- [ ] ${ctx.buffer[ctx.buffer.length - 1]}`;
+          }
+          break;
+        case '/tag':
+          if (ctx.buffer.length > 0 && rest) {
+            ctx.buffer[ctx.buffer.length - 1] += ` #${rest}`;
+          }
+          break;
+        case '/link':
+          if (ctx.buffer.length > 0 && rest) {
+            const linkMatch = rest.match(/\[\[([^\]]+)\]\]/);
+            const target = linkMatch ? linkMatch[1] : rest;
+            ctx.buffer[ctx.buffer.length - 1] += ` [[${target}]]`;
+          }
+          break;
+        default:
+          ctx.addLine(line);
+      }
     });
 
     await new Promise<void>((resolve) => {
@@ -84,8 +121,10 @@ export async function startSession(
     restoreRaw();
   }
 
-  ctx.end = new Date();
-  const file = saveSession(ctx);
-  output.write(`\u2713 session saved to ${file}\n`);
+  if (!ctx.cancelled) {
+    ctx.end = new Date();
+    const file = saveSession(ctx);
+    output.write(`\u2713 session saved to ${file}\n`);
+  }
   return ctx;
 }

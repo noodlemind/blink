@@ -5,7 +5,7 @@ import { Readable, Writable } from 'stream';
 import { EventEmitter } from 'events';
 import * as readline from 'node:readline';
 import DailyFileResolver from '../src/core/daily';
-import { startSession } from '../src/core/session';
+import { startSession, saveSession, SessionContext } from '../src/core/session';
 import PathService from '../src/core/paths';
 import ConfigService from '../src/core/config';
 
@@ -127,6 +127,183 @@ describe('startSession', () => {
     const text = Buffer.concat(chunks).toString();
     expect(text).toContain('Error: boom');
     expect(setRaw.mock.calls).toEqual([[true], [false]]);
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
+
+  it('applies slash commands to the last note line', async () => {
+    const input = Readable.from([]) as NodeJS.ReadStream;
+    Object.defineProperty(input, 'isTTY', { value: false });
+    const output = new Writable({ write(_c, _e, cb) { cb(); } }) as NodeJS.WriteStream;
+
+    const emitter = new EventEmitter() as any;
+    emitter.close = () => emitter.emit('close');
+    mockedReadline.createInterface.mockImplementationOnce(() => {
+      setImmediate(() => {
+        emitter.emit('line', 'work on feature');
+        emitter.emit('line', '/todo');
+        emitter.emit('line', '/tag urgent');
+        emitter.emit('line', '/link [[ISSUE-1]]');
+        emitter.emit('line', '/end');
+        emitter.emit('close');
+      });
+      return emitter as any;
+    });
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    const ctx = await startSession('Slash', input, output);
+
+    const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
+    expect(lines[2]).toBe('- [ ] work on feature #urgent [[ISSUE-1]]');
+    expect(ctx.buffer).toEqual(['- [ ] work on feature #urgent [[ISSUE-1]]']);
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
+
+  it('cancels session without saving', async () => {
+    const input = Readable.from([]) as NodeJS.ReadStream;
+    Object.defineProperty(input, 'isTTY', { value: false });
+    const output = new Writable({ write(_c, _e, cb) { cb(); } }) as NodeJS.WriteStream;
+
+    const emitter = new EventEmitter() as any;
+    emitter.close = () => emitter.emit('close');
+    mockedReadline.createInterface.mockImplementationOnce(() => {
+      setImmediate(() => {
+        emitter.emit('line', 'draft notes');
+        emitter.emit('line', '/cancel');
+      });
+      return emitter as any;
+    });
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    const ctx = await startSession('Cancelled', input, output);
+
+    const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
+    expect(lines).toEqual(['# 2025-06-07']);
+    expect(ctx.buffer).toEqual([]);
+    expect(ctx.cancelled).toBe(true);
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
+
+  it('handles todo command with inline text', async () => {
+    const input = Readable.from([]) as NodeJS.ReadStream;
+    Object.defineProperty(input, 'isTTY', { value: false });
+    const output = new Writable({ write(_c, _e, cb) { cb(); } }) as NodeJS.WriteStream;
+
+    const emitter = new EventEmitter() as any;
+    emitter.close = () => emitter.emit('close');
+    mockedReadline.createInterface.mockImplementationOnce(() => {
+      setImmediate(() => {
+        emitter.emit('line', '/todo buy milk');
+        emitter.emit('line', '/end');
+        emitter.emit('close');
+      });
+      return emitter as any;
+    });
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    const ctx = await startSession('Todo', input, output);
+
+    const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
+    expect(lines[2]).toBe('- [ ] buy milk');
+    expect(ctx.buffer).toEqual(['- [ ] buy milk']);
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
+
+  it('treats unknown slash commands as text', async () => {
+    const input = Readable.from([]) as NodeJS.ReadStream;
+    Object.defineProperty(input, 'isTTY', { value: false });
+    const output = new Writable({ write(_c, _e, cb) { cb(); } }) as NodeJS.WriteStream;
+
+    const emitter = new EventEmitter() as any;
+    emitter.close = () => emitter.emit('close');
+    mockedReadline.createInterface.mockImplementationOnce(() => {
+      setImmediate(() => {
+        emitter.emit('line', '/unknown command');
+        emitter.emit('line', '/end');
+        emitter.emit('close');
+      });
+      return emitter as any;
+    });
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    const ctx = await startSession('Unknown', input, output);
+
+    const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
+    expect(lines[2]).toBe('/unknown command');
+    expect(ctx.buffer).toEqual(['/unknown command']);
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
+});
+
+describe('saveSession', () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'blink-session-save-'));
+    process.env.BLINK_HOME = tmpDir;
+    delete (PathService as any).instanceRef;
+    delete (ConfigService as any).instanceRef;
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    delete process.env.BLINK_HOME;
+  });
+
+  it('writes a header using provided end time', () => {
+    const ctx = new SessionContext('Demo');
+    ctx.start = new Date('2025-06-07T10:00:00Z');
+    ctx.end = new Date('2025-06-07T11:00:00Z');
+    ctx.addLine('hello');
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    const file = saveSession(ctx);
+    expect(file).toBe(expectedFile);
+    const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
+    expect(lines[1]).toBe('### 📝 Demo (10:00-11:00)');
+    expect(lines[2]).toBe('hello');
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
+
+  it('uses current time when end not set', () => {
+    const ctx = new SessionContext('Demo');
+    ctx.start = new Date('2025-06-07T10:00:00Z');
+    ctx.addLine('line');
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    const file = saveSession(ctx);
+    expect(file).toBe(expectedFile);
+    const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
+    expect(lines[1]).toMatch(/^### 📝 Demo \(10:00-\d{2}:\d{2}\)$/);
+
     (DailyFileResolver.today as jest.Mock).mockRestore();
   });
 });
