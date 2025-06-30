@@ -252,6 +252,74 @@ describe('startSession', () => {
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
   });
+
+  it('shows help output for /help command', async () => {
+    const input = Readable.from([]) as NodeJS.ReadStream;
+    Object.defineProperty(input, 'isTTY', { value: false });
+    const chunks: Buffer[] = [];
+    const output = new Writable({
+      write(chunk, _e, cb) {
+        chunks.push(Buffer.from(chunk));
+        cb();
+      },
+    }) as NodeJS.WriteStream;
+
+    const emitter = new EventEmitter() as any;
+    emitter.close = () => emitter.emit('close');
+    mockedReadline.createInterface.mockImplementationOnce(() => {
+      setImmediate(() => {
+        emitter.emit('line', '/help');
+        emitter.emit('line', '/end');
+        emitter.emit('close');
+      });
+      return emitter as any;
+    });
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    await startSession('Help', input, output);
+
+    const text = Buffer.concat(chunks).toString();
+    expect(text).toContain('Available commands');
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
+
+  it('ignores invalid tag names and links', async () => {
+    const input = Readable.from([]) as NodeJS.ReadStream;
+    Object.defineProperty(input, 'isTTY', { value: false });
+    const output = new Writable({ write(_c, _e, cb) { cb(); } }) as NodeJS.WriteStream;
+
+    const emitter = new EventEmitter() as any;
+    emitter.close = () => emitter.emit('close');
+    mockedReadline.createInterface.mockImplementationOnce(() => {
+      setImmediate(() => {
+        emitter.emit('line', 'note');
+        emitter.emit('line', '/tag bad tag');
+        emitter.emit('line', '/link invalid');
+        emitter.emit('line', '/link [[good]]');
+        emitter.emit('line', '/end');
+        emitter.emit('close');
+      });
+      return emitter as any;
+    });
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    const ctx = await startSession('Validate', input, output);
+
+    const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
+    expect(lines[2]).toBe('note [[good]]');
+    expect(ctx.buffer).toEqual(['note [[good]]']);
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
 });
 
 describe('saveSession', () => {

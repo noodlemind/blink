@@ -75,7 +75,7 @@ Blink is a keyboard‑first, text‑only CLI that lets you capture ideas in a bl
 
 ### 5.3 Session / Meeting
 
-* `blink meet start <title>` opens raw‑mode buffer; slash helpers `/todo`, `/tag`, `/link`, `/end`, `/cancel`.
+* `blink meet start <title>` opens raw‑mode buffer; slash helpers `/todo`, `/tag`, `/link`, `/end`, `/cancel`, `/help`.
 * Header `### 📝 <title> (start–end)` inserted on `/end`.
 
 ---

@@ -24,6 +24,64 @@ export class SessionContext {
   }
 }
 
+function isValidTag(tag: string): boolean {
+  return /^[A-Za-z0-9_-]+$/.test(tag);
+}
+
+function parseWikiLink(text: string): string | null {
+  const match = text.match(/^\[\[([^\]]+)\]\]$/);
+  return match ? match[1] : null;
+}
+
+function processCommand(
+  ctx: SessionContext,
+  iface: readline.Interface,
+  output: NodeJS.WriteStream,
+  cmd: string,
+  rest: string,
+  original: string,
+): void {
+  switch (cmd) {
+    case '/end':
+      iface.close();
+      break;
+    case '/cancel':
+      ctx.cancelled = true;
+      ctx.buffer = [];
+      iface.close();
+      break;
+    case '/todo':
+      if (rest) {
+        ctx.addLine(`- [ ] ${rest}`);
+      } else if (ctx.buffer.length > 0) {
+        ctx.buffer[ctx.buffer.length - 1] =
+          `- [ ] ${ctx.buffer[ctx.buffer.length - 1]}`;
+      }
+      break;
+    case '/tag':
+      if (ctx.buffer.length > 0 && rest && isValidTag(rest)) {
+        ctx.buffer[ctx.buffer.length - 1] += ` #${rest}`;
+      }
+      break;
+    case '/link':
+      if (ctx.buffer.length > 0) {
+        const target = parseWikiLink(rest);
+        if (target) {
+          ctx.buffer[ctx.buffer.length - 1] += ` [[${target}]]`;
+        }
+      }
+      break;
+    case '/help':
+      output.write(
+        'Available commands: /end /cancel /todo [/text] /tag <name> ' +
+          '/link [[target]] /help\n',
+      );
+      break;
+    default:
+      ctx.addLine(original);
+  }
+}
+
 export function saveSession(ctx: SessionContext): string {
   const file = DailyFileResolver.today();
   const startStr = ctx.start.toLocaleTimeString('en-US', {
@@ -66,7 +124,9 @@ export async function startSession(
       input.setRawMode(true);
     }
 
-    output.write(`Starting session "${sanitized}". Type /end to finish or /cancel to abort\n`);
+    output.write(
+      `Starting session "${sanitized}". Type /help for commands\n`,
+    );
 
     iface.on('line', (line: string) => {
       const trimmed = line.trim();
@@ -78,37 +138,7 @@ export async function startSession(
       const [cmd, ...restParts] = trimmed.split(' ');
       const rest = restParts.join(' ');
 
-      switch (cmd) {
-        case '/end':
-          iface.close();
-          break;
-        case '/cancel':
-          ctx.cancelled = true;
-          ctx.buffer = [];
-          iface.close();
-          break;
-        case '/todo':
-          if (rest) {
-            ctx.addLine(`- [ ] ${rest}`);
-          } else if (ctx.buffer.length > 0) {
-            ctx.buffer[ctx.buffer.length - 1] = `- [ ] ${ctx.buffer[ctx.buffer.length - 1]}`;
-          }
-          break;
-        case '/tag':
-          if (ctx.buffer.length > 0 && rest) {
-            ctx.buffer[ctx.buffer.length - 1] += ` #${rest}`;
-          }
-          break;
-        case '/link':
-          if (ctx.buffer.length > 0 && rest) {
-            const linkMatch = rest.match(/\[\[([^\]]+)\]\]/);
-            const target = linkMatch ? linkMatch[1] : rest;
-            ctx.buffer[ctx.buffer.length - 1] += ` [[${target}]]`;
-          }
-          break;
-        default:
-          ctx.addLine(line);
-      }
+      processCommand(ctx, iface, output, cmd, rest, line);
     });
 
     await new Promise<void>((resolve) => {
