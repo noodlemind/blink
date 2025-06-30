@@ -11,6 +11,8 @@ export class SessionContext {
 
   buffer: string[];
 
+  cancelled = false;
+
   constructor(title: string) {
     this.title = title;
     this.start = new Date();
@@ -19,6 +21,64 @@ export class SessionContext {
 
   addLine(line: string): void {
     this.buffer.push(line);
+  }
+}
+
+function isValidTag(tag: string): boolean {
+  return /^[A-Za-z0-9_-]+$/.test(tag);
+}
+
+function parseWikiLink(text: string): string | null {
+  const match = text.match(/^\[\[([^\]]+)\]\]$/);
+  return match ? match[1] : null;
+}
+
+function processCommand(
+  ctx: SessionContext,
+  iface: readline.Interface,
+  output: NodeJS.WriteStream,
+  cmd: string,
+  rest: string,
+  original: string,
+): void {
+  switch (cmd) {
+    case '/end':
+      iface.close();
+      break;
+    case '/cancel':
+      ctx.cancelled = true;
+      ctx.buffer = [];
+      iface.close();
+      break;
+    case '/todo':
+      if (rest) {
+        ctx.addLine(`- [ ] ${rest}`);
+      } else if (ctx.buffer.length > 0) {
+        ctx.buffer[ctx.buffer.length - 1] =
+          `- [ ] ${ctx.buffer[ctx.buffer.length - 1]}`;
+      }
+      break;
+    case '/tag':
+      if (ctx.buffer.length > 0 && rest && isValidTag(rest)) {
+        ctx.buffer[ctx.buffer.length - 1] += ` #${rest}`;
+      }
+      break;
+    case '/link':
+      if (ctx.buffer.length > 0) {
+        const target = parseWikiLink(rest);
+        if (target) {
+          ctx.buffer[ctx.buffer.length - 1] += ` [[${target}]]`;
+        }
+      }
+      break;
+    case '/help':
+      output.write(
+        'Available commands: /end /cancel /todo [/text] /tag <name> ' +
+          '/link [[target]] /help\n',
+      );
+      break;
+    default:
+      ctx.addLine(original);
   }
 }
 
@@ -64,14 +124,21 @@ export async function startSession(
       input.setRawMode(true);
     }
 
-    output.write(`Starting session "${sanitized}". Type /end to finish\n`);
+    output.write(
+      `Starting session "${sanitized}". Type /help for commands\n`,
+    );
 
     iface.on('line', (line: string) => {
-      if (line.trim() === '/end') {
-        iface.close();
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('/')) {
+        ctx.addLine(line);
         return;
       }
-      ctx.addLine(line);
+
+      const [cmd, ...restParts] = trimmed.split(' ');
+      const rest = restParts.join(' ');
+
+      processCommand(ctx, iface, output, cmd, rest, line);
     });
 
     await new Promise<void>((resolve) => {
@@ -84,8 +151,10 @@ export async function startSession(
     restoreRaw();
   }
 
-  ctx.end = new Date();
-  const file = saveSession(ctx);
-  output.write(`\u2713 session saved to ${file}\n`);
+  if (!ctx.cancelled) {
+    ctx.end = new Date();
+    const file = saveSession(ctx);
+    output.write(`\u2713 session saved to ${file}\n`);
+  }
   return ctx;
 }
