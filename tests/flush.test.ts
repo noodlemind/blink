@@ -1,12 +1,12 @@
 import Flush from '../src/commands/flush';
-
 jest.mock('../src/core/fallback', () => {
   const flush = jest.fn();
-  return { __esModule: true, default: { instance: { flush } }, __flushMock: flush };
+  return {
+    __esModule: true,
+    default: { instance: { flush } },
+    __flushMock: flush,
+  };
 });
-
-import FallbackQueue from '../src/core/fallback';
-
 const { __flushMock } = jest.requireMock('../src/core/fallback');
 
 describe('flush command', () => {
