@@ -59,7 +59,8 @@ export async function checkRecovery(promptFn = defaultPrompt): Promise<void> {
   const dir = recoveryDir();
   if (!fs.existsSync(dir)) return;
   const files = fs.readdirSync(dir).filter((f) => f.endsWith('.buf'));
-  for (const f of files) {
+
+  const tasks = files.map(async (f) => {
     const full = path.join(dir, f);
     let state: RecoveryState | undefined;
     try {
@@ -69,8 +70,9 @@ export async function checkRecovery(promptFn = defaultPrompt): Promise<void> {
     }
     if (!state) {
       fs.unlinkSync(full);
-      continue;
+      return;
     }
+
     const yes = await promptFn(`Recover session "${state.title}" from ${f}? (y/N) `);
     if (yes) {
       const ctx = new SessionContext(state.title);
@@ -78,8 +80,10 @@ export async function checkRecovery(promptFn = defaultPrompt): Promise<void> {
       ctx.buffer = state.buffer;
       ctx.end = new Date();
       await saveSession(ctx);
-      console.log(`Recovered session \"${state.title}\"`);
+      console.log(`Recovered session "${state.title}"`);
     }
     fs.unlinkSync(full);
-  }
+  });
+
+  await Promise.all(tasks);
 }
