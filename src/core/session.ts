@@ -1,6 +1,6 @@
-import * as fs from 'fs';
 import * as readline from 'node:readline';
 import DailyFileResolver from './daily';
+import { inboxAppend } from './inbox';
 
 export class SessionContext {
   title: string;
@@ -82,7 +82,7 @@ function processCommand(
   }
 }
 
-export function saveSession(ctx: SessionContext): string {
+export async function saveSession(ctx: SessionContext): Promise<string> {
   const file = DailyFileResolver.today();
   const startStr = ctx.start.toLocaleTimeString('en-US', {
     hour: '2-digit',
@@ -97,7 +97,7 @@ export function saveSession(ctx: SessionContext): string {
   });
   const header = `### 📝 ${ctx.title} (${startStr}-${endStr})`;
   const body = ctx.buffer.join('\n');
-  fs.appendFileSync(file, `${header}\n${body}\n\n`);
+  await inboxAppend(`${header}\n${body}`);
   return file;
 }
 
@@ -153,7 +153,7 @@ export async function startSession(
 
   if (!ctx.cancelled) {
     ctx.end = new Date();
-    const file = saveSession(ctx);
+    const file = await saveSession(ctx);
     output.write(`\u2713 session saved to ${file}\n`);
   }
   return ctx;
