@@ -1,6 +1,5 @@
 import * as readline from 'node:readline';
-import DailyFileResolver from './daily';
-import { inboxAppend } from './inbox';
+import { inboxAppendRaw } from './inbox';
 
 export class SessionContext {
   title: string;
@@ -83,7 +82,6 @@ function processCommand(
 }
 
 export async function saveSession(ctx: SessionContext): Promise<string> {
-  const file = DailyFileResolver.today();
   const startStr = ctx.start.toLocaleTimeString('en-US', {
     hour: '2-digit',
     minute: '2-digit',
@@ -97,8 +95,8 @@ export async function saveSession(ctx: SessionContext): Promise<string> {
   });
   const header = `### 📝 ${ctx.title} (${startStr}-${endStr})`;
   const body = ctx.buffer.join('\n');
-  await inboxAppend(`${header}\n${body}`);
-  return file;
+  const note = await inboxAppendRaw(`${header}\n${body}`);
+  return note.filepath;
 }
 
 export async function startSession(
