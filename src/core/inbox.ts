@@ -45,3 +45,25 @@ export async function inboxAppend(text: string, _ctx?: CaptureContext): Promise<
     lineNumber,
   };
 }
+
+/**
+ * Appends text to the inbox without prepending a timestamp.
+ * Useful for multi-line blocks that already contain their own header.
+ */
+export async function inboxAppendRaw(text: string, _ctx?: CaptureContext): Promise<NoteRef> {
+  const filepath = DailyFileResolver.today();
+  const timestamp = new Date().toISOString();
+
+  const currentContent = fs.existsSync(filepath) ? fs.readFileSync(filepath, 'utf8') : '';
+  const lineNumber = currentContent.split('\n').filter(line => line.trim()).length + 1;
+
+  const id = `${timestamp.replace(/[:.]/g, '')}-${lineNumber}`;
+  fs.appendFileSync(filepath, `${text}\n`);
+
+  return {
+    id,
+    timestamp,
+    filepath,
+    lineNumber,
+  };
+}

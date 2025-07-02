@@ -146,7 +146,7 @@
         {
           "id": "T-4.3",
           "title": "Session Save with Header",
-          "status": "open",
+          "status": "completed",
           "priority": "high",
           "dependencies": ["T-4.2", "T-2.9"],
           "implementation": {

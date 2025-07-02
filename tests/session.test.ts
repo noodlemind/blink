@@ -337,7 +337,7 @@ describe('saveSession', () => {
     delete process.env.BLINK_HOME;
   });
 
-  it('writes a header using provided end time', () => {
+  it('writes a header using provided end time', async () => {
     const ctx = new SessionContext('Demo');
     ctx.start = new Date('2025-06-07T10:00:00Z');
     ctx.end = new Date('2025-06-07T11:00:00Z');
@@ -348,7 +348,7 @@ describe('saveSession', () => {
     fs.writeFileSync(expectedFile, '# 2025-06-07\n');
     jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
 
-    const file = saveSession(ctx);
+    const file = await saveSession(ctx);
     expect(file).toBe(expectedFile);
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
     expect(lines[1]).toBe('### 📝 Demo (10:00-11:00)');
@@ -357,7 +357,7 @@ describe('saveSession', () => {
     (DailyFileResolver.today as jest.Mock).mockRestore();
   });
 
-  it('uses current time when end not set', () => {
+  it('uses current time when end not set', async () => {
     const ctx = new SessionContext('Demo');
     ctx.start = new Date('2025-06-07T10:00:00Z');
     ctx.addLine('line');
@@ -367,7 +367,7 @@ describe('saveSession', () => {
     fs.writeFileSync(expectedFile, '# 2025-06-07\n');
     jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
 
-    const file = saveSession(ctx);
+    const file = await saveSession(ctx);
     expect(file).toBe(expectedFile);
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
     expect(lines[1]).toMatch(/^### 📝 Demo \(10:00-\d{2}:\d{2}\)$/);
