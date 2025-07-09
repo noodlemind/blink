@@ -355,6 +355,98 @@ describe('startSession', () => {
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
   });
+
+  it('does not tag when no note line exists', async () => {
+    const input = Readable.from([]) as NodeJS.ReadStream;
+    Object.defineProperty(input, 'isTTY', { value: false });
+    const output = new Writable({ write(_c, _e, cb) { cb(); } }) as NodeJS.WriteStream;
+
+    const emitter = new EventEmitter() as any;
+    emitter.close = () => emitter.emit('close');
+    mockedReadline.createInterface.mockImplementationOnce(() => {
+      setImmediate(() => {
+        emitter.emit('line', '/tag todo');
+        emitter.emit('line', '/end');
+        emitter.emit('close');
+      });
+      return emitter as any;
+    });
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    const ctx = await startSession('NoTag', input, output);
+
+    const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
+    expect(lines[0]).toBe('# 2025-06-07');
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toMatch(/^### 📝 NoTag/);
+    expect(ctx.buffer).toEqual([]);
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
+
+  it('does not link when no note line exists', async () => {
+    const input = Readable.from([]) as NodeJS.ReadStream;
+    Object.defineProperty(input, 'isTTY', { value: false });
+    const output = new Writable({ write(_c, _e, cb) { cb(); } }) as NodeJS.WriteStream;
+
+    const emitter = new EventEmitter() as any;
+    emitter.close = () => emitter.emit('close');
+    mockedReadline.createInterface.mockImplementationOnce(() => {
+      setImmediate(() => {
+        emitter.emit('line', '/link [[X]]');
+        emitter.emit('line', '/end');
+        emitter.emit('close');
+      });
+      return emitter as any;
+    });
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    const ctx = await startSession('NoLink', input, output);
+
+    const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
+    expect(lines[0]).toBe('# 2025-06-07');
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toMatch(/^### 📝 NoLink/);
+    expect(ctx.buffer).toEqual([]);
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
+
+  it('toggles raw mode when cancelling a tty session', async () => {
+    const input = Readable.from([]) as NodeJS.ReadStream;
+    Object.defineProperty(input, 'isTTY', { value: true });
+    const setRaw = jest.fn();
+    Object.defineProperty(input, 'setRawMode', { value: setRaw });
+    const output = new Writable({ write(_c, _e, cb) { cb(); } }) as NodeJS.WriteStream;
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    const emitter = new EventEmitter() as any;
+    emitter.close = () => emitter.emit('close');
+    mockedReadline.createInterface.mockImplementationOnce(() => {
+      setImmediate(() => {
+        emitter.emit('line', '/cancel');
+      });
+      return emitter as any;
+    });
+
+    await startSession('RawCancel', input, output);
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+
+    expect(setRaw.mock.calls).toEqual([[true], [false]]);
+  });
 });
 
 describe('saveSession', () => {
