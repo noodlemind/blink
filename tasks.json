@@ -168,11 +168,11 @@
         {
           "id": "T-4.5",
           "title": "Session Tests",
-          "status": "open",
+          "status": "completed",
           "priority": "medium",
           "dependencies": ["T-4.1", "T-4.2", "T-4.3", "T-4.4"],
           "implementation": {
-            "files": ["test/commands/meet.test.ts"]
+            "files": ["tests/meet.test.ts"]
           }
         }
       ]
