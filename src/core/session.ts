@@ -1,5 +1,10 @@
 import * as readline from 'node:readline';
 import { inboxAppendRaw } from './inbox';
+import {
+  createRecoveryFile,
+  updateRecoveryFile,
+  removeRecoveryFile,
+} from './recovery';
 
 export class SessionContext {
   title: string;
@@ -111,6 +116,7 @@ export async function startSession(
 
   const ctx = new SessionContext(sanitized);
   const iface = readline.createInterface({ input, output, terminal: true });
+  const recoveryPath = createRecoveryFile(ctx);
 
   const restoreRaw =
     input.isTTY && typeof input.setRawMode === 'function'
@@ -130,13 +136,12 @@ export async function startSession(
       const trimmed = line.trim();
       if (!trimmed.startsWith('/')) {
         ctx.addLine(line);
-        return;
+      } else {
+        const [cmd, ...restParts] = trimmed.split(' ');
+        const rest = restParts.join(' ');
+        processCommand(ctx, iface, output, cmd, rest, line);
       }
-
-      const [cmd, ...restParts] = trimmed.split(' ');
-      const rest = restParts.join(' ');
-
-      processCommand(ctx, iface, output, cmd, rest, line);
+      updateRecoveryFile(recoveryPath, ctx);
     });
 
     await new Promise<void>((resolve) => {
@@ -154,5 +159,6 @@ export async function startSession(
     const file = await saveSession(ctx);
     output.write(`\u2713 session saved to ${file}\n`);
   }
+  removeRecoveryFile(recoveryPath);
   return ctx;
 }

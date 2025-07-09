@@ -6,6 +6,7 @@ import { EventEmitter } from 'events';
 import * as readline from 'node:readline';
 import DailyFileResolver from '../src/core/daily';
 import { startSession, saveSession, SessionContext } from '../src/core/session';
+import { checkRecovery } from '../src/core/recovery';
 import PathService from '../src/core/paths';
 import ConfigService from '../src/core/config';
 
@@ -60,6 +61,40 @@ describe('startSession', () => {
     expect(lines[1]).toMatch(/^### 📝 Demo/);
     expect(lines.slice(2)).toEqual(['one', 'two']);
     expect(ctx.buffer).toEqual(['one', 'two']);
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
+
+  it('creates and removes recovery buffer', async () => {
+    const input = Readable.from([]) as unknown as NodeJS.ReadStream;
+    Object.defineProperty(input, 'isTTY', { value: false });
+    const output = new Writable({ write(_c, _e, cb) { cb(); } }) as NodeJS.WriteStream;
+
+    const emitter = new EventEmitter() as any;
+    emitter.close = () => emitter.emit('close');
+    mockedReadline.createInterface.mockImplementationOnce(() => emitter as any);
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    const promise = startSession('Recover', input, output);
+
+    emitter.emit('line', 'draft');
+    await new Promise((r) => setImmediate(r));
+    const recDir = path.join(tmpDir, 'recovery');
+    const files = fs.readdirSync(recDir).filter((f) => f.endsWith('.buf'));
+    expect(files).toHaveLength(1);
+    const state = JSON.parse(fs.readFileSync(path.join(recDir, files[0]), 'utf8'));
+    expect(state.buffer).toEqual(['draft']);
+
+    emitter.emit('line', '/end');
+    emitter.emit('close');
+    const ctx = await promise;
+
+    expect(fs.readdirSync(recDir)).toHaveLength(0);
+    expect(ctx.buffer).toEqual(['draft']);
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
   });
@@ -371,6 +406,99 @@ describe('saveSession', () => {
     expect(file).toBe(expectedFile);
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
     expect(lines[1]).toMatch(/^### 📝 Demo \(10:00-\d{2}:\d{2}\)$/);
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
+});
+
+describe('checkRecovery', () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'blink-recover-'));
+    process.env.BLINK_HOME = tmpDir;
+    delete (PathService as any).instanceRef;
+    delete (ConfigService as any).instanceRef;
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    delete process.env.BLINK_HOME;
+  });
+
+  it('restores buffer when user accepts', async () => {
+    const recDir = path.join(tmpDir, 'recovery');
+    fs.mkdirSync(recDir, { recursive: true });
+    const state = { title: 'Crash', start: new Date('2025-06-07T10:00:00Z').toISOString(), buffer: ['line'] };
+    fs.writeFileSync(path.join(recDir, 'test.buf'), JSON.stringify(state));
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    const prompt = jest.fn().mockResolvedValue(true);
+    await checkRecovery(prompt);
+
+    const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
+    expect(lines[2]).toBe('line');
+    expect(fs.readdirSync(recDir)).toHaveLength(0);
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
+
+  it('discards buffer when user declines', async () => {
+    const recDir = path.join(tmpDir, 'recovery');
+    fs.mkdirSync(recDir, { recursive: true });
+    const state = { title: 'Crash', start: new Date().toISOString(), buffer: ['x'] };
+    fs.writeFileSync(path.join(recDir, 'test.buf'), JSON.stringify(state));
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    const prompt = jest.fn().mockResolvedValue(false);
+    await checkRecovery(prompt);
+
+    const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
+    expect(lines).toEqual(['# 2025-06-07']);
+    expect(fs.readdirSync(recDir)).toHaveLength(0);
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
+
+  it('ignores invalid recovery files', async () => {
+    const recDir = path.join(tmpDir, 'recovery');
+    fs.mkdirSync(recDir, { recursive: true });
+    fs.writeFileSync(path.join(recDir, 'bad.buf'), '{ not json');
+
+    await expect(checkRecovery(jest.fn())).resolves.toBeUndefined();
+    expect(fs.readdirSync(recDir)).toHaveLength(0);
+  });
+
+  it('does nothing when directory missing', async () => {
+    await expect(checkRecovery(jest.fn())).resolves.toBeUndefined();
+  });
+
+  it('uses default prompt', async () => {
+    const recDir = path.join(tmpDir, 'recovery');
+    fs.mkdirSync(recDir, { recursive: true });
+    const state = { title: 'Prompt', start: new Date().toISOString(), buffer: ['x'] };
+    fs.writeFileSync(path.join(recDir, 'p.buf'), JSON.stringify(state));
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    const question = jest.fn((_q: string, cb: (a: string) => void) => cb('y'));
+    mockedReadline.createInterface.mockReturnValueOnce({ question, close: jest.fn() } as any);
+
+    await checkRecovery();
+
+    const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
+    expect(lines[2]).toBe('x');
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
   });

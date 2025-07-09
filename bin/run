@@ -18,6 +18,9 @@ try {
   if (typeof mod.init === 'function') {
     await mod.init();
   }
+  if (typeof mod.checkRecovery === 'function') {
+    await mod.checkRecovery();
+  }
   await mod.run();
 } catch (err) {
   await handle(err);

@@ -157,11 +157,11 @@
         {
           "id": "T-4.4",
           "title": "Crash Recovery Buffer",
-          "status": "open",
+          "status": "completed",
           "priority": "medium",
           "dependencies": ["T-4.1"],
           "implementation": {
-            "files": ["src/core/session.ts"],
+            "files": ["src/core/session.ts", "src/core/recovery.ts"],
             "recoveryPath": "~/blink/recovery/"
           }
         },
