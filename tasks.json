@@ -184,7 +184,7 @@
         {
           "id": "T-5.1",
           "title": "Template Service Implementation",
-          "status": "open",
+          "status": "completed",
           "priority": "medium",
           "dependencies": [],
           "implementation": {
