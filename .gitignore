@@ -52,9 +52,9 @@ Thumbs.db
 *.temp
 .cache/
 
-# Package manager lock files (keep package-lock.json but ignore others)
+# Package manager lock files (keep pnpm-lock.yaml but ignore others)
 yarn.lock
-pnpm-lock.yaml
+package-lock.json
 
 # Jest cache
 .jest/

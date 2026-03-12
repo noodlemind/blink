@@ -11,7 +11,7 @@
   ],
   "scripts": {
     "build": "tsc",
-    "prepack": "npm run build",
+    "prepack": "pnpm run build",
     "lint": "cross-env ESLINT_USE_FLAT_CONFIG=false eslint src --ext .ts",
     "format": "prettier --write \"src/**/*.ts\"",
     "test": "cross-env NODE_OPTIONS=\"--experimental-vm-modules --no-warnings\" jest --coverage --passWithNoTests --forceExit"
@@ -51,6 +51,10 @@
     "url": "https://github.com/noodlemind/clype/issues"
   },
   "homepage": "https://github.com/noodlemind/clype/tree/main/blink#readme",
+  "packageManager": "pnpm@10.15.1",
+  "pnpm": {
+    "onlyBuiltDependencies": ["classic-level"]
+  },
   "engines": {
     "node": ">=18.0.0"
   },
