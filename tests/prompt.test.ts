@@ -90,6 +90,70 @@ describe('prompt helpers', () => {
       },
     ]);
   });
+
+  it('keeps timestamp-like body lines inside multiline entries', () => {
+    const content = [
+      '# 2025-06-07',
+      '09:20 kickoff',
+      'details first',
+      '09:30 agenda item',
+      'more detail',
+      '### 📝 Weekly sync (10:00-10:30)',
+      '10:15 discuss blockers',
+      'wrap up',
+      '11:00 standalone note',
+    ].join('\n');
+
+    expect(parseDailyEntries(content)).toEqual([
+      {
+        preview: 'kickoff',
+        text: '09:20 kickoff\ndetails first\n09:30 agenda item\nmore detail',
+        time: '09:20',
+      },
+      {
+        preview: 'Weekly sync',
+        text: '### 📝 Weekly sync (10:00-10:30)\n10:15 discuss blockers\nwrap up',
+        time: '10:00',
+      },
+      {
+        preview: 'standalone note',
+        text: '11:00 standalone note',
+        time: '11:00',
+      },
+    ]);
+  });
+
+  it('keeps timestamp-like body lines inside plain entries', () => {
+    const content = [
+      '# 2025-06-07',
+      'plain intro',
+      '09:30 still plain body',
+    ].join('\n');
+
+    expect(parseDailyEntries(content)).toEqual([
+      {
+        preview: 'plain intro',
+        text: 'plain intro\n09:30 still plain body',
+      },
+    ]);
+  });
+
+  it('keeps backward-timed body lines inside multiline notes', () => {
+    const content = [
+      '# 2025-06-07',
+      '10:00 current note',
+      'details',
+      '09:45 earlier body line',
+    ].join('\n');
+
+    expect(parseDailyEntries(content)).toEqual([
+      {
+        preview: 'current note',
+        text: '10:00 current note\ndetails\n09:45 earlier body line',
+        time: '10:00',
+      },
+    ]);
+  });
 });
 
 describe('startCapturePrompt', () => {

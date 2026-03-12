@@ -678,4 +678,30 @@ describe('checkRecovery', () => {
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
   });
+
+  it('joins recovery paths when reading legacy buffers', async () => {
+    const legacyDir = path.join(tmpDir, 'recovery');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyDir, 'legacy.buf'),
+      JSON.stringify({
+        title: 'Legacy',
+        start: new Date().toISOString(),
+        buffer: ['legacy line'],
+      }),
+    );
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+    const joinSpy = jest.spyOn(path, 'join');
+
+    await checkRecovery();
+
+    expect(joinSpy).toHaveBeenCalledWith(legacyDir, 'legacy.buf');
+
+    joinSpy.mockRestore();
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
 });

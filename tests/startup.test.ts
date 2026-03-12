@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 
 describe('startup routing', () => {
-  const commands = new Set(['block', 'meet', 'flush', 'search', 'query']);
+  const commands = new Set(['block', 'meet', 'flush', 'quick']);
 
   it('opens the prompt for interactive bare blink', () => {
     expect(resolveStartupAction([], true, true, commands)).toEqual({
@@ -28,6 +28,23 @@ describe('startup routing', () => {
   it('routes known commands through oclif', () => {
     expect(resolveStartupAction(['meet', 'start'], true, true, commands)).toEqual({
       mode: 'command',
+    });
+  });
+
+  it('routes built-in flags through oclif', () => {
+    expect(resolveStartupAction(['--help'], true, true, commands)).toEqual({
+      mode: 'command',
+    });
+  });
+
+  it('keeps ambiguous command-like note text as a quick capture', () => {
+    expect(resolveStartupAction(['meet', 'with', 'product'], true, true, commands)).toEqual({
+      mode: 'quick',
+      noteText: 'meet with product',
+    });
+    expect(resolveStartupAction(['-', '[', ']', 'buy', 'milk'], true, true, commands)).toEqual({
+      mode: 'quick',
+      noteText: '- [ ] buy milk',
     });
   });
 

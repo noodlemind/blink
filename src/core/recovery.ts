@@ -61,7 +61,7 @@ export async function checkRecovery(promptFn = defaultPrompt): Promise<void> {
     const files = fs.readdirSync(dir).filter((f) => f.endsWith('.buf'));
 
     for (const fileName of files) {
-      const fullPath = `${dir}/${fileName}`;
+      const fullPath = path.join(dir, fileName);
       let state: RecoveryState | undefined;
 
       try {

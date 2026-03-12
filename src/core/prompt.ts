@@ -29,6 +29,13 @@ export interface PromptEntry {
   time?: string;
 }
 
+interface PendingEntry {
+  kind: 'note' | 'session' | 'plain';
+  preview: string;
+  lines: string[];
+  time?: string;
+}
+
 interface ParsedCommand {
   name: string;
   argText: string;
@@ -139,7 +146,57 @@ export function parseDailyEntries(content: string): PromptEntry[] {
   const lines = content.split(/\r?\n/);
   const bodyLines = lines[0]?.startsWith('# ') ? lines.slice(1) : lines;
   const entries: PromptEntry[] = [];
-  let current: { time?: string; preview: string; lines: string[] } | null = null;
+  let current: PendingEntry | null = null;
+
+  const isSessionHeader = (line: string): RegExpMatchArray | null =>
+    line.match(/^### 📝 (.+?) \((\d{2}:\d{2})-(\d{2}:\d{2})\)$/);
+
+  const isTimedNote = (line: string): RegExpMatchArray | null =>
+    line.match(/^(\d{2}:\d{2})\s+(.*)$/);
+
+  const isTopLevelStarter = (line: string | undefined): boolean =>
+    Boolean(line && (isSessionHeader(line) || isTimedNote(line)));
+
+  const shouldTreatTimedLineAsContinuation = (
+    entry: PendingEntry,
+    noteTime: string,
+    nextLine: string | undefined,
+  ): boolean => {
+    if (entry.kind === 'plain') {
+      return true;
+    }
+
+    if (entry.time && noteTime < entry.time) {
+      return true;
+    }
+
+    if (entry.kind === 'session') {
+      return Boolean(
+        nextLine
+        && nextLine.trim().length > 0
+        && !isTopLevelStarter(nextLine),
+      );
+    }
+
+    return Boolean(
+      entry.lines.length > 1
+      && nextLine
+      && nextLine.trim().length > 0
+      && !isTopLevelStarter(nextLine),
+    );
+  };
+
+  const shouldStartTimedEntry = (
+    entry: PendingEntry | null,
+    noteTime: string,
+    nextLine: string | undefined,
+  ): boolean => {
+    if (!entry) {
+      return true;
+    }
+
+    return !shouldTreatTimedLineAsContinuation(entry, noteTime, nextLine);
+  };
 
   const pushCurrent = (): void => {
     if (!current) return;
@@ -157,13 +214,16 @@ export function parseDailyEntries(content: string): PromptEntry[] {
     current = null;
   };
 
-  for (const line of bodyLines) {
-    const sessionMatch = line.match(/^### 📝 (.+?) \((\d{2}:\d{2})-(\d{2}:\d{2})\)$/);
-    const noteMatch = line.match(/^(\d{2}:\d{2})\s+(.*)$/);
+  for (let index = 0; index < bodyLines.length; index += 1) {
+    const line = bodyLines[index];
+    const nextLine = bodyLines[index + 1];
+    const sessionMatch = isSessionHeader(line);
+    const noteMatch = isTimedNote(line);
 
     if (sessionMatch) {
       pushCurrent();
       current = {
+        kind: 'session',
         time: sessionMatch[2],
         preview: sessionMatch[1],
         lines: [line],
@@ -171,13 +231,19 @@ export function parseDailyEntries(content: string): PromptEntry[] {
       continue;
     }
 
-    if (noteMatch) {
+    if (noteMatch && shouldStartTimedEntry(current, noteMatch[1], nextLine)) {
       pushCurrent();
       current = {
+        kind: 'note',
         time: noteMatch[1],
         preview: noteMatch[2],
         lines: [line],
       };
+      continue;
+    }
+
+    if (noteMatch && current) {
+      current.lines.push(line);
       continue;
     }
 
@@ -187,6 +253,7 @@ export function parseDailyEntries(content: string): PromptEntry[] {
       }
 
       current = {
+        kind: 'plain',
         preview: line.trim(),
         lines: [line],
       };

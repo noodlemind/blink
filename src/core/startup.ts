@@ -23,6 +23,12 @@ const BUILTIN_COMMANDS = new Set([
   '-v',
 ]);
 
+const BUILTIN_FLAGS = new Set(['--help', '-h', '--version', '-v']);
+const EXACT_COMMANDS = new Set(['block', 'flush']);
+const SUBCOMMAND_COMMANDS = new Map([
+  ['meet', new Set(['start'])],
+]);
+
 export function readCommandNames(commandsDir: string): Set<string> {
   if (!fs.existsSync(commandsDir)) {
     return new Set(BUILTIN_COMMANDS);
@@ -58,7 +64,23 @@ export function resolveStartupAction(
   }
 
   const [firstArg] = argv;
-  if (firstArg.startsWith('-') || commandNames.has(firstArg)) {
+  // Only route forms that are unambiguously commands. Bare-note capture should
+  // win when the first token could reasonably be note text.
+  if (BUILTIN_FLAGS.has(firstArg) && argv.length === 1) {
+    return { mode: 'command' };
+  }
+
+  if (
+    !firstArg.startsWith('-')
+    && commandNames.has(firstArg)
+    && (
+      (EXACT_COMMANDS.has(firstArg) && argv.length === 1)
+      || Boolean(
+        argv[1]
+        && SUBCOMMAND_COMMANDS.get(firstArg)?.has(argv[1]),
+      )
+    )
+  ) {
     return { mode: 'command' };
   }
 
