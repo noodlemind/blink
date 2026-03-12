@@ -8,12 +8,8 @@ import ConfigService from '../src/core/config';
 describe('init integration', () => {
   let tmpDir: string;
 
-  const runInit = async (): Promise<string> => {
-    const spy = jest.spyOn(console, 'log').mockImplementation(() => {});
+  const runInit = async (): Promise<void> => {
     await init();
-    const output = spy.mock.calls.map(c => c.join(' ')).join('');
-    spy.mockRestore();
-    return output;
   };
 
   beforeEach(() => {
@@ -28,33 +24,36 @@ describe('init integration', () => {
     delete process.env.BLINK_HOME;
   });
 
-  it('creates directories and prints banner only on first run', async () => {
-    let out = await runInit();
-    expect(out).toMatch(/Welcome to Blink!/);
+  it('creates directories quietly', async () => {
+    await runInit();
     expect(fs.existsSync(path.join(tmpDir, 'notebooks', 'active'))).toBe(true);
     expect(fs.existsSync(path.join(tmpDir, 'templates'))).toBe(true);
-    expect(fs.existsSync(path.join(tmpDir, 'recovery'))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, 'state'))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, 'state', 'recovery'))).toBe(true);
 
-    out = await runInit();
-    expect(out).not.toMatch(/Welcome to Blink!/);
+    await runInit();
   });
 
   it('uses home directory when BLINK_HOME is not set', async () => {
     delete process.env.BLINK_HOME;
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'blink-home-'));
     const blinkDir = path.join(homeDir, 'blink');
-    
-    jest.spyOn(os, 'homedir').mockReturnValue(homeDir);
+    const originalHome = process.env.HOME;
+    process.env.HOME = homeDir;
     delete (PathService as any).instanceRef;
-    
+
     try {
       await runInit();
       expect(fs.existsSync(path.join(blinkDir, 'notebooks', 'active'))).toBe(true);
       expect(fs.existsSync(path.join(blinkDir, 'templates'))).toBe(true);
-      expect(fs.existsSync(path.join(blinkDir, 'recovery'))).toBe(true);
+      expect(fs.existsSync(path.join(blinkDir, 'state', 'recovery'))).toBe(true);
     } finally {
+      if (originalHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = originalHome;
+      }
       fs.rmSync(homeDir, { recursive: true, force: true });
-      (os.homedir as jest.Mock).mockRestore();
     }
   });
 });

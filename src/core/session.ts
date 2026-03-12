@@ -37,23 +37,37 @@ function parseWikiLink(text: string): string | null {
   return match ? match[1] : null;
 }
 
-function processCommand(
+export interface SessionLineResult {
+  action: 'continue' | 'end' | 'cancel' | 'message' | 'unknown';
+  message?: string;
+}
+
+export function applySessionLine(
   ctx: SessionContext,
-  iface: readline.Interface,
-  output: NodeJS.WriteStream,
-  cmd: string,
-  rest: string,
-  original: string,
-): void {
+  line: string,
+): SessionLineResult {
+  const trimmed = line.trim();
+
+  if (line.startsWith('//')) {
+    ctx.addLine(line.slice(1));
+    return { action: 'continue' };
+  }
+
+  if (!trimmed.startsWith('/')) {
+    ctx.addLine(line);
+    return { action: 'continue' };
+  }
+
+  const [cmd, ...restParts] = trimmed.split(' ');
+  const rest = restParts.join(' ');
+
   switch (cmd) {
     case '/end':
-      iface.close();
-      break;
+      return { action: 'end' };
     case '/cancel':
       ctx.cancelled = true;
       ctx.buffer = [];
-      iface.close();
-      break;
+      return { action: 'cancel' };
     case '/todo':
       if (rest) {
         ctx.addLine(`- [ ] ${rest}`);
@@ -61,12 +75,12 @@ function processCommand(
         ctx.buffer[ctx.buffer.length - 1] =
           `- [ ] ${ctx.buffer[ctx.buffer.length - 1]}`;
       }
-      break;
+      return { action: 'continue' };
     case '/tag':
       if (ctx.buffer.length > 0 && rest && isValidTag(rest)) {
         ctx.buffer[ctx.buffer.length - 1] += ` #${rest}`;
       }
-      break;
+      return { action: 'continue' };
     case '/link':
       if (ctx.buffer.length > 0) {
         const target = parseWikiLink(rest);
@@ -74,15 +88,16 @@ function processCommand(
           ctx.buffer[ctx.buffer.length - 1] += ` [[${target}]]`;
         }
       }
-      break;
+      return { action: 'continue' };
     case '/help':
-      output.write(
-        'Available commands: /end /cancel /todo [/text] /tag <name> ' +
-          '/link [[target]] /help\n',
-      );
-      break;
+      return {
+        action: 'message',
+        message:
+          'Available commands: /end /cancel /todo [/text] /tag <name> ' +
+          '/link [[target]] /help',
+      };
     default:
-      ctx.addLine(original);
+      return { action: 'unknown', message: 'unknown command · /help' };
   }
 }
 
@@ -133,14 +148,16 @@ export async function startSession(
     );
 
     iface.on('line', (line: string) => {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('/')) {
-        ctx.addLine(line);
-      } else {
-        const [cmd, ...restParts] = trimmed.split(' ');
-        const rest = restParts.join(' ');
-        processCommand(ctx, iface, output, cmd, rest, line);
+      const result = applySessionLine(ctx, line);
+
+      if (result.message) {
+        output.write(`${result.message}\n`);
       }
+
+      if (result.action === 'end' || result.action === 'cancel') {
+        iface.close();
+      }
+
       updateRecoveryFile(recoveryPath, ctx);
     });
 

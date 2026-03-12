@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { spawnSync } from 'child_process';
-import { inboxAppend } from './inbox';
+import { inboxAppend, NoteRef } from './inbox';
 
 export async function captureBlockInput(
   stdin: NodeJS.ReadStream = process.stdin,
@@ -44,11 +44,10 @@ export async function captureBlockInput(
   });
 }
 
-export async function blockCapture(body: string): Promise<void> {
+export async function blockCapture(body: string): Promise<NoteRef | null> {
   const normalized = body.replace(/\r\n/g, '\n').trim();
-  if (!normalized) return;
+  if (!normalized) return null;
 
-  await inboxAppend(normalized);
-  // Tags and backlinks are now searchable via FTS5 body text.
-  // No need for separate JsonIndex calls.
+  const noteRef = await inboxAppend(normalized);
+  return noteRef;
 }

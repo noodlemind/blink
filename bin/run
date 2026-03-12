@@ -13,6 +13,7 @@ if (dev) {
 }
 const main = dev ? '../src/index.ts' : '../lib/index.js';
 const mod = await import(main);
+const commandsDir = path.join(__dirname, dev ? '../src/commands' : '../lib/commands');
 
 try {
   if (typeof mod.init === 'function') {
@@ -21,8 +22,44 @@ try {
   if (typeof mod.checkRecovery === 'function') {
     await mod.checkRecovery();
   }
-  await mod.run();
+
+  const args = process.argv.slice(2);
+  const commandNames =
+    typeof mod.readCommandNames === 'function'
+      ? mod.readCommandNames(commandsDir)
+      : new Set();
+  const action =
+    typeof mod.resolveStartupAction === 'function'
+      ? mod.resolveStartupAction(
+        args,
+        Boolean(process.stdin.isTTY),
+        Boolean(process.stdout.isTTY),
+        commandNames,
+      )
+      : { mode: 'command' };
+
+  switch (action.mode) {
+    case 'prompt':
+      await mod.startCapturePrompt({
+        availableCommands: commandNames,
+        runCli: async (argv) => mod.run(argv),
+      });
+      break;
+    case 'quick':
+      await mod.quickCapture(action.noteText);
+      break;
+    case 'pipe': {
+      const body = await mod.captureBlockInput(process.stdin);
+      await mod.blockCapture(body);
+      break;
+    }
+    case 'error':
+      throw new Error(action.error);
+    case 'command':
+    default:
+      await mod.run(args);
+      break;
+  }
 } catch (err) {
   await handle(err);
 }
-

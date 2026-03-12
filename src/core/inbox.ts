@@ -20,6 +20,9 @@ export type PostWriteHook = (noteRef: NoteRef, text: string) => void;
 const postWriteHooks: PostWriteHook[] = [];
 
 export function registerPostWriteHook(hook: PostWriteHook): void {
+  if (postWriteHooks.includes(hook)) {
+    return;
+  }
   postWriteHooks.push(hook);
 }
 
