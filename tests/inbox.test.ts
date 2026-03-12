@@ -138,6 +138,47 @@ describe('inboxAppend', () => {
 
     errorSpy.mockRestore();
   });
+
+  it('ignores duplicate post-write hook registrations', async () => {
+    const hook = jest.fn();
+    registerPostWriteHook(hook);
+    registerPostWriteHook(hook);
+
+    await inboxAppend('duplicate hook test');
+
+    expect(hook).toHaveBeenCalledTimes(1);
+  });
+
+  it('creates a new file path when DailyFileResolver returns a missing file', async () => {
+    const missingFile = path.join(tempDir, 'notebooks', 'active', 'missing.md');
+    const DailyFileResolver = require('../src/core/daily').default;
+    const todaySpy = jest.spyOn(DailyFileResolver, 'today').mockReturnValue(missingFile);
+
+    const noteRef = await inboxAppend('fresh file note');
+
+    expect(noteRef.lineStart).toBe(1);
+    expect(noteRef.lineEnd).toBe(2);
+    expect(fs.existsSync(missingFile)).toBe(true);
+
+    todaySpy.mockRestore();
+  });
+
+  it('logs non-Error hook failures as strings', async () => {
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation();
+
+    registerPostWriteHook(() => {
+      throw 'hook string';
+    });
+
+    await inboxAppend('string failure');
+
+    expect(errorSpy).toHaveBeenCalledWith(
+      'Post-write hook failed:',
+      'hook string',
+    );
+
+    errorSpy.mockRestore();
+  });
 });
 
 describe('inboxAppendRaw', () => {
@@ -201,5 +242,19 @@ describe('inboxAppendRaw', () => {
 
     expect(hookCalls).toHaveLength(1);
     expect(hookCalls[0].text).toBe('raw hook test');
+  });
+
+  it('creates a new raw note when DailyFileResolver returns a missing file', async () => {
+    const missingFile = path.join(tempDir, 'notebooks', 'active', 'raw-missing.md');
+    const DailyFileResolver = require('../src/core/daily').default;
+    const todaySpy = jest.spyOn(DailyFileResolver, 'today').mockReturnValue(missingFile);
+
+    const noteRef = await inboxAppendRaw('raw fresh file');
+
+    expect(noteRef.lineStart).toBe(1);
+    expect(noteRef.lineEnd).toBe(2);
+    expect(fs.existsSync(missingFile)).toBe(true);
+
+    todaySpy.mockRestore();
   });
 });

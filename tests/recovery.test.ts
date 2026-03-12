@@ -36,4 +36,18 @@ describe('recovery helpers', () => {
     removeRecoveryFile(file);
     expect(fs.existsSync(file)).toBe(false);
   });
+
+  it('reuses the recovery directory when it already exists', () => {
+    fs.mkdirSync(PathService.instance.recoveryDir, { recursive: true });
+
+    const file = createRecoveryFile(new SessionContext('Existing'));
+
+    expect(fs.existsSync(file)).toBe(true);
+  });
+
+  it('ignores missing recovery files when removing', () => {
+    const missingFile = path.join(tmpDir, 'state', 'recovery', 'missing.buf');
+
+    expect(() => removeRecoveryFile(missingFile)).not.toThrow();
+  });
 });

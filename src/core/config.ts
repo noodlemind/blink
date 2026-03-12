@@ -1,6 +1,6 @@
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
+import { resolveBlinkHome } from './home';
 
 export interface UserConfig {
   activeNotebook: string;
@@ -17,7 +17,7 @@ export class ConfigService {
   private configPath: string;
 
   private constructor() {
-    const home = process.env.BLINK_HOME ?? path.join(os.homedir(), 'blink');
+    const home = resolveBlinkHome();
     this.configPath = path.join(home, 'config.json');
     this.config = defaultConfig;
   }

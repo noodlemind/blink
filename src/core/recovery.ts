@@ -48,44 +48,53 @@ export function removeRecoveryFile(file: string): void {
   }
 }
 
-async function defaultPrompt(question: string): Promise<boolean> {
-  void question;
+async function defaultPrompt(_question: string): Promise<boolean> {
   return true;
+}
+
+async function processRecoveryFile(
+  fullPath: string,
+  promptFn: (question: string) => Promise<boolean>,
+): Promise<void> {
+  let state: RecoveryState | undefined;
+
+  try {
+    state = JSON.parse(fs.readFileSync(fullPath, 'utf8')) as RecoveryState;
+  } catch {
+    state = undefined;
+  }
+
+  if (!state || state.buffer.length === 0) {
+    fs.unlinkSync(fullPath);
+    return;
+  }
+
+  const shouldRecover = await promptFn('');
+  if (shouldRecover) {
+    const ctx = new SessionContext(state.title);
+    ctx.start = new Date(state.start);
+    ctx.buffer = state.buffer;
+    ctx.end = new Date();
+    await saveSession(ctx);
+    console.log(`Recovered session "${state.title}"`);
+  }
+
+  fs.unlinkSync(fullPath);
 }
 
 export async function checkRecovery(promptFn = defaultPrompt): Promise<void> {
   const dirs = recoveryDirs().filter((dir) => fs.existsSync(dir));
   if (dirs.length === 0) return;
 
-  for (const dir of dirs) {
-    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.buf'));
+  await dirs.reduce<Promise<void>>(async (dirPromise, dir) => {
+    await dirPromise;
+    const files = fs.readdirSync(dir)
+      .filter((fileName) => fileName.endsWith('.buf'))
+      .map((fileName) => path.join(dir, fileName));
 
-    for (const fileName of files) {
-      const fullPath = path.join(dir, fileName);
-      let state: RecoveryState | undefined;
-
-      try {
-        state = JSON.parse(fs.readFileSync(fullPath, 'utf8')) as RecoveryState;
-      } catch {
-        state = undefined;
-      }
-
-      if (!state || state.buffer.length === 0) {
-        fs.unlinkSync(fullPath);
-        continue;
-      }
-
-      const shouldRecover = await promptFn('');
-      if (shouldRecover) {
-        const ctx = new SessionContext(state.title);
-        ctx.start = new Date(state.start);
-        ctx.buffer = state.buffer;
-        ctx.end = new Date();
-        await saveSession(ctx);
-        console.log(`Recovered session "${state.title}"`);
-      }
-
-      fs.unlinkSync(fullPath);
-    }
-  }
+    await files.reduce<Promise<void>>(async (filePromise, fullPath) => {
+      await filePromise;
+      await processRecoveryFile(fullPath, promptFn);
+    }, Promise.resolve());
+  }, Promise.resolve());
 }

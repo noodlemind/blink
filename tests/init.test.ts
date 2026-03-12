@@ -2,8 +2,10 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { init } from '../src/core/init';
+import { clearPostWriteHooks, inboxAppend } from '../src/core/inbox';
 import PathService from '../src/core/paths';
 import ConfigService from '../src/core/config';
+import SqliteStore from '../src/core/store';
 
 describe('init integration', () => {
   let tmpDir: string;
@@ -17,11 +19,16 @@ describe('init integration', () => {
     process.env.BLINK_HOME = tmpDir;
     delete (PathService as any).instanceRef;
     delete (ConfigService as any).instanceRef;
+    (SqliteStore as any).instanceRef = undefined;
+    clearPostWriteHooks();
   });
 
   afterEach(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     delete process.env.BLINK_HOME;
+    (SqliteStore as any).instanceRef = undefined;
+    clearPostWriteHooks();
+    jest.restoreAllMocks();
   });
 
   it('creates directories quietly', async () => {
@@ -55,5 +62,35 @@ describe('init integration', () => {
       }
       fs.rmSync(homeDir, { recursive: true, force: true });
     }
+  });
+
+  it('logs Error indexing failures without breaking capture', async () => {
+    await runInit();
+    jest.spyOn(SqliteStore, 'instance', 'get').mockImplementation(() => {
+      throw new Error('db boom');
+    });
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation();
+
+    await inboxAppend('note still saved');
+
+    expect(errorSpy).toHaveBeenCalledWith(
+      'Index write failed (note saved to file):',
+      'db boom',
+    );
+  });
+
+  it('logs non-Error indexing failures without breaking capture', async () => {
+    await runInit();
+    jest.spyOn(SqliteStore, 'instance', 'get').mockImplementation(() => {
+      throw 'db string';
+    });
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation();
+
+    await inboxAppend('note still saved');
+
+    expect(errorSpy).toHaveBeenCalledWith(
+      'Index write failed (note saved to file):',
+      'db string',
+    );
   });
 });

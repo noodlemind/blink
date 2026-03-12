@@ -42,6 +42,8 @@ interface ParsedCommand {
   args: string[];
 }
 
+type HistoryCapableInterface = readline.Interface & { history?: string[] };
+
 function pluralize(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? '' : 's'}`;
 }
@@ -96,7 +98,8 @@ function hydrateHistory(rl: readline.Interface): void {
     return;
   }
 
-  (rl as readline.Interface & { history?: string[] }).history = [...lines].reverse();
+  const historyAware = rl as HistoryCapableInterface;
+  historyAware.history = [...lines].reverse();
 }
 
 function persistHistory(rl: readline.Interface): void {
@@ -106,7 +109,8 @@ function persistHistory(rl: readline.Interface): void {
     fs.mkdirSync(dir, { recursive: true });
   }
 
-  const history = ((rl as readline.Interface & { history?: string[] }).history ?? [])
+  const historyAware = rl as HistoryCapableInterface;
+  const history = (historyAware.history ?? [])
     .slice()
     .reverse()
     .filter((line, index, all) => line.trim().length > 0 && all.indexOf(line) === index);
@@ -214,8 +218,7 @@ export function parseDailyEntries(content: string): PromptEntry[] {
     current = null;
   };
 
-  for (let index = 0; index < bodyLines.length; index += 1) {
-    const line = bodyLines[index];
+  bodyLines.forEach((line, index) => {
     const nextLine = bodyLines[index + 1];
     const sessionMatch = isSessionHeader(line);
     const noteMatch = isTimedNote(line);
@@ -228,7 +231,7 @@ export function parseDailyEntries(content: string): PromptEntry[] {
         preview: sessionMatch[1],
         lines: [line],
       };
-      continue;
+      return;
     }
 
     if (noteMatch && shouldStartTimedEntry(current, noteMatch[1], nextLine)) {
@@ -239,17 +242,17 @@ export function parseDailyEntries(content: string): PromptEntry[] {
         preview: noteMatch[2],
         lines: [line],
       };
-      continue;
+      return;
     }
 
     if (noteMatch && current) {
       current.lines.push(line);
-      continue;
+      return;
     }
 
     if (!current) {
       if (line.trim().length === 0) {
-        continue;
+        return;
       }
 
       current = {
@@ -257,11 +260,11 @@ export function parseDailyEntries(content: string): PromptEntry[] {
         preview: line.trim(),
         lines: [line],
       };
-      continue;
+      return;
     }
 
     current.lines.push(line);
-  }
+  });
 
   pushCurrent();
   return entries;
@@ -320,6 +323,7 @@ async function forwardCommand(
   await runCli([name, ...args]);
 }
 
+/* eslint-disable no-restricted-syntax, no-continue */
 export async function startCapturePrompt(
   options: PromptOptions,
 ): Promise<void> {
@@ -496,3 +500,4 @@ export async function startCapturePrompt(
     persistHistory(rl);
   }
 }
+/* eslint-enable no-restricted-syntax, no-continue */

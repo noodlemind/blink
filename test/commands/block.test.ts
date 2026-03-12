@@ -1,5 +1,5 @@
 import * as fs from 'fs';
-import * as child_process from 'child_process';
+import { type SpawnSyncReturns } from 'child_process';
 import { Readable } from 'stream';
 import Block from '../../src/commands/block';
 import * as block from '../../src/core/block';
@@ -27,28 +27,27 @@ describe('captureBlockInput (command tests)', () => {
     Object.defineProperty(process.stdin, 'isTTY', { value: true });
     Object.defineProperty(process, 'platform', { value: 'linux' });
 
-    const spawnSpy = jest
-      .spyOn(child_process, 'spawnSync')
-      .mockImplementation(((cmd: string, args?: readonly string[]) => {
-        if (args && args[0]) {
-          fs.writeFileSync(args[0], 'hello\nworld\n');
-        }
-        return { status: 0 } as child_process.SpawnSyncReturns<Buffer>;
-      }) as any);
+    const calls: Array<{ cmd: string; args?: readonly string[] }> = [];
+    const runner = ((cmd: string, args?: readonly string[]) => {
+      calls.push({ cmd, args });
+      if (args && args[0]) {
+        fs.writeFileSync(args[0], 'hello\nworld\n');
+      }
+      return { status: 0 } as SpawnSyncReturns<Buffer>;
+    }) as typeof import('child_process').spawnSync;
 
-    const result = await captureBlockInput();
-    const file = spawnSpy.mock.calls[0][1]?.[0] as string;
-    expect(spawnSpy).toHaveBeenCalledWith('nano', [file], { stdio: 'inherit' });
+    const result = await captureBlockInput(process.stdin, runner);
+    const file = calls[0].args?.[0] as string;
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({ cmd: 'nano', args: [file] });
     expect(result).toBe('hello\nworld\n');
   });
 
   it('throws when editor spawn fails', async () => {
     Object.defineProperty(process.stdin, 'isTTY', { value: true });
-    jest
-      .spyOn(child_process, 'spawnSync')
-      .mockReturnValue({ error: new Error('fail') } as any);
+    const runner = (() => ({ error: new Error('fail') })) as unknown as typeof import('child_process').spawnSync;
 
-    await expect(captureBlockInput()).rejects.toThrow(
+    await expect(captureBlockInput(process.stdin, runner)).rejects.toThrow(
       'Editor spawn failed: fail',
     );
   });

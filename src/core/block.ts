@@ -1,11 +1,14 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { spawnSync } from 'child_process';
+import { spawnSync, type SpawnSyncReturns } from 'child_process';
 import { inboxAppend, NoteRef } from './inbox';
+
+type EditorRunner = typeof spawnSync;
 
 export async function captureBlockInput(
   stdin: NodeJS.ReadStream = process.stdin,
+  runEditor: EditorRunner = spawnSync,
 ): Promise<string> {
   const { isTTY } = stdin as { isTTY?: boolean };
   if (isTTY) {
@@ -15,7 +18,7 @@ export async function captureBlockInput(
     const tmpFile = path.join(dir, 'note.txt');
     fs.writeFileSync(tmpFile, '', { mode: 0o600 });
 
-    const result = spawnSync(editor, [tmpFile], { stdio: 'inherit' });
+    const result = runEditor(editor, [tmpFile], { stdio: 'inherit' }) as SpawnSyncReturns<Buffer>;
 
     let text = '';
     try {
