@@ -1,8 +1,6 @@
 name: Publish Package
 
 on:
-  release:
-    types: [created]
   push:
     tags:
       - 'v*'
@@ -43,10 +41,14 @@ jobs:
 
       - name: Pack artifact
         run: |
-          VERSION=${{ github.ref_name }}
-          [ -z "$VERSION" ] && VERSION=$(npm pkg get version | tr -d '"')
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${{ github.ref_name }}"
+          else
+            VERSION=$(node -p "JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version")
+          fi
+
           pnpm pack
-          mv *.tgz clype-blink-${VERSION}.tgz
+          mv *.tgz "clype-blink-${VERSION}.tgz"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -58,7 +60,6 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     if: |
-      github.event_name == 'release' ||
       github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && (github.event.inputs.registry == 'github' || github.event.inputs.registry == 'both'))
     permissions:
@@ -79,14 +80,10 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: blink-tarball
-
-      - name: Verify package configuration
-        run: |
-          echo "Package name: $(npm pkg get name)"
-          echo "Registry: $(npm pkg get publishConfig.registry)"
+          path: ${{ runner.temp }}/blink-tarball
 
       - name: Publish to GitHub Packages
-        run: npm publish clype-blink-*.tgz --ignore-scripts
+        run: pnpm publish ${{ runner.temp }}/blink-tarball/clype-blink-*.tgz --ignore-scripts
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -94,7 +91,6 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     if: |
-      github.event_name == 'release' ||
       github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && (github.event.inputs.registry == 'npm' || github.event.inputs.registry == 'both'))
     steps:
@@ -112,9 +108,10 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: blink-tarball
+          path: ${{ runner.temp }}/blink-tarball
 
       - name: Publish to npm
-        run: npm publish clype-blink-*.tgz --access public --ignore-scripts
+        run: pnpm publish ${{ runner.temp }}/blink-tarball/clype-blink-*.tgz --access public --ignore-scripts
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
@@ -128,6 +125,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Download package
+        uses: actions/download-artifact@v4
+        with:
+          name: blink-tarball
+          path: .
 
       - name: Generate changelog
         id: changelog
@@ -149,14 +152,14 @@ jobs:
 
           ## Installation
 
-          ### From GitHub Packages
+          ### From npm
           \`\`\`bash
-          npm install -g @${{ github.repository_owner }}/blink
+          pnpm add -g @${{ github.repository_owner }}/blink
           \`\`\`
 
-          ### From source
+          ### From release tarball
           \`\`\`bash
-          npm install -g https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/clype-blink-${{ github.ref_name }}.tgz
+          pnpm add -g https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/clype-blink-${{ github.ref_name }}.tgz
           \`\`\`
 
           **Full Changelog**: https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${{ github.ref_name }}
