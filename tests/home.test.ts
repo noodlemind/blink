@@ -42,7 +42,7 @@ describe('resolveBlinkHome', () => {
     delete process.env.HOME;
     process.env.USERPROFILE = '/tmp/profile-home';
 
-    expect(resolveBlinkHome()).toBe('/tmp/profile-home/blink');
+    expect(resolveBlinkHome()).toBe(path.join('/tmp/profile-home', 'blink'));
   });
 
   it('falls back to os.homedir when no env override exists', () => {

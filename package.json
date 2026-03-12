@@ -14,7 +14,8 @@
     "prepack": "pnpm run build",
     "lint": "cross-env ESLINT_USE_FLAT_CONFIG=false eslint src --ext .ts",
     "format": "prettier --write \"src/**/*.ts\"",
-    "test": "cross-env NODE_OPTIONS=\"--experimental-vm-modules --no-warnings\" jest --coverage --passWithNoTests --forceExit"
+    "test": "cross-env NODE_OPTIONS=\"--experimental-vm-modules --no-warnings\" jest --coverage --passWithNoTests --forceExit",
+    "test:ci": "cross-env NODE_OPTIONS=\"--experimental-vm-modules --no-warnings\" jest --passWithNoTests --forceExit"
   },
   "dependencies": {
     "@oclif/core": "^4.4.0",

@@ -1,6 +1,5 @@
 import { Args, Command, Flags } from '@oclif/core';
 import { hybridSearch } from '../core/hybrid';
-import type { SearchResult } from '../core/search';
 
 export default class Query extends Command {
   static description = 'search notes using hybrid BM25 + vector retrieval with RRF fusion';
@@ -72,14 +71,5 @@ export default class Query extends Command {
       const preview = r.body.split('\n')[0].slice(0, 80);
       console.log(`${r.file}:${r.lineStart}  ${preview}`);
     });
-  }
-
-  static formatCompact(results: SearchResult[]): string {
-    return results
-      .map((r) => {
-        const preview = r.body.split('\n')[0].slice(0, 80);
-        return `${r.file}:${r.lineStart}  ${preview}`;
-      })
-      .join('\n');
   }
 }

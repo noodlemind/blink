@@ -89,13 +89,4 @@ export default class Search extends Command {
       console.log(`${r.file}:${r.lineStart}  ${preview}`);
     });
   }
-
-  static formatCompact(results: SearchResult[]): string {
-    return results
-      .map((r) => {
-        const preview = r.body.split('\n')[0].slice(0, 80);
-        return `${r.file}:${r.lineStart}  ${preview}`;
-      })
-      .join('\n');
-  }
 }

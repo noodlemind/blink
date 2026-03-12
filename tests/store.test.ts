@@ -12,8 +12,20 @@ describe('SqliteStore', () => {
     dbPath = path.join(tempDir, 'index.sqlite');
   });
 
-  afterEach(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+  afterEach(async () => {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+        return;
+      } catch (error) {
+        const err = error as NodeJS.ErrnoException;
+        if (err.code !== 'EBUSY' || attempt === 4) {
+          throw error;
+        }
+
+        await new Promise((resolve) => { setTimeout(resolve, 50); });
+      }
+    }
   });
 
   function openStore(): SqliteStore {
@@ -214,12 +226,21 @@ describe('SqliteStore', () => {
     store.close();
   });
 
-  it('sets file permissions to 0600', () => {
+  it('sets owner-only permissions when supported by the platform', () => {
     const store = openStore();
-    const stats = fs.statSync(dbPath);
-    const mode = stats.mode & 0o777;
-    expect(mode).toBe(0o600);
-    store.close();
+
+    try {
+      const stats = fs.statSync(dbPath);
+      const mode = stats.mode & 0o777;
+
+      if (process.platform === 'win32') {
+        expect(mode).not.toBe(0);
+      } else {
+        expect(mode).toBe(0o600);
+      }
+    } finally {
+      store.close();
+    }
   });
 
   it('transaction commit works', () => {
