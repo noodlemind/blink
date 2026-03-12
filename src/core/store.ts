@@ -1,4 +1,5 @@
 import Database, { type Database as DatabaseType } from 'better-sqlite3';
+import * as sqliteVec from 'sqlite-vec';
 import * as fs from 'fs';
 import * as path from 'path';
 import PathService from './paths';
@@ -26,6 +27,13 @@ export interface IndexNoteParams {
   lineEnd: number;
   createdAt: string;
 }
+
+export interface VecSearchResult {
+  readonly doc_id: number;
+  readonly distance: number;
+}
+
+export const EMBEDDING_DIM = 384;
 
 function sanitizeFtsQuery(input: string): string {
   const escaped = input.replace(/"/g, '""');
@@ -77,6 +85,8 @@ export class SqliteStore {
   private db: DatabaseType;
 
   private notebookPath: string;
+
+  private vecLoaded = false;
 
   private constructor(dbPath: string) {
     this.notebookPath = path.dirname(dbPath);
@@ -226,6 +236,77 @@ export class SqliteStore {
   public count(): number {
     const row = this.db.prepare('SELECT COUNT(*) as cnt FROM documents WHERE active = 1').get() as { cnt: number };
     return row.cnt;
+  }
+
+  public ensureVectorExtension(): void {
+    if (this.vecLoaded) return;
+    sqliteVec.load(this.db);
+    this.db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS vectors_vec USING vec0(
+        embedding float[${EMBEDDING_DIM}] distance_metric=cosine
+      )
+    `);
+    this.vecLoaded = true;
+  }
+
+  public insertEmbedding(docId: number, embedding: number[]): void {
+    this.ensureVectorExtension();
+    const bigId = BigInt(docId);
+    const buf = Buffer.from(new Float32Array(embedding).buffer);
+    this.db.prepare('DELETE FROM vectors_vec WHERE rowid = ?').run(bigId);
+    this.db.prepare('INSERT INTO vectors_vec(rowid, embedding) VALUES (?, ?)')
+      .run(bigId, buf);
+  }
+
+  public searchVec(
+    embedding: number[],
+    options: { limit?: number } = {},
+  ): VecSearchResult[] {
+    this.ensureVectorExtension();
+    const limit = options.limit ?? 10;
+    const buf = Buffer.from(new Float32Array(embedding).buffer);
+    return this.db.prepare(`
+      SELECT rowid AS doc_id, distance
+      FROM vectors_vec
+      WHERE embedding MATCH ?
+      ORDER BY distance
+      LIMIT ?
+    `).all(buf, limit) as VecSearchResult[];
+  }
+
+  public hasEmbedding(docId: number): boolean {
+    this.ensureVectorExtension();
+    const row = this.db.prepare(
+      'SELECT rowid FROM vectors_vec WHERE rowid = ?',
+    ).get(BigInt(docId)) as { rowid: number } | undefined;
+    return row !== undefined;
+  }
+
+  public embeddingCount(): number {
+    this.ensureVectorExtension();
+    const row = this.db.prepare('SELECT COUNT(*) as cnt FROM vectors_vec').get() as { cnt: number };
+    return row.cnt;
+  }
+
+  public getUnembeddedDocIds(): number[] {
+    this.ensureVectorExtension();
+    const rows = this.db.prepare(`
+      SELECT d.id FROM documents d
+      LEFT JOIN vectors_vec v ON v.rowid = d.id
+      WHERE d.active = 1 AND v.rowid IS NULL
+    `).all() as Array<{ id: number }>;
+    return rows.map((r) => r.id);
+  }
+
+  public getAllActiveDocIds(): number[] {
+    const rows = this.db.prepare(
+      'SELECT id FROM documents WHERE active = 1 ORDER BY id',
+    ).all() as Array<{ id: number }>;
+    return rows.map((r) => r.id);
+  }
+
+  public getDocById(id: number): DocumentRow | undefined {
+    return this.db.prepare('SELECT * FROM documents WHERE id = ?').get(id) as DocumentRow | undefined;
   }
 
   public close(): void {

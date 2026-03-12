@@ -1,8 +1,8 @@
 import { Args, Command, Flags } from '@oclif/core';
-import { searchNotes, type SearchResult } from '../core/search';
+import { searchNotes, searchNotesAsync, type SearchResult, type SearchMode } from '../core/search';
 
 export default class Search extends Command {
-  static description = 'search notes using BM25 full-text search';
+  static description = 'search notes using BM25 full-text search or vector similarity';
 
   static args = {
     query: Args.string({ description: 'search query', required: true }),
@@ -29,20 +29,37 @@ export default class Search extends Command {
     to: Flags.string({
       description: 'filter results to date (YYYY-MM-DD)',
     }),
+    mode: Flags.string({
+      char: 'm',
+      description: 'search mode',
+      options: ['bm25', 'vector', 'hybrid'],
+      default: 'bm25',
+    }),
   };
 
   static strict = false;
 
-  // eslint-disable-next-line class-methods-use-this
   async run(): Promise<void> {
     const { args, flags, argv } = await this.parse(Search);
     const query = (argv as string[]).join(' ') || args.query;
+    const mode = flags.mode as SearchMode;
 
-    const results = searchNotes(query, {
-      limit: flags.limit,
-      from: flags.from,
-      to: flags.to,
-    });
+    let results: SearchResult[];
+
+    if (mode === 'vector' || mode === 'hybrid') {
+      results = await searchNotesAsync(query, {
+        limit: flags.limit,
+        from: flags.from,
+        to: flags.to,
+        mode,
+      });
+    } else {
+      results = searchNotes(query, {
+        limit: flags.limit,
+        from: flags.from,
+        to: flags.to,
+      });
+    }
 
     if (results.length === 0) {
       console.log('No results found.');

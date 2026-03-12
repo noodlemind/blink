@@ -6,3 +6,6 @@ export * from './core/inbox';
 export * from './core/recovery';
 export * from './core/store';
 export * from './core/search';
+export * from './core/copilot';
+export * from './core/hybrid';
+export * from './core/chunks';
