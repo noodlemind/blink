@@ -1,8 +1,7 @@
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
-import * as readline from 'node:readline';
 import { SessionContext, saveSession } from './session';
+import PathService from './paths';
 
 export interface RecoveryState {
   title: string;
@@ -10,13 +9,17 @@ export interface RecoveryState {
   buffer: string[];
 }
 
-function recoveryDir(): string {
-  const home = process.env.BLINK_HOME ?? path.join(os.homedir(), 'blink');
-  return path.join(home, 'recovery');
+function recoveryDirs(): string[] {
+  const dirs = [
+    PathService.instance.recoveryDir,
+    PathService.instance.legacyRecoveryDir,
+  ];
+
+  return Array.from(new Set(dirs));
 }
 
 export function createRecoveryFile(ctx: SessionContext): string {
-  const dir = recoveryDir();
+  const dir = PathService.instance.recoveryDir;
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
@@ -46,44 +49,43 @@ export function removeRecoveryFile(file: string): void {
 }
 
 async function defaultPrompt(question: string): Promise<boolean> {
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  return new Promise((resolve) => {
-    rl.question(question, (answer) => {
-      rl.close();
-      resolve(/^y(es)?$/i.test(answer.trim()));
-    });
-  });
+  void question;
+  return true;
 }
 
 export async function checkRecovery(promptFn = defaultPrompt): Promise<void> {
-  const dir = recoveryDir();
-  if (!fs.existsSync(dir)) return;
-  const files = fs.readdirSync(dir).filter((f) => f.endsWith('.buf'));
+  const dirs = recoveryDirs().filter((dir) => fs.existsSync(dir));
+  if (dirs.length === 0) return;
 
-  const tasks = files.map(async (f) => {
-    const full = path.join(dir, f);
-    let state: RecoveryState | undefined;
-    try {
-      state = JSON.parse(fs.readFileSync(full, 'utf8')) as RecoveryState;
-    } catch {
-      state = undefined;
-    }
-    if (!state) {
-      fs.unlinkSync(full);
-      return;
-    }
+  for (const dir of dirs) {
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.buf'));
 
-    const yes = await promptFn(`Recover session "${state.title}" from ${f}? (y/N) `);
-    if (yes) {
-      const ctx = new SessionContext(state.title);
-      ctx.start = new Date(state.start);
-      ctx.buffer = state.buffer;
-      ctx.end = new Date();
-      await saveSession(ctx);
-      console.log(`Recovered session "${state.title}"`);
-    }
-    fs.unlinkSync(full);
-  });
+    for (const fileName of files) {
+      const fullPath = `${dir}/${fileName}`;
+      let state: RecoveryState | undefined;
 
-  await Promise.all(tasks);
+      try {
+        state = JSON.parse(fs.readFileSync(fullPath, 'utf8')) as RecoveryState;
+      } catch {
+        state = undefined;
+      }
+
+      if (!state || state.buffer.length === 0) {
+        fs.unlinkSync(fullPath);
+        continue;
+      }
+
+      const shouldRecover = await promptFn('');
+      if (shouldRecover) {
+        const ctx = new SessionContext(state.title);
+        ctx.start = new Date(state.start);
+        ctx.buffer = state.buffer;
+        ctx.end = new Date();
+        await saveSession(ctx);
+        console.log(`Recovered session "${state.title}"`);
+      }
+
+      fs.unlinkSync(fullPath);
+    }
+  }
 }

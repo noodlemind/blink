@@ -10,7 +10,7 @@ Blink is a keyboard‑first, text‑only CLI that lets you capture ideas in a bl
 
 |  #  |  Principle                                                                               |  Practical Test                          |
 | --- | ---------------------------------------------------------------------------------------- | ---------------------------------------- |
-|  1  | **Instant Utility** – one command, idea captured.                                        | `blink ++ "idea"` completes < 50 ms.     |
+|  1  | **Instant Utility** – one command, idea captured.                                        | `blink "idea"` completes < 50 ms.        |
 |  2  | **Invisible Complexity** – sane defaults; power behind simple flags *or* optional shell. | `blink --help` fits one screen.          |
 |  3  | **Quiet Aesthetics** *(Ive)* – terse output, soft colours, no banners.                   | Success = `✔`, error = single red line.  |
 |  4  | **Less, but Better** *(Rams)* – each feature eliminates friction, never piles options.   | New sub‑command must shorten a workflow. |
@@ -22,18 +22,18 @@ Blink is a keyboard‑first, text‑only CLI that lets you capture ideas in a bl
 
 | Area                    | Behaviour                                          | Commands                       |
 | ----------------------- | -------------------------------------------------- | ------------------------------ |
-| **Quick Capture**       | Single‑line append to today’s note.                | `blink <text…>` / `blink ++`   |
-| **Interactive Shell**   | Optional REPL with `/commands` and `++` shorthand. | `blink shell` or plain `blink` |
+| **Quick Capture**       | Single‑line append to today’s note.                | `blink <text…>`                |
+| **Capture Prompt**      | Default interactive prompt when run with no args.  | `blink`                        |
 | **Block Capture**       | Multiline via `$EDITOR` or piped stdin.            | `blink block`                  |
-| **Session Capture**     | Buffered meeting notes (`start /end`).             | `blink meet start`, `/end`     |
+| **Session Capture**     | Inline meeting mode inside the prompt, or legacy subcommand flow. | `/meet`, `blink meet start` |
 | **Templates**           | Handlebars Markdown templates.                     | `blink template …`             |
 | **Backlinks & Tags**    | Auto‑extract, update JSON index.                   | *internal*                     |
-| **Search**              | Regex / fuzzy search within active notebook.       | `blink search <q>`             |
+| **Search**              | Literal retrieval path; wired in when retrieval commands exist. | `blink search <q>`       |
 | **Plot / Graph Export** | Stats to plot‑cli → ASCII/SVG/live graphs.         | `blink plot <type>`            |
 | **Archive / Notebook**  | Rotate or switch notebooks.                        | `blink archive`, `blink use`   |
-| **Recovery**            | Resume unfinished buffers on launch.               | *startup*                      |
+| **Recovery**            | Auto-append unfinished meeting sessions on next launch. | *startup*                  |
 | **Concurrency Lock**    | Atomic append across windows.                      | *internal*                     |
-| **Help & Docs**         | Narrative help, `/help` in shell.                  | `blink --help`                 |
+| **Help & Docs**         | Narrative help, `/help` in the prompt.             | `blink --help`                 |
 
 ---
 
@@ -47,11 +47,14 @@ Blink is a keyboard‑first, text‑only CLI that lets you capture ideas in a bl
 │   │   ├── backlinks.json
 │   │   └── tags.json
 │   └── 2024/              # archived notebook
+├── state/
+│   ├── history            # prompt history
+│   ├── prompt-seen        # first-run hint marker
+│   └── recovery/          # auto-saved meeting buffers
 ├── templates/
 │   ├── meeting.md
 │   ├── quicknote.md
 │   └── tasklist.md
-├── recovery/              # unfinished buffers
 └── config.json            # user prefs
 ```
 
@@ -59,11 +62,11 @@ Blink is a keyboard‑first, text‑only CLI that lets you capture ideas in a bl
 
 ## 5 · Capture Modes
 
-### 5.1 Universal Quick Capture ("++")
+### 5.1 Universal Quick Capture
 
-* **Entry points** – CLI arg (`blink ++ <text>`), shell shorthand (`++`), global hotkey shims.
-* **Write path** – Append to `inbox.log` → enqueue event → flush to daily note asynchronously.
-* **Latency budget** – < 50 ms (one‑shot), < 70 ms (inside shell).
+* **Entry points** – CLI arg (`blink <text>`), capture prompt, optional hotkey shims.
+* **Write path** – Append directly to today's daily note; if that fails, queue via fallback storage.
+* **Latency budget** – < 50 ms (one‑shot), < 70 ms (inside the prompt).
 * **Optional hotkeys** – macOS users can import `platform/mac/blink.scpt` as a
   Quick Action and assign a shortcut. Windows users can run
   `platform/win/blink-hotkey.ps1` and map it to a global key.
@@ -71,26 +74,41 @@ Blink is a keyboard‑first, text‑only CLI that lets you capture ideas in a bl
 ### 5.2 Block Capture
 
 * Launches `$EDITOR` when stdin is TTY; otherwise reads piped stdin.
+* Available from the prompt via `/block`.
 * Upon save, content is parsed for links & tags, then appended atomically.
 
 ### 5.3 Session / Meeting
 
-* `blink meet start <title>` opens raw‑mode buffer; slash helpers `/todo`, `/tag`, `/link`, `/end`, `/cancel`, `/help`.
-* Header `### 📝 <title> (start–end)` inserted on `/end`.
+* Prompt-first flow: `/meet <title>` changes the prompt to `📝 >` and captures lines inline.
+* Slash helpers: `/todo`, `/tag`, `/link`, `/end`, `/cancel`, `/help`; `//text` captures a literal leading slash.
+* Buffers auto-save after every line to `~/blink/state/recovery/` and are auto-appended on next launch after a crash.
+* Legacy subcommand flow still exists via `blink meet start <title>`.
+* Header `### 📝 <title> (start–end)` is inserted on `/end`.
 
 ---
 
-## 6 · Interactive Shell
+## 6 · Capture Prompt
 
 | Aspect             | Detail                                                                                   |
 | ------------------ | ---------------------------------------------------------------------------------------- |
-| **Invocation**     | `blink shell` or bare `blink` (no args).                                                 |
-| **Prompt**         | `blink ▸ `                                                                               |
-| **Shorthands**     | `++` quick‑capture; `/search`, `/plan`, `/meet`, `/quit`.                                |
-| **History**        | Readline history saved to `~/.blink/history`.                                            |
-| **Tab‑completion** | Disabled until first `<TAB>` to keep first keystroke immediate; then cycles `/commands`. |
-| **Performance**    | Startup < 300 ms; in‑shell `++` < 70 ms.                                                 |
+| **Invocation**     | Bare `blink` opens the prompt only when stdin and stdout are TTYs.                       |
+| **Prompt**         | `blink >` by default, `📝 >` during `/meet`.                                             |
+| **Primary flow**   | Type text + Enter to capture immediately.                                                |
+| **Commands**       | `/block`, `/today`, `/show <n>`, `/meet`, `/status`, `/help`, `/quit`.                   |
+| **Retrieval hooks**| `/search` and `/query` forward to retrieval commands when those commands exist.          |
+| **History**        | Readline history saved to `~/blink/state/history`.                                       |
+| **Discoverability**| First interactive launch prints a one-line hint, then the prompt stays chrome-free.      |
+| **Escaping**       | `//text` stores a literal leading slash instead of triggering a slash command.           |
+| **Tab‑completion** | Deferred.                                                                                |
+| **Performance**    | Startup < 300 ms; in‑prompt capture < 70 ms.                                             |
 | **Exit**           | `/quit`, `Ctrl‑D`.                                                                       |
+
+### 6.1 Non‑TTY Behaviour
+
+* `blink <text>` captures a single note and exits.
+* Bare `blink` with piped stdin captures the piped body once and exits.
+* Bare `blink` never opens the prompt in CI, redirected output, or other non-interactive contexts.
+* Bare note arguments plus piped stdin are rejected with a one-line usage error.
 
 ---
 
@@ -183,7 +201,7 @@ interface QuickCapture {
 | **T‑2.9**         | Extract `inboxAppend(text, ctx)` util returning `Promise<NoteRef>`.                                                 | new `src/core/inbox.ts` | ✔ |
 | **T‑2.10**        | RocksDB fallback queue on outbox failure.                                                                           | `src/core/fallback.ts`  | ✔ |
 | **T‑2.11**        | Platform hotkey shims (mac Service, Win launcher).                                                                  | `platform/*`            | ✔ |
-| **T‑2.12**        | CI latency guard < 50 ms (`blink ++`).                                                                              | `tests/perf.test.ts`     | ✔ |
+| **T‑2.12**        | CI latency guard < 50 ms (`blink "idea"`).                                                                          | `tests/perf.test.ts`     | ✔ |
 
 ### 12.4 Block Capture – **Feature F‑3**
 
@@ -262,15 +280,15 @@ interface QuickCapture {
 | **T‑11.1** | GitHub Action: `npm version` + `npm publish` on tag.     | - |
 | **T‑11.2** | `goreleaser.yaml` produces single‑binary + Homebrew tap. | - |
 
-### 12.13 Interactive Shell – **Feature F‑12**
+### 12.13 Capture Prompt – **Feature F‑12**
 
 | Task‑ID    | Description                                        | Status |
 | ---------- | -------------------------------------------------- | ------ |
-| **T‑12.1** | `shell` entry in `bin/run`; fallback when no args. | - |
-| **T‑12.2** | Command router for `/search`, `/help`, `/quit`.    | - |
-| **T‑12.3** | Persist readline history (`~/.blink/history`).     | - |
+| **T‑12.1** | Default prompt entry in `bin/run`; fallback when no args. | completed |
+| **T‑12.2** | Command router for `/block`, `/today`, `/show`, `/meet`, `/help`, `/quit`. | completed |
+| **T‑12.3** | Persist readline history (`~/blink/state/history`). | completed |
 | **T‑12.4** | Tab‑completion for `/commands`.                    | - |
-| **T‑12.5** | CI perf: shell startup < 300 ms.                   | - |
+| **T‑12.5** | CI perf: prompt startup < 300 ms.                  | - |
 
 ### 12.14 Plot‑CLI Integration – **Feature F‑13**
 
@@ -292,7 +310,7 @@ interface QuickCapture {
 ## 13 · Acceptance Criteria · Acceptance Criteria
 
 1. **Cross‑platform parity** – All commands function on macOS (Intel+Apple Silicon), Ubuntu LTS, Windows 10/11.
-2. **Performance** – Quick‑capture < 50 ms; shell startup < 300 ms; in‑shell capture < 70 ms.
+2. **Performance** – Quick‑capture < 50 ms; prompt startup < 300 ms; in‑prompt capture < 70 ms.
 3. **Reliability** – No unhandled rejections; non‑zero exit on failure with friendly message.
 4. **Data integrity** – Concurrent writes never corrupt notes or indices (tested in **T‑9.2**).
 5. **Coverage** – Jest ≥ 90 % lines / 85 % branches.
@@ -309,9 +327,9 @@ interface QuickCapture {
 | Term               | Meaning                                                      |
 | ------------------ | ------------------------------------------------------------ |
 | **Note**           | Markdown block inside a daily file.                          |
-| **Quick Capture**  | Instant note entry via `blink ++` or shell `++`.             |
+| **Quick Capture**  | Instant note entry via `blink <text…>`.                      |
 | **Session**        | Buffered capture mode tied to one terminal instance.         |
-| **Shell**          | Optional REPL invoked with `blink shell` or bare `blink`.    |
+| **Shell / Prompt** | Default capture prompt invoked with bare `blink`.            |
 | **Plot**           | Visual graph export powered by plot‑cli.                     |
 | **Fallback Queue** | RocksDB store buffering events until outbox available.       |
 | **Notebook**       | Folder under `~/blink/notebooks` containing notes & indices. |

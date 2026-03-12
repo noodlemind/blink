@@ -22,6 +22,30 @@ export class PathService {
     return path.join(this.root, 'notebooks');
   }
 
+  public get templates(): string {
+    return path.join(this.root, 'templates');
+  }
+
+  public get state(): string {
+    return path.join(this.root, 'state');
+  }
+
+  public get historyFile(): string {
+    return path.join(this.state, 'history');
+  }
+
+  public get promptSeenFile(): string {
+    return path.join(this.state, 'prompt-seen');
+  }
+
+  public get recoveryDir(): string {
+    return path.join(this.state, 'recovery');
+  }
+
+  public get legacyRecoveryDir(): string {
+    return path.join(this.root, 'recovery');
+  }
+
   public get activeNotebook(): string {
     const active = ConfigService.instance.config.activeNotebook;
     return path.join(this.notebooks, active);

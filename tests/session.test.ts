@@ -83,7 +83,7 @@ describe('startSession', () => {
 
     emitter.emit('line', 'draft');
     await new Promise((r) => setImmediate(r));
-    const recDir = path.join(tmpDir, 'recovery');
+    const recDir = path.join(tmpDir, 'state', 'recovery');
     const files = fs.readdirSync(recDir).filter((f) => f.endsWith('.buf'));
     expect(files).toHaveLength(1);
     const state = JSON.parse(fs.readFileSync(path.join(recDir, files[0]), 'utf8'));
@@ -258,10 +258,16 @@ describe('startSession', () => {
     (DailyFileResolver.today as jest.Mock).mockRestore();
   });
 
-  it('treats unknown slash commands as text', async () => {
+  it('does not silently capture unknown slash commands', async () => {
     const input = Readable.from([]) as NodeJS.ReadStream;
     Object.defineProperty(input, 'isTTY', { value: false });
-    const output = new Writable({ write(_c, _e, cb) { cb(); } }) as NodeJS.WriteStream;
+    const chunks: Buffer[] = [];
+    const output = new Writable({
+      write(chunk, _e, cb) {
+        chunks.push(Buffer.from(chunk));
+        cb();
+      },
+    }) as NodeJS.WriteStream;
 
     const emitter = new EventEmitter() as any;
     emitter.close = () => emitter.emit('close');
@@ -282,8 +288,39 @@ describe('startSession', () => {
     const ctx = await startSession('Unknown', input, output);
 
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
-    expect(lines[2]).toBe('/unknown command');
-    expect(ctx.buffer).toEqual(['/unknown command']);
+    expect(lines).toHaveLength(2);
+    expect(ctx.buffer).toEqual([]);
+    expect(Buffer.concat(chunks).toString()).toContain('unknown command');
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
+
+  it('captures escaped slash lines literally', async () => {
+    const input = Readable.from([]) as NodeJS.ReadStream;
+    Object.defineProperty(input, 'isTTY', { value: false });
+    const output = new Writable({ write(_c, _e, cb) { cb(); } }) as NodeJS.WriteStream;
+
+    const emitter = new EventEmitter() as any;
+    emitter.close = () => emitter.emit('close');
+    mockedReadline.createInterface.mockImplementationOnce(() => {
+      setImmediate(() => {
+        emitter.emit('line', '//end');
+        emitter.emit('line', '/end');
+        emitter.emit('close');
+      });
+      return emitter as any;
+    });
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    const ctx = await startSession('Escaped', input, output);
+
+    const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
+    expect(lines[2]).toBe('/end');
+    expect(ctx.buffer).toEqual(['/end']);
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
   });
@@ -469,6 +506,16 @@ describe('saveSession', () => {
     ctx.start = new Date('2025-06-07T10:00:00Z');
     ctx.end = new Date('2025-06-07T11:00:00Z');
     ctx.addLine('hello');
+    const expectedStart = ctx.start.toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+    const expectedEnd = ctx.end.toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
 
     const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
     fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
@@ -478,7 +525,7 @@ describe('saveSession', () => {
     const file = await saveSession(ctx);
     expect(file).toBe(expectedFile);
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
-    expect(lines[1]).toBe('### 📝 Demo (10:00-11:00)');
+    expect(lines[1]).toBe(`### 📝 Demo (${expectedStart}-${expectedEnd})`);
     expect(lines[2]).toBe('hello');
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
@@ -488,6 +535,11 @@ describe('saveSession', () => {
     const ctx = new SessionContext('Demo');
     ctx.start = new Date('2025-06-07T10:00:00Z');
     ctx.addLine('line');
+    const expectedStart = ctx.start.toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
 
     const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
     fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
@@ -497,7 +549,9 @@ describe('saveSession', () => {
     const file = await saveSession(ctx);
     expect(file).toBe(expectedFile);
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
-    expect(lines[1]).toMatch(/^### 📝 Demo \(10:00-\d{2}:\d{2}\)$/);
+    expect(lines[1]).toMatch(
+      new RegExp(`^### 📝 Demo \\(${expectedStart}-\\d{2}:\\d{2}\\)$`),
+    );
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
   });
@@ -518,8 +572,8 @@ describe('checkRecovery', () => {
     delete process.env.BLINK_HOME;
   });
 
-  it('restores buffer when user accepts', async () => {
-    const recDir = path.join(tmpDir, 'recovery');
+  it('restores buffer automatically', async () => {
+    const recDir = path.join(tmpDir, 'state', 'recovery');
     fs.mkdirSync(recDir, { recursive: true });
     const state = { title: 'Crash', start: new Date('2025-06-07T10:00:00Z').toISOString(), buffer: ['line'] };
     fs.writeFileSync(path.join(recDir, 'test.buf'), JSON.stringify(state));
@@ -529,8 +583,7 @@ describe('checkRecovery', () => {
     fs.writeFileSync(expectedFile, '# 2025-06-07\n');
     jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
 
-    const prompt = jest.fn().mockResolvedValue(true);
-    await checkRecovery(prompt);
+    await checkRecovery();
 
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
     expect(lines[2]).toBe('line');
@@ -539,8 +592,8 @@ describe('checkRecovery', () => {
     (DailyFileResolver.today as jest.Mock).mockRestore();
   });
 
-  it('discards buffer when user declines', async () => {
-    const recDir = path.join(tmpDir, 'recovery');
+  it('allows injected recovery policy to skip restore', async () => {
+    const recDir = path.join(tmpDir, 'state', 'recovery');
     fs.mkdirSync(recDir, { recursive: true });
     const state = { title: 'Crash', start: new Date().toISOString(), buffer: ['x'] };
     fs.writeFileSync(path.join(recDir, 'test.buf'), JSON.stringify(state));
@@ -561,7 +614,7 @@ describe('checkRecovery', () => {
   });
 
   it('ignores invalid recovery files', async () => {
-    const recDir = path.join(tmpDir, 'recovery');
+    const recDir = path.join(tmpDir, 'state', 'recovery');
     fs.mkdirSync(recDir, { recursive: true });
     fs.writeFileSync(path.join(recDir, 'bad.buf'), '{ not json');
 
@@ -573,8 +626,8 @@ describe('checkRecovery', () => {
     await expect(checkRecovery(jest.fn())).resolves.toBeUndefined();
   });
 
-  it('uses default prompt', async () => {
-    const recDir = path.join(tmpDir, 'recovery');
+  it('uses the default auto-recovery policy', async () => {
+    const recDir = path.join(tmpDir, 'state', 'recovery');
     fs.mkdirSync(recDir, { recursive: true });
     const state = { title: 'Prompt', start: new Date().toISOString(), buffer: ['x'] };
     fs.writeFileSync(path.join(recDir, 'p.buf'), JSON.stringify(state));
@@ -584,13 +637,44 @@ describe('checkRecovery', () => {
     fs.writeFileSync(expectedFile, '# 2025-06-07\n');
     jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
 
-    const question = jest.fn((_q: string, cb: (a: string) => void) => cb('y'));
-    mockedReadline.createInterface.mockReturnValueOnce({ question, close: jest.fn() } as any);
-
     await checkRecovery();
 
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
     expect(lines[2]).toBe('x');
+
+    (DailyFileResolver.today as jest.Mock).mockRestore();
+  });
+
+  it('recovers legacy recovery buffers and skips empty ones', async () => {
+    const legacyDir = path.join(tmpDir, 'recovery');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyDir, 'legacy.buf'),
+      JSON.stringify({
+        title: 'Legacy',
+        start: new Date().toISOString(),
+        buffer: ['legacy line'],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(legacyDir, 'empty.buf'),
+      JSON.stringify({
+        title: 'Empty',
+        start: new Date().toISOString(),
+        buffer: [],
+      }),
+    );
+
+    const expectedFile = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
+    fs.mkdirSync(path.dirname(expectedFile), { recursive: true });
+    fs.writeFileSync(expectedFile, '# 2025-06-07\n');
+    jest.spyOn(DailyFileResolver, 'today').mockReturnValue(expectedFile);
+
+    await checkRecovery();
+
+    const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
+    expect(lines).toContain('legacy line');
+    expect(fs.readdirSync(legacyDir)).toHaveLength(0);
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
   });

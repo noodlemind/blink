@@ -1,6 +1,8 @@
 import * as fs from 'fs';
 import * as child_process from 'child_process';
 import { Readable } from 'stream';
+import Block from '../../src/commands/block';
+import * as block from '../../src/core/block';
 import { captureBlockInput } from '../../src/core/block';
 
 const originalPlatform = process.platform;
@@ -60,5 +62,14 @@ describe('captureBlockInput (command tests)', () => {
     Object.defineProperty(stream, 'isTTY', { value: false });
 
     await expect(captureBlockInput(stream)).rejects.toThrow('bad pipe');
+  });
+
+  it('runs the block command end-to-end', async () => {
+    jest.spyOn(block, 'captureBlockInput').mockResolvedValueOnce('hello');
+    const blockSpy = jest.spyOn(block, 'blockCapture').mockResolvedValueOnce({} as any);
+
+    await Block.run([]);
+
+    expect(blockSpy).toHaveBeenCalledWith('hello');
   });
 });
