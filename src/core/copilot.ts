@@ -69,7 +69,6 @@ export class CopilotProvider {
   public async pollForToken(deviceCode: string, interval: number): Promise<string> {
     const pollInterval = Math.max(interval, 5) * 1000;
 
-    // eslint-disable-next-line no-constant-condition
     while (true) {
       // eslint-disable-next-line no-await-in-loop
       await new Promise((resolve) => { setTimeout(resolve, pollInterval); });
