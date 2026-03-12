@@ -1,6 +1,6 @@
-import * as os from 'os';
 import * as path from 'path';
 import ConfigService from './config';
+import { resolveBlinkHome } from './home';
 
 export class PathService {
   private static instanceRef: PathService;
@@ -8,7 +8,7 @@ export class PathService {
   private readonly root: string;
 
   private constructor() {
-    this.root = process.env.BLINK_HOME ?? path.join(os.homedir(), 'blink');
+    this.root = resolveBlinkHome();
   }
 
   public static get instance(): PathService {

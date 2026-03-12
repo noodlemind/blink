@@ -5,7 +5,8 @@ export interface NoteRef {
   id: string;
   timestamp: string;
   filepath: string;
-  lineNumber: number;
+  lineStart: number;
+  lineEnd: number;
 }
 
 export interface CaptureContext {
@@ -13,6 +14,36 @@ export interface CaptureContext {
   git?: string;
   window?: string;
 }
+
+export type PostWriteHook = (noteRef: NoteRef, text: string) => void;
+
+const postWriteHooks: PostWriteHook[] = [];
+
+export function registerPostWriteHook(hook: PostWriteHook): void {
+  if (postWriteHooks.includes(hook)) {
+    return;
+  }
+  postWriteHooks.push(hook);
+}
+
+export function clearPostWriteHooks(): void {
+  postWriteHooks.length = 0;
+}
+
+function firePostWriteHooks(noteRef: NoteRef, text: string): void {
+  postWriteHooks.forEach((hook) => {
+    try {
+      hook(noteRef, text);
+    } catch (err) {
+      console.error(
+        'Post-write hook failed:',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  });
+}
+
+const ENTRY_DELIMITER = '<!-- blink:entry -->\n';
 
 /**
  * Appends text to the inbox (today's daily file) with optional context.
@@ -27,23 +58,20 @@ export async function inboxAppend(text: string, _ctx?: CaptureContext): Promise<
     hour12: false,
   });
 
-  // Get current line count to determine line number of new note
   const currentContent = fs.existsSync(filepath) ? fs.readFileSync(filepath, 'utf8') : '';
-  const lineNumber = currentContent.split('\n').filter(line => line.trim()).length + 1;
+  const lineStart = currentContent ? currentContent.split('\n').length : 1;
 
-  // Generate a simple ID based on timestamp and line number
-  const id = `${timestamp.replace(/[:.]/g, '')}-${lineNumber}`;
+  const id = `${timestamp.replace(/[:.]/g, '')}-${lineStart}`;
 
-  // Append the note
-  const noteEntry = `${displayTime} ${text}\n`;
+  const noteText = `${displayTime} ${text}`;
+  const noteEntry = `${ENTRY_DELIMITER}${noteText}\n`;
   fs.appendFileSync(filepath, noteEntry);
 
-  return {
-    id,
-    timestamp,
-    filepath,
-    lineNumber,
-  };
+  const lineEnd = lineStart + noteEntry.split('\n').length - 2;
+
+  const noteRef: NoteRef = { id, timestamp, filepath, lineStart, lineEnd };
+  firePostWriteHooks(noteRef, noteText);
+  return noteRef;
 }
 
 /**
@@ -55,15 +83,15 @@ export async function inboxAppendRaw(text: string, _ctx?: CaptureContext): Promi
   const timestamp = new Date().toISOString();
 
   const currentContent = fs.existsSync(filepath) ? fs.readFileSync(filepath, 'utf8') : '';
-  const lineNumber = currentContent.split('\n').filter(line => line.trim()).length + 1;
+  const lineStart = currentContent ? currentContent.split('\n').length : 1;
 
-  const id = `${timestamp.replace(/[:.]/g, '')}-${lineNumber}`;
-  fs.appendFileSync(filepath, `${text}\n`);
+  const id = `${timestamp.replace(/[:.]/g, '')}-${lineStart}`;
+  const noteEntry = `${ENTRY_DELIMITER}${text}\n`;
+  fs.appendFileSync(filepath, noteEntry);
 
-  return {
-    id,
-    timestamp,
-    filepath,
-    lineNumber,
-  };
+  const lineEnd = lineStart + noteEntry.split('\n').length - 2;
+
+  const noteRef: NoteRef = { id, timestamp, filepath, lineStart, lineEnd };
+  firePostWriteHooks(noteRef, text);
+  return noteRef;
 }

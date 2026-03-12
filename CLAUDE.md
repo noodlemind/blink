@@ -4,11 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Essential Commands
 
-- **Build**: `npm run build` - Compiles TypeScript to JavaScript
-- **Test**: `npm test` - Runs Jest test suite with coverage
-- **Lint**: `npm run lint` - Runs ESLint on TypeScript files in src/
-- **Format**: `npm run format` - Formats code with Prettier
-- **Single test**: `npm test -- --testNamePattern="test name"` or `npm test path/to/test.test.ts`
+- **Build**: `pnpm build` — compiles TypeScript to `lib/`
+- **Test**: `pnpm test` — Jest with coverage (90% threshold for lines/branches/functions/statements)
+- **Single test**: `pnpm test -- --testNamePattern="test name"` or `pnpm test path/to/test.test.ts`
+- **Lint**: `pnpm lint` — ESLint (Airbnb + Prettier) on `src/`
+- **Format**: `pnpm format` — Prettier on `src/**/*.ts`
 
 ## Project Architecture
 
@@ -50,4 +50,5 @@ Tests mirror src/ structure and use Jest with ts-jest. Coverage requirement is e
 - Entry point: `src/index.ts` exports oclif run function and core modules
 - Binary entry: `bin/run` (configured in package.json)
 - Environment: Supports BLINK_HOME override for testing/custom installs
+- **Package manager**: pnpm (pinned via `packageManager` field in package.json)
 - Error handling: Uses simple console.log with checkmark (✓) for success feedback

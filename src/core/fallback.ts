@@ -1,6 +1,6 @@
-import * as os from 'os';
 import * as path from 'path';
 import { ClassicLevel } from 'classic-level';
+import { resolveBlinkHome } from './home';
 
 export interface QuickCapture {
   id: string;
@@ -20,7 +20,7 @@ export class FallbackQueue {
   private db: ClassicLevel<string, QuickCapture>;
 
   private constructor() {
-    const home = process.env.BLINK_HOME ?? path.join(os.homedir(), 'blink');
+    const home = resolveBlinkHome();
     const dbPath = path.join(home, 'inbox.db');
     this.db = new ClassicLevel<string, QuickCapture>(dbPath, { valueEncoding: 'json' });
   }

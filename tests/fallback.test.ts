@@ -55,22 +55,29 @@ describe('FallbackQueue', () => {
   it('uses homedir when BLINK_HOME is unset', async () => {
     delete process.env.BLINK_HOME;
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'blink-home-'));
-    fs.mkdirSync(path.join(home, 'blink'));
-    jest.spyOn(os, 'homedir').mockReturnValue(home);
+    const originalHome = process.env.HOME;
+    process.env.HOME = home;
     delete (FallbackQueue as any).instanceRef;
 
-    const entry: QuickCapture = {
-      id: '1',
-      ts: new Date().toISOString(),
-      text: 'hi',
-      layer: 'user',
-    };
-    await FallbackQueue.instance.enqueue(entry);
-    const count = await FallbackQueue.instance.flush(async () => {});
-    expect(count).toBe(1);
-    await FallbackQueue.instance.close();
-    fs.rmSync(home, { recursive: true, force: true });
-    (os.homedir as jest.Mock).mockRestore();
+    try {
+      const entry: QuickCapture = {
+        id: '1',
+        ts: new Date().toISOString(),
+        text: 'hi',
+        layer: 'user',
+      };
+      await FallbackQueue.instance.enqueue(entry);
+      const count = await FallbackQueue.instance.flush(async () => {});
+      expect(count).toBe(1);
+      await FallbackQueue.instance.close();
+    } finally {
+      if (originalHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = originalHome;
+      }
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it('validates note text is not empty', async () => {

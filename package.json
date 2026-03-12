@@ -11,14 +11,17 @@
   ],
   "scripts": {
     "build": "tsc",
-    "prepack": "npm run build",
+    "prepack": "pnpm run build",
     "lint": "cross-env ESLINT_USE_FLAT_CONFIG=false eslint src --ext .ts",
     "format": "prettier --write \"src/**/*.ts\"",
-    "test": "cross-env NODE_OPTIONS=\"--experimental-vm-modules --no-warnings\" jest --coverage --passWithNoTests --forceExit"
+    "test": "cross-env NODE_OPTIONS=\"--experimental-vm-modules --no-warnings\" jest --coverage --passWithNoTests --forceExit",
+    "test:ci": "cross-env NODE_OPTIONS=\"--experimental-vm-modules --no-warnings\" jest --passWithNoTests --forceExit"
   },
   "dependencies": {
     "@oclif/core": "^4.4.0",
+    "better-sqlite3": "^12.6.2",
     "classic-level": "^3.0.0",
+    "sqlite-vec": "0.1.7-alpha.2",
     "tslib": "^2.8.1"
   },
   "oclif": {
@@ -51,10 +54,18 @@
     "url": "https://github.com/noodlemind/clype/issues"
   },
   "homepage": "https://github.com/noodlemind/clype/tree/main/blink#readme",
+  "packageManager": "pnpm@10.15.1",
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "better-sqlite3",
+      "classic-level"
+    ]
+  },
   "engines": {
     "node": ">=18.0.0"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
     "@types/jest": "^30.0.0",
     "@typescript-eslint/eslint-plugin": "^8.35.0",
     "@typescript-eslint/parser": "^8.35.0",

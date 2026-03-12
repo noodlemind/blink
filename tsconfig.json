@@ -4,6 +4,7 @@
     "module": "es2022",
     "moduleResolution": "node",
     "declaration": true,
+    "esModuleInterop": true,
     "importHelpers": true,
     "outDir": "lib",
     "rootDir": "src",
