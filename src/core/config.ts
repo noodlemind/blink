@@ -4,6 +4,7 @@ import * as path from 'path';
 
 export interface UserConfig {
   activeNotebook: string;
+  provider?: 'copilot' | 'none';
 }
 
 export const defaultConfig: UserConfig = {

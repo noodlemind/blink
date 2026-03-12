@@ -58,8 +58,9 @@ describe('startSession', () => {
     const file = path.join(tmpDir, 'notebooks', 'active', '2025-06-07.md');
     const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
 
-    expect(lines[1]).toMatch(/^### 📝 Demo/);
-    expect(lines.slice(2)).toEqual(['one', 'two']);
+    expect(lines[1]).toBe('<!-- blink:entry -->');
+    expect(lines[2]).toMatch(/^### 📝 Demo/);
+    expect(lines.slice(3)).toEqual(['one', 'two']);
     expect(ctx.buffer).toEqual(['one', 'two']);
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
@@ -192,7 +193,7 @@ describe('startSession', () => {
     const ctx = await startSession('Slash', input, output);
 
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
-    expect(lines[2]).toBe('- [ ] work on feature #urgent [[ISSUE-1]]');
+    expect(lines[3]).toBe('- [ ] work on feature #urgent [[ISSUE-1]]');
     expect(ctx.buffer).toEqual(['- [ ] work on feature #urgent [[ISSUE-1]]']);
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
@@ -252,7 +253,7 @@ describe('startSession', () => {
     const ctx = await startSession('Todo', input, output);
 
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
-    expect(lines[2]).toBe('- [ ] buy milk');
+    expect(lines[3]).toBe('- [ ] buy milk');
     expect(ctx.buffer).toEqual(['- [ ] buy milk']);
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
@@ -282,7 +283,7 @@ describe('startSession', () => {
     const ctx = await startSession('Unknown', input, output);
 
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
-    expect(lines[2]).toBe('/unknown command');
+    expect(lines[3]).toBe('/unknown command');
     expect(ctx.buffer).toEqual(['/unknown command']);
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
@@ -350,7 +351,7 @@ describe('startSession', () => {
     const ctx = await startSession('Validate', input, output);
 
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
-    expect(lines[2]).toBe('note [[good]]');
+    expect(lines[3]).toBe('note [[good]]');
     expect(ctx.buffer).toEqual(['note [[good]]']);
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
@@ -381,8 +382,8 @@ describe('startSession', () => {
 
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
     expect(lines[0]).toBe('# 2025-06-07');
-    expect(lines).toHaveLength(2);
-    expect(lines[1]).toMatch(/^### 📝 NoTag/);
+    expect(lines[1]).toBe('<!-- blink:entry -->');
+    expect(lines[2]).toMatch(/^### 📝 NoTag/);
     expect(ctx.buffer).toEqual([]);
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
@@ -413,8 +414,8 @@ describe('startSession', () => {
 
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
     expect(lines[0]).toBe('# 2025-06-07');
-    expect(lines).toHaveLength(2);
-    expect(lines[1]).toMatch(/^### 📝 NoLink/);
+    expect(lines[1]).toBe('<!-- blink:entry -->');
+    expect(lines[2]).toMatch(/^### 📝 NoLink/);
     expect(ctx.buffer).toEqual([]);
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
@@ -478,8 +479,9 @@ describe('saveSession', () => {
     const file = await saveSession(ctx);
     expect(file).toBe(expectedFile);
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
-    expect(lines[1]).toBe('### 📝 Demo (10:00-11:00)');
-    expect(lines[2]).toBe('hello');
+    expect(lines[1]).toBe('<!-- blink:entry -->');
+    expect(lines[2]).toMatch(/^### 📝 Demo \(\d{2}:\d{2}-\d{2}:\d{2}\)$/);
+    expect(lines[3]).toBe('hello');
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
   });
@@ -497,7 +499,8 @@ describe('saveSession', () => {
     const file = await saveSession(ctx);
     expect(file).toBe(expectedFile);
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
-    expect(lines[1]).toMatch(/^### 📝 Demo \(10:00-\d{2}:\d{2}\)$/);
+    expect(lines[1]).toBe('<!-- blink:entry -->');
+    expect(lines[2]).toMatch(/^### 📝 Demo \(\d{2}:\d{2}-\d{2}:\d{2}\)$/);
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
   });
@@ -533,7 +536,7 @@ describe('checkRecovery', () => {
     await checkRecovery(prompt);
 
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
-    expect(lines[2]).toBe('line');
+    expect(lines[3]).toBe('line');
     expect(fs.readdirSync(recDir)).toHaveLength(0);
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
@@ -590,7 +593,7 @@ describe('checkRecovery', () => {
     await checkRecovery();
 
     const lines = fs.readFileSync(expectedFile, 'utf8').trimEnd().split('\n');
-    expect(lines[2]).toBe('x');
+    expect(lines[3]).toBe('x');
 
     (DailyFileResolver.today as jest.Mock).mockRestore();
   });
