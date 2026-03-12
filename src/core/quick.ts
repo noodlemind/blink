@@ -1,13 +1,17 @@
-import { inboxAppend } from './inbox';
+import { inboxAppend, NoteRef } from './inbox';
 import FallbackQueue, { QuickCapture } from './fallback';
 
-/**
- * Appends a single-line note to today's file with a timestamp.
- */
-export async function quickCapture(noteBody: string): Promise<void> {
+export interface QuickCaptureResult {
+  status: 'captured' | 'queued';
+  noteRef?: NoteRef;
+}
+
+export async function captureQuickEntry(
+  noteBody: string,
+): Promise<QuickCaptureResult> {
   try {
     const noteRef = await inboxAppend(noteBody);
-    console.log(`\u2713 note added to ${noteRef.filepath}`);
+    return { status: 'captured', noteRef };
   } catch (error: unknown) {
     console.error(
       'Failed to append note:',
@@ -20,6 +24,14 @@ export async function quickCapture(noteBody: string): Promise<void> {
       layer: 'user',
     };
     await FallbackQueue.instance.enqueue(entry);
-    console.log('\u2713 note queued');
+    return { status: 'queued' };
   }
+}
+
+/**
+ * Appends a single-line note to today's file with a timestamp.
+ */
+export async function quickCapture(noteBody: string): Promise<void> {
+  const result = await captureQuickEntry(noteBody);
+  console.log(result.status === 'captured' ? '\u2713 captured' : '\u2713 queued');
 }

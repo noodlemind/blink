@@ -16,6 +16,8 @@ describe('PathService', () => {
 
     const svc = PathService.instance;
     expect(svc.activeNotebook).toBe(path.join('/tmp/blink', 'notebooks', 'work'));
+    expect(svc.historyFile).toBe(path.join('/tmp/blink', 'state', 'history'));
+    expect(svc.recoveryDir).toBe(path.join('/tmp/blink', 'state', 'recovery'));
   });
 
   it('falls back to home directory', () => {
