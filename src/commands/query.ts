@@ -33,7 +33,6 @@ export default class Query extends Command {
 
   static strict = false;
 
-  // eslint-disable-next-line class-methods-use-this
   async run(): Promise<void> {
     const { args, flags, argv } = await this.parse(Query);
     const query = (argv as string[]).join(' ') || args.query;

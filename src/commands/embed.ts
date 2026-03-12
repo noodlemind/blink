@@ -20,7 +20,6 @@ export default class Embed extends Command {
     }),
   };
 
-  // eslint-disable-next-line class-methods-use-this
   async run(): Promise<void> {
     const { flags } = await this.parse(Embed);
     const batchSize = flags['batch-size'];
