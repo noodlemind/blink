@@ -4,10 +4,12 @@ use crate::bench;
 use crate::engine::{Blink, CaptureOutcome, RecallOptions};
 
 use super::block::{capture_from_editor, capture_from_stdin};
-use super::doctor::print_doctor;
 use super::io::is_stdin_tty;
 use super::open::open_top_result;
-use super::output::{print_advanced_help, print_capture, print_help, print_matches};
+use super::output::{
+    print_advanced_help, print_capture, print_count_action, print_doctor, print_help,
+    print_matches,
+};
 use super::prompt::{run_meet, run_prompt};
 use super::route::{resolve_route, RouteAction};
 
@@ -94,13 +96,13 @@ fn dispatch(
         RouteAction::Prompt => run_prompt(engine),
         RouteAction::PipeBlock => {
             if capture_from_stdin(engine)? {
-                print_capture(opts.quiet);
+                print_capture(opts.quiet, opts.json, None);
             }
             Ok(())
         }
         RouteAction::Capture(text) => match engine.capture_with_fallback(&text) {
-            CaptureOutcome::Saved(_) => {
-                print_capture(opts.quiet);
+            CaptureOutcome::Saved(note) => {
+                print_capture(opts.quiet, opts.json, Some(&note));
                 Ok(())
             }
             CaptureOutcome::Spooled { error } => Err(error.into()),
@@ -119,8 +121,8 @@ fn dispatch(
                 },
             )?;
             if results.is_empty() && !stdin_tty && !opts.json {
-                engine.capture(&query)?;
-                print_capture(opts.quiet);
+                let note = engine.capture(&query)?;
+                print_capture(opts.quiet, opts.json, Some(&note));
             } else {
                 print_matches(&results, opts.json, opts.verbose || opts.explain);
             }
@@ -133,7 +135,7 @@ fn dispatch(
                 capture_from_stdin(engine)?
             };
             if saved {
-                print_capture(opts.quiet);
+                print_capture(opts.quiet, opts.json, None);
             }
             Ok(())
         }
@@ -164,21 +166,28 @@ fn dispatch(
         }
         RouteAction::Flush => {
             let n = engine.flush_fallback()?;
-            println!("\u{2713} flushed {n} notes");
+            if opts.json {
+                print_count_action("flushed", n, true);
+            } else {
+                println!("\u{2713} flushed {n} notes");
+            }
             Ok(())
         }
         RouteAction::Doctor => {
-            print_doctor(&engine.doctor()?);
+            print_doctor(&engine.doctor()?, opts.json);
             Ok(())
         }
         RouteAction::Reindex => {
             let total = engine.reindex()?;
-            println!("\u{2713} reindexed {total} entries");
+            print_count_action("reindexed", total, opts.json);
             Ok(())
         }
         RouteAction::Bench => {
-            bench::run(engine)?;
-            bench::run_quality(engine)?;
+            let report = bench::run(engine, opts.json)?;
+            if opts.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            bench::run_quality(engine, opts.json)?;
             Ok(())
         }
     }

@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
+use serde::Serialize;
+
 /// A captured note reference returned by the engine.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct NoteRef {
     pub id: String,
     pub timestamp: String,
@@ -56,7 +58,7 @@ pub enum CaptureOutcome {
 }
 
 /// Diagnostics snapshot from the engine.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
     pub home: PathBuf,
     pub notebook: PathBuf,

@@ -1,12 +1,15 @@
 use std::process::Command;
 use std::time::Instant;
 
+use serde::Serialize;
+
 use crate::engine::{Blink, RecallOptions};
 use crate::index::reindex::flush_queue_to_store;
 use crate::index::store::Store;
 
 const FIXTURE_CORPUS: &str = include_str!("../../../bench/fixture/corpus.txt");
 
+#[derive(Serialize)]
 pub struct BenchReport {
     pub capture_p50_ms: f64,
     pub capture_p95_ms: f64,
@@ -15,7 +18,7 @@ pub struct BenchReport {
     pub startup_ms: f64,
 }
 
-pub fn run(engine: &Blink) -> Result<BenchReport, Box<dyn std::error::Error>> {
+pub fn run(engine: &Blink, json: bool) -> Result<BenchReport, Box<dyn std::error::Error>> {
     let paths = engine.paths();
     let _ = paths.ensure_dirs()?;
 
@@ -59,12 +62,14 @@ pub fn run(engine: &Blink) -> Result<BenchReport, Box<dyn std::error::Error>> {
         startup_ms: measure_startup_ms(),
     };
 
-    println!("blink bench");
-    println!("  capture P50: {:.2}ms", report.capture_p50_ms);
-    println!("  capture P95: {:.2}ms", report.capture_p95_ms);
-    println!("  recall P50: {:.2}ms", report.recall_p50_ms);
-    println!("  recall P95: {:.2}ms", report.recall_p95_ms);
-    println!("  cold start: {:.2}ms", report.startup_ms);
+    if !json {
+        println!("blink bench");
+        println!("  capture P50: {:.2}ms", report.capture_p50_ms);
+        println!("  capture P95: {:.2}ms", report.capture_p95_ms);
+        println!("  recall P50: {:.2}ms", report.recall_p50_ms);
+        println!("  recall P95: {:.2}ms", report.recall_p95_ms);
+        println!("  cold start: {:.2}ms", report.startup_ms);
+    }
 
     Ok(report)
 }
@@ -105,7 +110,7 @@ fn seed_quality_fixture(engine: &Blink) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-pub fn run_quality(engine: &Blink) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_quality(engine: &Blink, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     seed_quality_fixture(engine)?;
     let fixture = include_str!("../../../bench/fixture/queries.json");
     let queries: Vec<serde_json::Value> = serde_json::from_str(fixture)?;
@@ -137,6 +142,21 @@ pub fn run_quality(engine: &Blink) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    println!("quality fixture: {hits}/{total} queries matched");
+    if json {
+        #[derive(Serialize)]
+        struct Quality {
+            matched: u32,
+            total: u32,
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&Quality {
+                matched: hits,
+                total,
+            })?
+        );
+    } else {
+        println!("quality fixture: {hits}/{total} queries matched");
+    }
     Ok(())
 }

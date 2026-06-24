@@ -1,6 +1,6 @@
 # Blink
 
-Blink is a capture-first CLI for fast plain-text notes — rewritten in **Rust** for sub-20ms capture.
+Blink is a capture-first CLI for fast plain-text notes — built in **Rust** for sub-20ms capture.
 
 ## One interface
 
@@ -54,6 +54,10 @@ cargo build --release
 
 Or `./bin/blink` after building.
 
+## Install from release
+
+Download a prebuilt binary from [GitHub Releases](https://github.com/noodlemind/blink/releases) (tag `v*`), or build from source with `cargo install --path blink`.
+
 ## Architecture
 
 ```
@@ -69,21 +73,17 @@ blink/src/
 
 The CLI layer never writes files or queries SQLite directly — it calls `Blink::capture()`, `Blink::recall()`, etc.
 
-## Migrate from Node Blink (v0.2)
+Agent-friendly output: pass `--json` on any command.
 
-Existing `~/blink/` daily files and `index.sqlite` are compatible. Run:
+## Migrate from Blink v0.2 (Node)
+
+Existing `~/blink/` daily files and `index.sqlite` are compatible. See [docs/migration.md](docs/migration.md).
 
 ```bash
 blink doctor
-blink help advanced   # then: blink reindex
+blink reindex
 ```
-
-The npm package (`pnpm` / Node) is deprecated in favor of the Rust binary.
 
 ## Performance
 
 See [docs/performance.md](docs/performance.md) and [docs/blink-speed-report.md](docs/blink-speed-report.md). Run `blink bench` after building.
-
-## Legacy TypeScript
-
-The `src/` TypeScript implementation remains for reference. New development is in `blink/` (Rust).

@@ -57,7 +57,7 @@ pub fn run_prompt(engine: &Blink) -> Result<(), Box<dyn std::error::Error>> {
             print_matches(&results, false, false);
         } else {
             engine.capture(trimmed)?;
-            print_capture(false);
+            print_capture(false, false, None);
         }
 
         write!(stdout, "\u{203a} ")?;
@@ -82,7 +82,7 @@ pub fn run_meet(engine: &Blink, title: &str) -> Result<(), Box<dyn std::error::E
                 if !ctx.cancelled && !ctx.buffer.is_empty() {
                     engine.save_session(&ctx)?;
                     ctx.clear_recovery()?;
-                    print_capture(false);
+                    print_capture(false, false, None);
                 }
                 break;
             }

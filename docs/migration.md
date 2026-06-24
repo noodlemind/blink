@@ -1,4 +1,4 @@
-# Migration: Node Blink → Rust Blink
+# Migration: Blink v0.2 (Node) → v0.3 (Rust)
 
 ## Overview
 
@@ -11,6 +11,7 @@ Rust Blink v0.3 preserves the `~/blink/` data layout. Existing daily markdown fi
    cargo build --release
    # binary: target/release/blink
    ```
+   Or download from [GitHub Releases](https://github.com/noodlemind/blink/releases).
 
 2. **Verify data**:
    ```bash
@@ -22,7 +23,7 @@ Rust Blink v0.3 preserves the `~/blink/` data layout. Existing daily markdown fi
    blink reindex
    ```
 
-4. **Uninstall Node package** when ready:
+4. **Remove the old Node package** if installed:
    ```bash
    npm uninstall -g @noodlemind/blink
    ```
@@ -53,13 +54,20 @@ See `platform/mac/blink.scpt` and `platform/win/blink-hotkey.ps1`.
 
 ## What changed
 
-| Node (v0.2) | Rust (v0.3) |
+| v0.2 (Node) | v0.3 (Rust) |
 |-------------|-------------|
 | `blink quick text` | `blink ++ text` or `blink text` (TTY) |
 | `blink search q` | `blink q` (bare words) |
 | Sync index on capture | Async index queue |
 | oclif commands | Smart routing |
+| npm install | `cargo build` or release binary |
 
-## Optional MCP
+## Agent output
 
-An MCP server is not bundled. Agent workflows can use `blink --json` for structured output. See plan Phase 4 for future MCP if demand is confirmed.
+Pass `--json` on any command for structured output:
+
+```bash
+blink kubernetes --json
+blink doctor --json
+blink ++ "note" --json
+```

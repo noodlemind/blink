@@ -1,8 +1,16 @@
 use serde::Serialize;
 
-use crate::engine::SearchResult;
+use crate::engine::{DoctorReport, NoteRef, SearchResult};
 
-pub fn print_capture(quiet: bool) {
+pub fn print_capture(quiet: bool, json: bool, note: Option<&NoteRef>) {
+    if json {
+        if let Some(note) = note {
+            println!("{}", serde_json::to_string_pretty(note).unwrap_or_default());
+        } else {
+            println!(r#"{{"status":"saved"}}"#);
+        }
+        return;
+    }
     if !quiet {
         println!("\u{2713}");
     }
@@ -56,6 +64,30 @@ pub fn print_matches(results: &[SearchResult], json: bool, verbose: bool) {
     }
 }
 
+pub fn print_doctor(report: &DoctorReport, json: bool) {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report).unwrap_or_default());
+        return;
+    }
+    super::doctor::print_doctor(report);
+}
+
+pub fn print_count_action(action: &str, count: u32, json: bool) {
+    if json {
+        #[derive(Serialize)]
+        struct Row<'a> {
+            action: &'a str,
+            count: u32,
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&Row { action, count }).unwrap_or_default()
+        );
+        return;
+    }
+    println!("\u{2713} {action} {count} entries");
+}
+
 pub fn print_help() {
     println!(
         "blink — capture and recall from the terminal\n\n  \
@@ -76,6 +108,7 @@ pub fn print_advanced_help() {
          blink flush         drain fallback queue\n  \
          blink doctor        diagnostics\n  \
          blink reindex       rebuild search index\n  \
-         blink bench         performance benchmarks"
+         blink bench         performance benchmarks\n\n\
+         flags: --json --explain --open --no-index -q"
     );
 }
