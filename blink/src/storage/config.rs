@@ -7,19 +7,8 @@ use serde::{Deserialize, Serialize};
 pub struct UserConfig {
     #[serde(default = "default_notebook")]
     pub active_notebook: String,
-    #[serde(default)]
-    pub embed_provider: EmbedProvider,
     #[serde(default = "default_archive_days")]
     pub archive_after_days: u32,
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum EmbedProvider {
-    #[default]
-    None,
-    Local,
-    Cloud,
 }
 
 fn default_notebook() -> String {
@@ -34,7 +23,6 @@ impl Default for UserConfig {
     fn default() -> Self {
         Self {
             active_notebook: default_notebook(),
-            embed_provider: EmbedProvider::None,
             archive_after_days: default_archive_days(),
         }
     }

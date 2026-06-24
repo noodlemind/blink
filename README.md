@@ -12,13 +12,13 @@ blink meet        # capture a session
 ```
 
 ```bash
-blink help advanced   # reindex, doctor, bench, embed
+blink help advanced   # reindex, doctor, bench
 ```
 
 ## Principles
 
 - **Capture first** — file write before index; notes survive index failures
-- **Local-first** — markdown in `~/blink`, BM25 search offline, no AI required
+- **Local-first** — markdown in `~/blink`, BM25 search offline, no AI
 - **Zero setup** — first capture creates `~/blink/notebooks/active/`
 - **Ambient** — `✓` or silence on capture; content-only search results
 

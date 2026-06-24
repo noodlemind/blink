@@ -76,7 +76,6 @@ pub fn print_advanced_help() {
          blink flush         drain fallback queue\n  \
          blink doctor        diagnostics\n  \
          blink reindex       rebuild search index\n  \
-         blink bench         performance benchmarks\n  \
-         blink embed         optional semantic index (not configured)"
+         blink bench         performance benchmarks"
     );
 }

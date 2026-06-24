@@ -9,7 +9,6 @@ pub mod cli;
 pub mod engine;
 
 mod capture;
-mod embed;
 mod index;
 mod retrieval;
 mod storage;

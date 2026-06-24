@@ -1,7 +1,6 @@
 use std::env;
 
 use crate::bench;
-use crate::embed;
 use crate::engine::{Blink, CaptureOutcome, RecallOptions};
 
 use super::block::{capture_from_editor, capture_from_stdin};
@@ -177,7 +176,6 @@ fn dispatch(
             println!("\u{2713} reindexed {total} entries");
             Ok(())
         }
-        RouteAction::Embed => embed::run_embed(engine.paths()),
         RouteAction::Bench => {
             bench::run(engine)?;
             bench::run_quality(engine)?;

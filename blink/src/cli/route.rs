@@ -9,7 +9,6 @@ const COMMANDS: &[&str] = &[
     "flush",
     "doctor",
     "reindex",
-    "embed",
     "bench",
     "help",
 ];
@@ -29,7 +28,6 @@ pub enum RouteAction {
     Flush,
     Doctor,
     Reindex,
-    Embed,
     Bench,
     PipeBlock,
 }
@@ -82,7 +80,6 @@ pub fn resolve_route(args: &[String], stdin_tty: bool) -> RouteAction {
             "flush" => RouteAction::Flush,
             "doctor" => RouteAction::Doctor,
             "reindex" => RouteAction::Reindex,
-            "embed" => RouteAction::Embed,
             "bench" => RouteAction::Bench,
             _ => RouteAction::Help,
         };

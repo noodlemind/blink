@@ -34,13 +34,11 @@ Optional. Defaults work without a config file.
 ```json
 {
   "active_notebook": "active",
-  "embed_provider": "none",
   "archive_after_days": 365
 }
 ```
 
 - `active_notebook` — notebook directory under `~/blink/notebooks/`
-- `embed_provider` — `none` (default), `local`, or `cloud` for optional semantic tier
 - `archive_after_days` — `blink doctor` moves older daily files to `archive/`
 
 ## Hotkey scripts
