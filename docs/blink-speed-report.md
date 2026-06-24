@@ -49,7 +49,7 @@ Measured on Linux CI runner (see `.github/workflows/rust-ci.yml`):
 |------|------------|---------|-----|
 | jotun (Rust) | <10ms | <10ms | sub-ms |
 | subcog (Rust) | ~5ms | ~25ms | — |
-| qmd | varies | N/A (retrieval-first) | BM25 |
+| qmd | varies | N/A (retrieval-first) | BM25 + optional semantic |
 | Node Blink | 200–500ms | 30–80ms warm | 5–20ms warm |
 
 ## Community pain points addressed

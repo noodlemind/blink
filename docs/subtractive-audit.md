@@ -14,8 +14,8 @@
 | `blink doctor` | Diagnostics | **Keep** — hidden |
 | `blink search` | Explicit search | **Remove** — merged into bare words |
 | `blink query` | Hybrid search | **Hide** — advanced |
-| `blink embed` | Embeddings | **Remove** — no AI/LLM integration |
+| `blink embed` | Embeddings | **Remove** |
 | `blink reindex` | Rebuild index | **Hide** — `help advanced` |
 | `blink bench` | Performance | **Hide** — `help advanced` |
 | JsonIndex | Tags/backlinks | **Remove** — dead code |
-| Copilot / semantic search | AI | **Remove** — BM25 only |
+| Copilot on default path | AI | **Remove** |
