@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="$ROOT/target/release/blink"
+if [[ -x "$BIN" ]]; then
+  exec "$BIN" "$@"
+fi
+BIN="$ROOT/target/debug/blink"
+if [[ -x "$BIN" ]]; then
+  exec "$BIN" "$@"
+fi
+echo "blink: build with 'cargo build --release' first" >&2
+exit 1

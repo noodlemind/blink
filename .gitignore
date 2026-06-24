@@ -68,7 +68,8 @@ package-lock.json
 # TypeScript cache
 *.tsbuildinfo
 
-# Local development files
-.local/
-temp/
-tmp/
+# Rust
+target/
+
+# Cursor
+.cursor/

@@ -1,121 +1,74 @@
 # Blink
 
-Blink is a capture-first CLI for fast plain-text notes.
+Blink is a capture-first CLI for fast plain-text notes — rewritten in **Rust** for sub-20ms capture.
 
-This branch keeps the original promise intact:
+## One interface
 
-- capture should stay fast and low-friction
-- Markdown files stay the source of truth
-- retrieval is additive, not the center of the product
+```bash
+blink <words>     # save a thought (++ prefix), or find one
+blink             # keep writing (interactive ›)
+blink block       # write more than one line
+blink meet        # capture a session
+```
 
-The current work adds SQLite-backed search and optional hybrid retrieval without turning Blink into a heavy note platform.
+```bash
+blink help advanced   # reindex, doctor, bench, embed
+```
 
-## What Ships Here
+## Principles
 
-### Capture
+- **Capture first** — file write before index; notes survive index failures
+- **Local-first** — markdown in `~/blink`, BM25 search offline, no AI required
+- **Zero setup** — first capture creates `~/blink/notebooks/active/`
+- **Ambient** — `✓` or silence on capture; content-only search results
 
-- `blink "idea"` appends a quick note to today's file
-- `blink` opens the interactive capture prompt when stdin/stdout are TTYs
-- `blink block` captures a multiline note from `$EDITOR` or piped stdin
-- `blink meet start "Title"` captures a meeting/session buffer
-- `blink flush` drains the fallback queue if file writes previously failed
+## Storage
 
-### Retrieval
-
-- `blink search "query"` runs literal BM25 full-text search
-- `blink query "query"` runs hybrid retrieval when embeddings exist
-- `blink embed` generates embeddings for notes using the configured provider
-- `blink reindex` rebuilds `index.sqlite` from Markdown files
-
-## Product Direction
-
-Blink is still optimized for "capture now, retrieve later":
-
-- file writes happen before indexing
-- indexing failures must not lose notes
-- embeddings are explicit work via `blink embed`, not hidden background magic
-- SQLite is a derived index that can always be rebuilt from Markdown
-
-## Storage Layout
-
-`BLINK_HOME` overrides the default root. Otherwise Blink uses `~/blink`.
+`BLINK_HOME` overrides `~/blink`.
 
 ```text
-~/blink/
-├── config.json
-├── inbox.db
-├── notebooks/
-│   └── active/
-│       ├── 2026-03-12.md
-│       └── index.sqlite
-├── state/
-│   ├── history
-│   ├── prompt-seen
-│   └── recovery/
-└── templates/
+~/blink/notebooks/active/
+├── 2026-06-24.md
+├── 2026-06-24.md.offset   # sidecar line counter (internal)
+├── index.sqlite           # derived FTS5 index
+└── index.queue            # async index spool
 ```
 
-Notes live in Markdown daily files. Search state lives beside them in `index.sqlite`.
+## Hotkeys
 
-## Retrieval Model
-
-Blink uses a deliberately small retrieval stack:
-
-- BM25/FTS5 for default search
-- sqlite-vec for vector similarity
-- hybrid fusion for `blink query`
-
-`blink search` stays the dependable literal path.
-`blink query` is the richer retrieval path when a provider is configured and embeddings exist.
-
-## AI Provider
-
-The only provider in this branch is GitHub Copilot.
-
-To use it:
-
-1. Set `provider` to `"copilot"` in `config.json`.
-2. Set `BLINK_COPILOT_CLIENT_ID` to your GitHub OAuth app client ID.
-3. Run `blink embed` and complete device-flow auth.
-
-If you do not configure a provider, Blink still works fully for capture and BM25 search.
-
-## Development
-
-This repo now uses `pnpm`.
+Use explicit capture for hotkeys:
 
 ```bash
-pnpm install
-pnpm build
-pnpm test
-pnpm run lint
+blink ++ buy milk
 ```
 
-For faster CI-oriented test execution without coverage:
+See `platform/mac/blink.scpt` and `platform/win/blink-hotkey.ps1`.
+
+## Build
 
 ```bash
-pnpm run test:ci
+cargo build --release
+./target/release/blink ++ hello world
+./target/release/blink kubernetes
 ```
 
-## Architecture
+Or `./bin/blink` after building.
 
-The capture pipeline is simple on purpose:
+## Migrate from Node Blink (v0.2)
 
-1. `inboxAppend()` or `inboxAppendRaw()` writes the Markdown note.
-2. A post-write hook indexes that note into SQLite.
-3. Retrieval commands read from SQLite, not from separate JSON metadata stores.
+Existing `~/blink/` daily files and `index.sqlite` are compatible. Run:
 
-That keeps the core invariant intact: the note exists even if indexing fails.
+```bash
+blink doctor
+blink help advanced   # then: blink reindex
+```
 
-## Scope Boundary
+The npm package (`pnpm` / Node) is deprecated in favor of the Rust binary.
 
-This branch is not trying to ship every idea ever written down for Blink.
+## Performance
 
-It is focused on:
+See [docs/performance.md](docs/performance.md) and [docs/blink-speed-report.md](docs/blink-speed-report.md). Run `blink bench` after building.
 
-- fast local capture
-- resilient local storage
-- explicit recovery paths
-- practical retrieval over captured notes
+## Legacy TypeScript
 
-Anything outside that should justify itself against those goals before it lands.
+The `src/` TypeScript implementation remains for reference. New development is in `blink/` (Rust).

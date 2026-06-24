@@ -1,7 +1,7 @@
 {
   "name": "@noodlemind/blink",
   "version": "0.2.0",
-  "description": "Ambient CLI note-taking tool for instant idea capture",
+  "description": "Ambient CLI note-taking tool for instant idea capture (deprecated — use Rust blink/)",
   "type": "module",
   "bin": "bin/run",
   "main": "lib/index.js",
@@ -16,7 +16,8 @@
     "lint": "cross-env ESLINT_USE_FLAT_CONFIG=false eslint src --ext .ts",
     "format": "prettier --write \"src/**/*.ts\"",
     "test": "cross-env NODE_OPTIONS=\"--experimental-vm-modules --no-warnings\" jest --coverage --passWithNoTests --forceExit",
-    "test:ci": "cross-env NODE_OPTIONS=\"--experimental-vm-modules --no-warnings\" jest --passWithNoTests --forceExit"
+    "test:ci": "cross-env NODE_OPTIONS=\"--experimental-vm-modules --no-warnings\" jest --passWithNoTests --forceExit",
+    "deprecated": "echo 'Node Blink is deprecated. Build Rust blink: cargo build --release' && exit 1"
   },
   "dependencies": {
     "@oclif/core": "^4.4.0",

@@ -1,0 +1,9 @@
+[package]
+name = "blink"
+version = "0.3.0"
+
+[dist]
+dist = false
+
+# cargo-dist manifest placeholder — run `cargo install cargo-dist` and
+# `cargo dist init` locally to enable cross-platform release builds.
