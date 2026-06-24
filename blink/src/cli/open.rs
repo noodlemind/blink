@@ -2,35 +2,16 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use crate::index::reindex::flush_queue_to_store;
-use crate::index::store::Store;
-use crate::retrieval::engine::search as fts_search;
-use crate::storage::paths::Paths;
+use crate::engine::{Blink, RecallOptions};
 
-pub fn get_by_docid(
-    paths: &Paths,
-    docid: &str,
-    context: u32,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let _ = flush_queue_to_store(paths)?;
-    let store = Store::open(&paths.index_db())?;
-    let id = docid.trim_start_matches('#');
-    let doc = store
-        .get_by_docid(id)?
-        .ok_or_else(|| format!("no entry for #{id}"))?;
-
-    let content = fs::read_to_string(&doc.path)?;
-    let lines: Vec<&str> = content.lines().collect();
-    let start = (doc.line_start as usize).saturating_sub(1);
-    let end = (doc.line_end as usize).min(lines.len());
-    let ctx_start = start.saturating_sub(context as usize);
-    let ctx_end = (end + context as usize).min(lines.len());
-
-    Ok(lines[ctx_start..ctx_end].join("\n"))
-}
-
-pub fn open_top_result(paths: &Paths, query: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let results = fts_search(paths, query, 1, false, false)?;
+pub fn open_top_result(engine: &Blink, query: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let results = engine.recall(
+        query,
+        RecallOptions {
+            limit: 1,
+            ..Default::default()
+        },
+    )?;
     let Some(top) = results.first() else {
         eprintln!("no matches");
         std::process::exit(1);

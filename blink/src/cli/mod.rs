@@ -1,6 +1,11 @@
+pub mod app;
+pub mod block;
 pub mod doctor;
+pub mod io;
+pub mod open;
 pub mod output;
 pub mod prompt;
 pub mod route;
 
-pub use route::{RouteAction, resolve_route};
+pub use app::run;
+pub use route::{resolve_route, RouteAction};

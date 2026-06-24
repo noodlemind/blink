@@ -1,15 +1,12 @@
 use std::io::{self, BufRead, Write};
 
-use crate::capture::append::append_entry;
-use crate::capture::session::{
-    apply_session_line, list_recovery_files, recover_session, save_session, SessionAction,
-    SessionContext,
-};
-use crate::cli::output::{print_capture, print_matches};
-use crate::storage::paths::Paths;
+use crate::engine::session;
+use crate::engine::{apply_session_line, Blink, RecallOptions, SessionAction};
 
-pub fn run_prompt(paths: &Paths) -> Result<(), Box<dyn std::error::Error>> {
-    check_recovery(paths)?;
+use super::output::{print_capture, print_matches};
+
+pub fn run_prompt(engine: &Blink) -> Result<(), Box<dyn std::error::Error>> {
+    check_recovery(engine)?;
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     writeln!(stdout, "\u{203a}")?;
@@ -36,19 +33,30 @@ pub fn run_prompt(paths: &Paths) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if let Some(query) = trimmed.strip_prefix("/search ") {
-            let results = crate::retrieval::engine::search(paths, query, 10, false, false)?;
+            let results = engine.recall(
+                query,
+                RecallOptions {
+                    limit: 10,
+                    ..Default::default()
+                },
+            )?;
             print_matches(&results, false, false);
             write!(stdout, "\u{203a} ")?;
             stdout.flush()?;
             continue;
         }
 
-        // try recall first for bare words in prompt
-        let results = crate::retrieval::engine::search(paths, trimmed, 3, false, false)?;
+        let results = engine.recall(
+            trimmed,
+            RecallOptions {
+                limit: 3,
+                ..Default::default()
+            },
+        )?;
         if !results.is_empty() {
             print_matches(&results, false, false);
         } else {
-            append_entry(paths, trimmed)?;
+            engine.capture(trimmed)?;
             print_capture(false);
         }
 
@@ -58,9 +66,9 @@ pub fn run_prompt(paths: &Paths) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-pub fn run_meet(paths: &Paths, title: &str) -> Result<(), Box<dyn std::error::Error>> {
-    check_recovery(paths)?;
-    let mut ctx = SessionContext::new(paths, title.to_string())?;
+pub fn run_meet(engine: &Blink, title: &str) -> Result<(), Box<dyn std::error::Error>> {
+    check_recovery(engine)?;
+    let mut ctx = engine.begin_session(title.to_string())?;
     let stdin = io::stdin();
     eprintln!("session · /end to save · /help");
 
@@ -72,7 +80,7 @@ pub fn run_meet(paths: &Paths, title: &str) -> Result<(), Box<dyn std::error::Er
             }
             SessionAction::End => {
                 if !ctx.cancelled && !ctx.buffer.is_empty() {
-                    save_session(paths, &ctx)?;
+                    engine.save_session(&ctx)?;
                     ctx.clear_recovery()?;
                     print_capture(false);
                 }
@@ -90,11 +98,11 @@ pub fn run_meet(paths: &Paths, title: &str) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-fn check_recovery(paths: &Paths) -> Result<(), Box<dyn std::error::Error>> {
-    let files = list_recovery_files(paths)?;
+fn check_recovery(engine: &Blink) -> Result<(), Box<dyn std::error::Error>> {
+    let files = session::list_recovery_files(engine.paths())?;
     for file in files {
         eprintln!("recovery: {} (re-run with blink doctor)", file.display());
-        let _ = recover_session(paths, &file, "Recovered session");
     }
+    let _ = engine.recover_sessions()?;
     Ok(())
 }

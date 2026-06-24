@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use crate::retrieval::SearchResult;
+use crate::engine::SearchResult;
 
 pub fn print_capture(quiet: bool) {
     if !quiet {

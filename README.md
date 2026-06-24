@@ -54,6 +54,21 @@ cargo build --release
 
 Or `./bin/blink` after building.
 
+## Architecture
+
+```
+blink/src/
+├── engine/          # Core — capture, recall, maintenance (no user I/O)
+│   └── Blink        # Facade used by CLI, tests, and future bindings
+├── cli/             # User interaction — routing, prompts, editor, output
+├── capture/         # Internal storage writers (used by engine)
+├── index/           # Internal FTS5 index (used by engine)
+├── retrieval/       # Internal search helpers (used by engine)
+└── storage/         # Paths, config, daily files (used by engine)
+```
+
+The CLI layer never writes files or queries SQLite directly — it calls `Blink::capture()`, `Blink::recall()`, etc.
+
 ## Migrate from Node Blink (v0.2)
 
 Existing `~/blink/` daily files and `index.sqlite` are compatible. Run:

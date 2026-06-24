@@ -1,36 +1,56 @@
 use std::env;
 
-use blink::capture::append::append_entry;
-use blink::index::reindex::{flush_queue_to_store, reindex_notebook};
-use blink::retrieval::engine::search;
-use blink::storage::paths::Paths;
+use blink::engine::{Blink, RecallOptions};
 
-fn temp_paths() -> (Paths, tempfile::TempDir) {
+fn temp_engine() -> (Blink, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     env::set_var("BLINK_HOME", dir.path());
-    let paths = Paths::new();
-    (paths, dir)
+    let engine = Blink::new();
+    (engine, dir)
 }
 
 #[test]
 fn capture_and_recall() {
-    let (paths, _guard) = temp_paths();
-    append_entry(&paths, "kubernetes deployment").unwrap();
-    append_entry(&paths, "lunch at cafe").unwrap();
-    flush_queue_to_store(&paths).unwrap();
+    let (engine, _guard) = temp_engine();
+    engine.capture("kubernetes deployment").unwrap();
+    engine.capture("lunch at cafe").unwrap();
 
-    let results = search(&paths, "kubernetes", 5, false, false).unwrap();
+    let results = engine
+        .recall(
+            "kubernetes",
+            RecallOptions {
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     assert!(!results.is_empty());
     assert!(results[0].display.to_lowercase().contains("kubernetes"));
 }
 
 #[test]
 fn reindex_from_markdown() {
-    let (paths, _guard) = temp_paths();
-    append_entry(&paths, "standup notes").unwrap();
-    let total = reindex_notebook(&paths).unwrap();
+    let (engine, _guard) = temp_engine();
+    engine.capture("standup notes").unwrap();
+    let total = engine.reindex().unwrap();
     assert!(total >= 1);
 
-    let results = search(&paths, "standup", 5, false, false).unwrap();
+    let results = engine
+        .recall(
+            "standup",
+            RecallOptions {
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     assert!(!results.is_empty());
+}
+
+#[test]
+fn engine_facade_roundtrip() {
+    let (engine, _guard) = temp_engine();
+    let note = engine.capture("engine facade test").unwrap();
+    assert!(!note.note_text.is_empty());
+    assert!(note.filepath.exists());
 }

@@ -1,62 +1,36 @@
-use std::fs;
+use crate::engine::DoctorReport;
 
-use crate::capture::fallback::read_fallback_lines;
-use crate::index::reindex::{flush_queue_to_store, reindex_notebook};
-use crate::index::store::Store;
-use crate::storage::archive::rotate_daily_files;
-use crate::storage::paths::Paths;
-
-pub fn run(paths: &Paths) -> Result<(), Box<dyn std::error::Error>> {
-    paths.ensure_dirs()?;
-
-    let queue_len = if paths.index_queue().exists() {
-        fs::read_to_string(paths.index_queue())?
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .count()
-    } else {
-        0
-    };
-
-    let index_exists = paths.index_db().exists();
-    let doc_count = if index_exists {
-        Store::open(&paths.index_db())?.count().unwrap_or(0)
-    } else {
-        0
-    };
-
-    let fallback = read_fallback_lines(&paths.fallback_queue())?;
-
+pub fn print_doctor(report: &DoctorReport) {
     println!("blink doctor");
-    println!("  home: {}", paths.root.display());
-    println!("  notebook: {}", paths.active_notebook.display());
-    println!("  index: {} ({doc_count} entries)", paths.index_db().display());
-    println!("  index queue: {queue_len} pending");
-    println!("  fallback queue: {} pending", fallback.len());
+    println!("  home: {}", report.home.display());
+    println!("  notebook: {}", report.notebook.display());
+    println!(
+        "  index: {} ({} entries)",
+        report.index_path.display(),
+        report.doc_count
+    );
+    println!("  index queue: {} pending", report.queue_pending);
+    println!(
+        "  fallback queue: {} pending",
+        report.fallback_pending
+    );
 
-    if !index_exists || doc_count == 0 {
+    if report.suggest_reindex {
         println!("  suggestion: run `blink reindex`");
     }
 
-    if queue_len > 0 {
-        let flushed = flush_queue_to_store(paths)?;
-        println!("  flushed {flushed} queued index entries");
+    if report.flushed_queue > 0 {
+        println!(
+            "  flushed {} queued index entries",
+            report.flushed_queue
+        );
     }
 
-    if !fallback.is_empty() {
+    if report.suggest_flush {
         println!("  suggestion: run `blink flush`");
     }
 
-    let archived = rotate_daily_files(paths, paths.config().archive_after_days)?;
-    if archived > 0 {
-        println!("  archived {archived} daily files older than {} days", paths.config().archive_after_days);
+    if report.archived_files > 0 {
+        println!("  archived {} daily files", report.archived_files);
     }
-
-    Ok(())
-}
-
-pub fn run_reindex(paths: &Paths) -> Result<(), Box<dyn std::error::Error>> {
-    let total = reindex_notebook(paths)?;
-    println!("\u{2713} reindexed {total} entries");
-    Ok(())
 }

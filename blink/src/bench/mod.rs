@@ -1,11 +1,9 @@
 use std::process::Command;
 use std::time::Instant;
 
-use crate::capture::append::append_entry;
-use crate::index::reindex::{flush_queue_to_store, reindex_notebook};
+use crate::engine::{Blink, RecallOptions};
+use crate::index::reindex::flush_queue_to_store;
 use crate::index::store::Store;
-use crate::retrieval::engine::search as fts_search;
-use crate::storage::paths::Paths;
 
 const FIXTURE_CORPUS: &str = include_str!("../../../bench/fixture/corpus.txt");
 
@@ -17,19 +15,19 @@ pub struct BenchReport {
     pub startup_ms: f64,
 }
 
-pub fn run(paths: &Paths) -> Result<BenchReport, Box<dyn std::error::Error>> {
+pub fn run(engine: &Blink) -> Result<BenchReport, Box<dyn std::error::Error>> {
+    let paths = engine.paths();
     let _ = paths.ensure_dirs()?;
 
-    // warmup
     for i in 0..5 {
-        let _ = append_entry(paths, &format!("warmup {i}"));
+        let _ = engine.capture(&format!("warmup {i}"))?;
     }
     let _ = flush_queue_to_store(paths)?;
 
     let mut capture_times = Vec::new();
     for i in 0..100 {
         let start = Instant::now();
-        append_entry(paths, &format!("bench note {i}"))?;
+        engine.capture(&format!("bench note {i}"))?;
         capture_times.push(start.elapsed().as_secs_f64() * 1000.0);
     }
     let _ = flush_queue_to_store(paths)?;
@@ -40,7 +38,13 @@ pub fn run(paths: &Paths) -> Result<BenchReport, Box<dyn std::error::Error>> {
     let mut recall_times = Vec::new();
     for _ in 0..50 {
         let start = Instant::now();
-        let _ = fts_search(paths, "bench", 10, false, false)?;
+        let _ = engine.recall(
+            "bench",
+            RecallOptions {
+                limit: 10,
+                ..Default::default()
+            },
+        )?;
         recall_times.push(start.elapsed().as_secs_f64() * 1000.0);
     }
 
@@ -88,21 +92,21 @@ fn measure_startup_ms() -> f64 {
     percentile(&times, 50)
 }
 
-fn seed_quality_fixture(paths: &Paths) -> Result<(), Box<dyn std::error::Error>> {
+fn seed_quality_fixture(engine: &Blink) -> Result<(), Box<dyn std::error::Error>> {
     for line in FIXTURE_CORPUS.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        append_entry(paths, trimmed)?;
+        engine.capture(trimmed)?;
     }
-    flush_queue_to_store(paths)?;
-    reindex_notebook(paths)?;
+    flush_queue_to_store(engine.paths())?;
+    engine.reindex()?;
     Ok(())
 }
 
-pub fn run_quality(paths: &Paths) -> Result<(), Box<dyn std::error::Error>> {
-    seed_quality_fixture(paths)?;
+pub fn run_quality(engine: &Blink) -> Result<(), Box<dyn std::error::Error>> {
+    seed_quality_fixture(engine)?;
     let fixture = include_str!("../../../bench/fixture/queries.json");
     let queries: Vec<serde_json::Value> = serde_json::from_str(fixture)?;
     let mut hits = 0u32;
@@ -117,7 +121,13 @@ pub fn run_quality(paths: &Paths) -> Result<(), Box<dyn std::error::Error>> {
             .filter_map(|v| v.as_str().map(str::to_lowercase))
             .collect();
 
-        let results = fts_search(paths, query, 5, false, false)?;
+        let results = engine.recall(
+            query,
+            RecallOptions {
+                limit: 5,
+                ..Default::default()
+            },
+        )?;
         let found = results.iter().any(|r| {
             let hay = r.display.to_lowercase();
             expects.iter().any(|e| hay.contains(e))

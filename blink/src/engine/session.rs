@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use chrono::Local;
 
-use crate::capture::append::append_raw;
 use crate::storage::paths::Paths;
+
+use super::capture;
 
 #[derive(Debug)]
 pub struct SessionContext {
@@ -92,7 +93,11 @@ pub fn apply_session_line(ctx: &mut SessionContext, line: &str) -> SessionAction
             }
             SessionAction::Continue
         }
-        "/tag" if !rest.is_empty() && rest.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') => {
+        "/tag" if !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '-') =>
+        {
             if let Some(last) = ctx.buffer.last_mut() {
                 last.push_str(&format!(" #{rest}"));
             }
@@ -118,7 +123,7 @@ pub fn save_session(paths: &Paths, ctx: &SessionContext) -> io::Result<()> {
     let end_str = Local::now().format("%H:%M").to_string();
     let header = format!("### 📝 {} ({start_str}-{end_str})", ctx.title);
     let body = ctx.buffer.join("\n");
-    append_raw(paths, &format!("{header}\n{body}"))?;
+    capture::capture_raw(paths, &format!("{header}\n{body}"))?;
     Ok(())
 }
 
@@ -148,4 +153,13 @@ pub fn recover_session(paths: &Paths, buf_path: &PathBuf, title: &str) -> io::Re
     save_session(paths, &ctx)?;
     ctx.clear_recovery()?;
     Ok(())
+}
+
+pub fn recover_all(paths: &Paths) -> io::Result<u32> {
+    let files = list_recovery_files(paths)?;
+    let count = files.len() as u32;
+    for file in files {
+        recover_session(paths, &file, "Recovered session")?;
+    }
+    Ok(count)
 }
