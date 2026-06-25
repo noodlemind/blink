@@ -44,19 +44,20 @@ blink ++ buy milk
 
 See `platform/mac/blink.scpt` and `platform/win/blink-hotkey.ps1`.
 
-## Build
+## Install
+
+Requires [Node.js](https://nodejs.org/) 18+ (installer only — Blink runs as a native binary, not on Node).
 
 ```bash
-cargo build --release
-./target/release/blink ++ hello world
-./target/release/blink kubernetes
+npm install -g @noodlemind/blink
+blink ++ hello world
 ```
 
-Or `./bin/blink` after building.
+On `npm install`, a small wrapper downloads the correct prebuilt binary for your OS from GitHub Releases. No Cargo or Rust required.
 
-## Install from release
+See [docs/install.md](docs/install.md) for `npx`, manual download, and troubleshooting.
 
-Download a prebuilt binary from [GitHub Releases](https://github.com/noodlemind/blink/releases) (tag `v*`), or build from source with `cargo install --path blink`.
+## Build from source (developers)
 
 ## Architecture
 
@@ -80,6 +81,8 @@ Agent-friendly output: pass `--json` on any command.
 Existing `~/blink/` daily files and `index.sqlite` are compatible. See [docs/migration.md](docs/migration.md).
 
 ```bash
+npm uninstall -g @noodlemind/blink   # old oclif package, if installed
+npm install -g @noodlemind/blink     # v0.3 native wrapper
 blink doctor
 blink reindex
 ```
