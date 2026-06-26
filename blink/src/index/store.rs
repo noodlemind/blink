@@ -202,9 +202,10 @@ impl Store {
 
         let mut docs: Vec<Document> = rows.filter_map(|r| r.ok()).collect();
         apply_frecency(&mut docs);
+        // FTS5 BM25 rank: lower (more negative) is better; preserve after frecency boost
         docs.sort_by(|a, b| {
-            b.rank
-                .partial_cmp(&a.rank)
+            a.rank
+                .partial_cmp(&b.rank)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         Ok(docs)
@@ -382,5 +383,41 @@ mod tests {
             sanitize_fts_query("standup OR kubernetes"),
             "\"standup\" OR \"kubernetes\""
         );
+    }
+
+    #[test]
+    fn frecency_preserves_best_match_first() {
+        let mut docs = vec![
+            Document {
+                id: 1,
+                docid: "aaa".into(),
+                path: "a.md".into(),
+                title: "weak".into(),
+                body: "weak".into(),
+                line_start: 1,
+                line_end: 1,
+                created_at: chrono::Local::now().to_rfc3339(),
+                rank: -2.0,
+            },
+            Document {
+                id: 2,
+                docid: "bbb".into(),
+                path: "b.md".into(),
+                title: "strong".into(),
+                body: "strong".into(),
+                line_start: 1,
+                line_end: 1,
+                created_at: chrono::Local::now().to_rfc3339(),
+                rank: -10.0,
+            },
+        ];
+        apply_frecency(&mut docs);
+        docs.sort_by(|a, b| {
+            a.rank
+                .partial_cmp(&b.rank)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        assert!(docs[0].rank < docs[1].rank);
+        assert_eq!(docs[0].body, "strong");
     }
 }

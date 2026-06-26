@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserConfig {
-    #[serde(default = "default_notebook")]
+    #[serde(default = "default_notebook", alias = "activeNotebook")]
     pub active_notebook: String,
     #[serde(default = "default_archive_days")]
     pub archive_after_days: u32,
@@ -41,4 +41,23 @@ pub fn save_config(config_path: &Path, config: &UserConfig) -> std::io::Result<(
     }
     let json = serde_json::to_string_pretty(config)?;
     fs::write(config_path, json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_legacy_active_notebook_key() {
+        let raw = r#"{"activeNotebook":"work"}"#;
+        let config: UserConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(config.active_notebook, "work");
+    }
+
+    #[test]
+    fn loads_snake_case_active_notebook_key() {
+        let raw = r#"{"active_notebook":"personal"}"#;
+        let config: UserConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(config.active_notebook, "personal");
+    }
 }

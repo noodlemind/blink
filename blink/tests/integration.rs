@@ -48,9 +48,24 @@ fn reindex_from_markdown() {
 }
 
 #[test]
-fn engine_facade_roundtrip() {
+fn get_returns_indexed_body_without_context() {
     let (engine, _guard) = temp_engine();
-    let note = engine.capture("engine facade test").unwrap();
-    assert!(!note.note_text.is_empty());
-    assert!(note.filepath.exists());
+    engine.capture("indexed body test").unwrap();
+    engine.reindex().unwrap();
+
+    let docid = engine
+        .recall(
+            "indexed",
+            RecallOptions {
+                limit: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap()[0]
+        .docid
+        .clone();
+
+    let result = engine.get(&docid, 0).unwrap();
+    assert!(result.body.contains("indexed body test"));
+    assert!(!result.body.contains("<!-- blink:entry -->"));
 }

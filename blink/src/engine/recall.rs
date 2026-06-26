@@ -57,6 +57,13 @@ pub fn get(
         .get_by_docid(id)?
         .ok_or_else(|| format!("no entry for #{id}"))?;
 
+    if context == 0 {
+        return Ok(GetResult {
+            docid: doc.docid,
+            body: doc.body,
+        });
+    }
+
     let content = fs::read_to_string(&doc.path)?;
     let lines: Vec<&str> = content.lines().collect();
     let start = (doc.line_start as usize).saturating_sub(1);
