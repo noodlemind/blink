@@ -1,0 +1,114 @@
+use serde::Serialize;
+
+use crate::engine::{DoctorReport, NoteRef, SearchResult};
+
+pub fn print_capture(quiet: bool, json: bool, note: Option<&NoteRef>) {
+    if json {
+        if let Some(note) = note {
+            println!("{}", serde_json::to_string_pretty(note).unwrap_or_default());
+        } else {
+            println!(r#"{{"status":"saved"}}"#);
+        }
+        return;
+    }
+    if !quiet {
+        println!("\u{2713}");
+    }
+}
+
+pub fn print_matches(results: &[SearchResult], json: bool, verbose: bool) {
+    if results.is_empty() {
+        if !json {
+            println!("no matches");
+        } else {
+            println!("[]");
+        }
+        return;
+    }
+
+    if json {
+        #[derive(Serialize)]
+        struct Row<'a> {
+            display: &'a str,
+            docid: &'a str,
+            path: &'a str,
+            line_start: u32,
+            score: f64,
+        }
+        let rows: Vec<Row> = results
+            .iter()
+            .map(|r| Row {
+                display: &r.display,
+                docid: &r.docid,
+                path: &r.path,
+                line_start: r.line_start,
+                score: r.score,
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows).unwrap_or_default());
+        return;
+    }
+
+    for r in results {
+        if verbose {
+            println!(
+                "#{} {}:{} {}",
+                r.docid,
+                r.path,
+                r.line_start,
+                r.display
+            );
+        } else {
+            println!("{}", r.display);
+        }
+    }
+}
+
+pub fn print_doctor(report: &DoctorReport, json: bool) {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report).unwrap_or_default());
+        return;
+    }
+    super::doctor::print_doctor(report);
+}
+
+pub fn print_count_action(action: &str, count: u32, json: bool) {
+    if json {
+        #[derive(Serialize)]
+        struct Row<'a> {
+            action: &'a str,
+            count: u32,
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&Row { action, count }).unwrap_or_default()
+        );
+        return;
+    }
+    println!("\u{2713} {action} {count} entries");
+}
+
+pub fn print_help() {
+    println!(
+        "blink — capture and recall from the terminal\n\n  \
+         blink <words>     save a thought (++ prefix), or find one\n  \
+         blink             keep writing (interactive)\n  \
+         blink block       write more than one line\n  \
+         blink meet        capture a session\n\n\
+         Notes live in ~/blink as plain markdown. No account. No setup."
+    );
+}
+
+pub fn print_advanced_help() {
+    println!(
+        "advanced commands:\n  \
+         blink recent        entries from the last 7 days\n  \
+         blink get #id       fetch entry by docid\n  \
+         blink open <query>  open top match in $EDITOR\n  \
+         blink flush         drain fallback queue\n  \
+         blink doctor        diagnostics\n  \
+         blink reindex       rebuild search index\n  \
+         blink bench         performance benchmarks\n\n\
+         flags: --json --explain --open --no-index -q"
+    );
+}

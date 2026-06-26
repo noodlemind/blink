@@ -1,0 +1,29 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main, 'cursor/**']
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: rust-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --all
+      - name: Release build
+        run: cargo build --release
+      - name: Bench smoke
+        run: |
+          export BLINK_HOME=$(mktemp -d)
+          ./target/release/blink ++ warmup note
+          ./target/release/blink warmup
+          ./target/release/blink bench

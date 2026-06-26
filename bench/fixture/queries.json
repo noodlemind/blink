@@ -1,0 +1,22 @@
+[
+  { "query": "kubernetes", "expect_contains": ["kubernetes", "k8s"] },
+  { "query": "standup", "expect_contains": ["standup"] },
+  { "query": "deployment", "expect_contains": ["deploy"] },
+  { "query": "meeting", "expect_contains": ["meeting", "📝"] },
+  { "query": "lunch", "expect_contains": ["lunch", "cafe"] },
+  { "query": "metrics", "expect_contains": ["metric"] },
+  { "query": "project-alpha", "expect_contains": ["project-alpha", "alpha"] },
+  { "query": "redis", "expect_contains": ["redis"] },
+  { "query": "database", "expect_contains": ["database", "db"] },
+  { "query": "release", "expect_contains": ["release"] },
+  { "query": "todo", "expect_contains": ["todo", "[ ]"] },
+  { "query": "standup OR kubernetes", "expect_contains": ["standup", "kubernetes"] },
+  { "query": "connection pool", "expect_contains": ["connection", "pool"] },
+  { "query": "api design", "expect_contains": ["api"] },
+  { "query": "bug fix", "expect_contains": ["bug", "fix"] },
+  { "query": "review", "expect_contains": ["review"] },
+  { "query": "oncall", "expect_contains": ["oncall", "on-call"] },
+  { "query": "documentation", "expect_contains": ["doc"] },
+  { "query": "performance", "expect_contains": ["perform", "latency", "perf"] },
+  { "query": "migration", "expect_contains": ["migrat"] }
+]
