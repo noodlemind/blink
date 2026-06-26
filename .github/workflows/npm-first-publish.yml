@@ -1,0 +1,31 @@
+# One-time bootstrap: register @noodlemind/blink on registry.npmjs.org.
+# npm trusted publishing can only be configured after the package exists.
+# Delete this workflow (and revoke NPM_TOKEN) once OIDC is working.
+name: npm first publish (one-time)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  first-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require GitHub release binaries for this version
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          URL="https://github.com/noodlemind/blink/releases/download/v${VERSION}/blink-linux-x86_64"
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -L "$URL")
+          if [ "$STATUS" != "200" ]; then
+            echo "No binaries at $URL (HTTP $STATUS)."
+            echo "Push tag v${VERSION} and wait for the Release workflow first."
+            exit 1
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Publish initial version to npm
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
