@@ -64,28 +64,34 @@ pub fn print_matches(results: &[SearchResult], json: bool, verbose: bool) {
     }
 }
 
+fn checkboxes_to_json(items: &[CheckboxItem]) -> String {
+    #[derive(Serialize)]
+    struct Row<'a> {
+        text: &'a str,
+        r#ref: &'a str,
+    }
+    let rows: Vec<Row> = items
+        .iter()
+        .map(|item| Row {
+            text: &item.text,
+            r#ref: &item.ref_id,
+        })
+        .collect();
+    serde_json::to_string_pretty(&rows).unwrap_or_default()
+}
+
 pub fn print_checkboxes(items: &[CheckboxItem], json: bool, verbose: bool) {
     if items.is_empty() {
         if json {
             println!("[]");
+        } else {
+            println!("no open items");
         }
         return;
     }
 
     if json {
-        #[derive(Serialize)]
-        struct Row<'a> {
-            text: &'a str,
-            r#ref: &'a str,
-        }
-        let rows: Vec<Row> = items
-            .iter()
-            .map(|item| Row {
-                text: &item.text,
-                r#ref: &item.ref_id,
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&rows).unwrap_or_default());
+        println!("{}", checkboxes_to_json(items));
         return;
     }
 
@@ -98,7 +104,11 @@ pub fn print_checkboxes(items: &[CheckboxItem], json: bool, verbose: bool) {
     }
 }
 
-pub fn print_ambiguous_checkboxes(items: &[CheckboxItem]) {
+pub fn print_ambiguous_checkboxes(items: &[CheckboxItem], json: bool) {
+    if json {
+        println!("{}", checkboxes_to_json(items));
+        return;
+    }
     for item in items {
         println!("#{} {}", item.ref_id, item.text);
     }

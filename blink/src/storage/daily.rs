@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::Local;
 
@@ -33,7 +33,7 @@ pub fn read_line_count(filepath: &PathBuf) -> std::io::Result<u32> {
     Ok(1)
 }
 
-pub fn write_line_count(filepath: &PathBuf, line_count: u32) -> std::io::Result<()> {
+pub fn write_line_count(filepath: &Path, line_count: u32) -> std::io::Result<()> {
     let sidecar = sidecar_path(filepath);
     fs::write(sidecar, line_count.to_string())
 }

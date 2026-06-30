@@ -20,7 +20,7 @@ pub struct BenchReport {
 
 pub fn run(engine: &Blink, json: bool) -> Result<BenchReport, Box<dyn std::error::Error>> {
     let paths = engine.paths();
-    let _ = paths.ensure_dirs()?;
+    paths.ensure_dirs()?;
 
     for i in 0..5 {
         let _ = engine.capture(&format!("warmup {i}"))?;

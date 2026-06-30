@@ -135,17 +135,6 @@ pub fn resolve_route(args: &[String], stdin_tty: bool) -> RouteAction {
     RouteAction::Recall(text)
 }
 
-pub fn recall_with_capture_fallback(
-    action: RouteAction,
-    interactive: bool,
-) -> RouteAction {
-    if interactive {
-        action
-    } else {
-        action
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

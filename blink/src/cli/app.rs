@@ -57,10 +57,11 @@ fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             "--no-index" => opts.no_index = true,
             "-q" | "--quiet" => opts.quiet = true,
             "--days" => {
-                if let Some(val) = iter.next() {
-                    if let Ok(n) = val.parse::<u32>() {
-                        opts.days = Some(n);
-                    }
+                // Only consume the next token if it is a valid count, otherwise
+                // leave it in place so it can still be routed (e.g. a query word).
+                if let Some(n) = iter.peek().and_then(|v| v.parse::<u32>().ok()) {
+                    opts.days = Some(n);
+                    iter.next();
                 }
             }
             _ => filtered.push(a),
@@ -93,18 +94,16 @@ fn dispatch(
             Ok(())
         }
         RouteAction::Capture(text) => {
-            if let Some(normalized) = normalize_checkbox_capture(&text) {
-                let note = engine.capture_raw(&normalized)?;
-                print_capture(opts.quiet, opts.json, Some(&note));
-                Ok(())
-            } else {
-                match engine.capture_with_fallback(&text) {
-                    CaptureOutcome::Saved(note) => {
-                        print_capture(opts.quiet, opts.json, Some(&note));
-                        Ok(())
-                    }
-                    CaptureOutcome::Spooled { error } => Err(error.into()),
+            let outcome = match normalize_checkbox_capture(&text) {
+                Some(normalized) => engine.capture_raw_with_fallback(&normalized),
+                None => engine.capture_with_fallback(&text),
+            };
+            match outcome {
+                CaptureOutcome::Saved(note) => {
+                    print_capture(opts.quiet, opts.json, Some(&note));
+                    Ok(())
                 }
+                CaptureOutcome::Spooled { error } => Err(error.into()),
             }
         }
         RouteAction::Recall(query) => {
@@ -194,5 +193,25 @@ fn dispatch(
             bench::run_quality(engine, opts.json)?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_parses_numeric_value() {
+        let (rest, opts) = parse_args(vec!["todo".into(), "--days".into(), "60".into()]);
+        assert_eq!(opts.days, Some(60));
+        assert_eq!(rest, vec!["todo".to_string()]);
+    }
+
+    #[test]
+    fn days_keeps_non_numeric_token_for_routing() {
+        // `--days` with a non-numeric value must not swallow the following token.
+        let (rest, opts) = parse_args(vec!["--days".into(), "kubernetes".into()]);
+        assert_eq!(opts.days, None);
+        assert_eq!(rest, vec!["kubernetes".to_string()]);
     }
 }

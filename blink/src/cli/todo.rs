@@ -23,17 +23,14 @@ pub fn run_done(
             print_capture(opts.quiet, opts.json, None);
             Ok(())
         }
-        Err(err) if matches!(err, crate::engine::CompleteError::Ambiguous(_)) => {
-            eprintln!("{err}");
-            if opts.verbose {
-                let items = engine.ambiguous_matches(target);
-                print_ambiguous_checkboxes(&items);
-            }
-            std::process::exit(1);
-        }
         Err(err) => {
-            eprintln!("{err}");
-            std::process::exit(1);
+            // On an ambiguous label, optionally surface the candidate #refs; the
+            // error itself is returned so the top-level handler sets the exit code.
+            if opts.verbose && matches!(err, crate::engine::CompleteError::Ambiguous(_)) {
+                let items = engine.ambiguous_matches(target);
+                print_ambiguous_checkboxes(&items, opts.json);
+            }
+            Err(err.into())
         }
     }
 }

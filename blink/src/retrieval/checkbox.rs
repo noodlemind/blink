@@ -8,37 +8,39 @@ use crate::engine::types::CheckboxItem;
 use crate::storage::paths::Paths;
 
 /// Parse a markdown line for a GFM checkbox. Returns `(done, label)`.
+///
+/// Returns `None` for non-checkbox lines and for checkboxes with an empty label.
 pub fn parse_checkbox_line(line: &str) -> Option<(bool, String)> {
-    let trimmed = line.trim_end();
-    let (content, leading_ws) = split_leading_ws(trimmed);
-    let (bullet, after_bullet) = parse_bullet(content)?;
-    let after_bullet = after_bullet.trim_start();
+    let after_bullet = strip_bullet(line.trim())?.trim_start();
 
     if let Some(label) = after_bullet.strip_prefix("[ ]") {
-        let label = label.trim_start();
-        let _ = (leading_ws, bullet);
+        let label = label.trim();
+        if label.is_empty() {
+            return None;
+        }
         return Some((false, label.to_string()));
     }
 
-    if let Some(label) = after_bullet.strip_prefix("[x]").or_else(|| after_bullet.strip_prefix("[X]")) {
-        let label = label.trim_start();
-        let _ = (leading_ws, bullet);
+    if let Some(label) = after_bullet
+        .strip_prefix("[x]")
+        .or_else(|| after_bullet.strip_prefix("[X]"))
+    {
+        let label = label.trim();
+        if label.is_empty() {
+            return None;
+        }
         return Some((true, label.to_string()));
     }
 
     None
 }
 
-fn split_leading_ws(line: &str) -> (&str, usize) {
-    let leading = line.len() - line.trim_start().len();
-    (line.trim_start(), leading)
-}
-
-fn parse_bullet(line: &str) -> Option<(&str, &str)> {
+/// Strip a `-`, `*`, or `+` list bullet, returning the text after it.
+fn strip_bullet(line: &str) -> Option<&str> {
     for bullet in ["-", "*", "+"] {
         if let Some(rest) = line.strip_prefix(bullet) {
             if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
-                return Some((bullet, rest));
+                return Some(rest);
             }
         }
     }
@@ -86,7 +88,7 @@ pub fn scan_open_checkboxes(
         .filter(|p| file_within_days(p, days))
         .collect();
 
-    files.sort_by(|a, b| file_date(b).cmp(&file_date(a)));
+    files.sort_by_key(|p| std::cmp::Reverse(file_date(p)));
 
     let mut items = Vec::new();
     for file in files {
@@ -118,8 +120,15 @@ fn file_within_days(path: &Path, days: u32) -> bool {
     match file_date(path) {
         Some(date) => {
             let today = Local::now().date_naive();
-            let cutoff = today - Duration::days(days as i64);
-            date >= cutoff && date <= today
+            if date > today {
+                return false;
+            }
+            // `checked_sub_signed` returns None when the window is so large it
+            // underflows the representable date range — treat that as unbounded.
+            match today.checked_sub_signed(Duration::days(days as i64)) {
+                Some(cutoff) => date >= cutoff,
+                None => true,
+            }
         }
         None => false,
     }
@@ -176,6 +185,14 @@ mod tests {
         assert!(parse_checkbox_line("regular note").is_none());
         assert!(parse_checkbox_line("- plain bullet").is_none());
         assert!(parse_checkbox_line("[ ] no bullet").is_none());
+    }
+
+    #[test]
+    fn parse_rejects_empty_label() {
+        assert!(parse_checkbox_line("- [ ]").is_none());
+        assert!(parse_checkbox_line("- [ ]   ").is_none());
+        assert!(parse_checkbox_line("  * [ ]").is_none());
+        assert!(parse_checkbox_line("- [x]").is_none());
     }
 
     #[test]

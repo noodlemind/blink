@@ -50,6 +50,10 @@ impl Blink {
         capture::capture_body(&self.paths, body)
     }
 
+    pub fn capture_raw_with_fallback(&self, text: &str) -> CaptureOutcome {
+        capture::capture_raw_with_fallback(&self.paths, text)
+    }
+
     pub fn capture_with_fallback(&self, text: &str) -> CaptureOutcome {
         capture::capture_with_fallback(&self.paths, text)
     }
