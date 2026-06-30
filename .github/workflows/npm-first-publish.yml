@@ -1,31 +1,76 @@
-# One-time bootstrap: register @noodlemind/blink on registry.npmjs.org.
-# npm trusted publishing can only be configured after the package exists.
-# Delete this workflow (and revoke NPM_TOKEN) once OIDC is working.
+# One-time bootstrap: register @clype/blink on registry.npmjs.org.
+# npm trusted publishing can only be configured after the package exists,
+# so this publishes once with NPM_TOKEN. The build matrix mirrors release.yml
+# (kept inline since this workflow is deleted after bootstrap).
+# Delete this workflow (and revoke NPM_TOKEN) once OIDC publishing works.
 name: npm first publish (one-time)
 
 on:
   workflow_dispatch:
 
 jobs:
-  first-publish:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: blink-linux-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: blink-macos-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: blink-macos-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: blink-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Stage artifact
+        shell: bash
+        run: |
+          mkdir dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp target/${{ matrix.target }}/release/blink.exe dist/${{ matrix.artifact }}
+          else
+            cp target/${{ matrix.target }}/release/blink dist/${{ matrix.artifact }}
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+
+  publish:
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Require GitHub release binaries for this version
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Assemble binaries/ from build artifacts
+        shell: bash
         run: |
-          VERSION=$(node -p "require('./package.json').version")
-          URL="https://github.com/noodlemind/blink/releases/download/v${VERSION}/blink-linux-x86_64"
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -L "$URL")
-          if [ "$STATUS" != "200" ]; then
-            echo "No binaries at $URL (HTTP $STATUS)."
-            echo "Push tag v${VERSION} and wait for the Release workflow first."
-            exit 1
-          fi
+          install -D artifacts/blink-macos-arm64        binaries/darwin-arm64/blink
+          install -D artifacts/blink-macos-x86_64       binaries/darwin-x64/blink
+          install -D artifacts/blink-linux-x86_64       binaries/linux-x64/blink
+          install -D artifacts/blink-windows-x86_64.exe binaries/win32-x64/blink.exe
+          chmod +x binaries/darwin-arm64/blink binaries/darwin-x64/blink binaries/linux-x64/blink
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
-      - name: Publish initial version to npm
+      - name: Publish initial version to npm (prepublishOnly verifies binaries)
         run: npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

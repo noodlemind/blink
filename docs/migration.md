@@ -8,9 +8,9 @@ Rust Blink v0.3 preserves the `~/blink/` data layout. Existing daily markdown fi
 
 1. **Install** the Rust Blink binary via npm (recommended):
    ```bash
-   npm install -g @noodlemind/blink
+   npm install -g @clype/blink
    ```
-   This downloads the native binary for your platform — no Cargo required.
+   This bundles the native binary for your platform — no Cargo required.
 
    Or build from source:
    ```bash
@@ -31,8 +31,8 @@ Rust Blink v0.3 preserves the `~/blink/` data layout. Existing daily markdown fi
 
 4. **Remove the old Node v0.2 package** if still installed (oclif-based):
    ```bash
-   npm uninstall -g @noodlemind/blink
-   npm install -g @noodlemind/blink   # v0.3 installs the native binary
+   npm uninstall -g @noodlemind/blink   # removes the old oclif package
+   npm install -g @clype/blink          # native binary, bundled
    ```
 
 ## Config (`~/blink/config.json`)
