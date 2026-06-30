@@ -65,7 +65,7 @@ jobs:
           generate_release_notes: true
 
   publish-npm:
-    needs: release
+    needs: [build, release]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     permissions:
@@ -73,19 +73,32 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: Verify package version matches tag
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Assemble binaries/ from build artifacts
+        shell: bash
+        run: |
+          install -D artifacts/blink-macos-arm64        binaries/darwin-arm64/blink
+          install -D artifacts/blink-macos-x86_64       binaries/darwin-x64/blink
+          install -D artifacts/blink-linux-x86_64       binaries/linux-x64/blink
+          install -D artifacts/blink-windows-x86_64.exe binaries/win32-x64/blink.exe
+          chmod +x binaries/darwin-arm64/blink binaries/darwin-x64/blink binaries/linux-x64/blink
+      - name: Verify package.json and Cargo versions match tag
         run: |
           TAG="${GITHUB_REF#refs/tags/v}"
           PKG=$(node -p "require('./package.json').version")
-          if [ "$TAG" != "$PKG" ]; then
-            echo "package.json version ($PKG) must match tag (v$TAG)"
-            exit 1
-          fi
+          ROOT_CARGO=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          CARGO=$(grep -m1 '^version' blink/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          [ "$TAG" = "$PKG" ] || { echo "package.json ($PKG) != tag (v$TAG)"; exit 1; }
+          [ "$TAG" = "$ROOT_CARGO" ] || { echo "Cargo.toml ($ROOT_CARGO) != tag (v$TAG)"; exit 1; }
+          [ "$TAG" = "$CARGO" ] || { echo "blink/Cargo.toml ($CARGO) != tag (v$TAG)"; exit 1; }
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
       - name: Ensure npm supports trusted publishing
         run: npm install -g npm@latest
-      - name: Publish npm wrapper via OIDC trusted publishing
+      - name: Publish via OIDC trusted publishing (prepublishOnly verifies binaries)
         run: npm publish --access public

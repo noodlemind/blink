@@ -1,27 +1,26 @@
 {
-  "name": "@noodlemind/blink",
-  "version": "0.3.0",
-  "description": "Fast local-first capture and retrieval CLI (npm installer for native binary)",
+  "name": "@clype/blink",
+  "version": "0.4.0",
+  "description": "Fast local-first capture and retrieval CLI (native binary, per-platform bundled)",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/noodlemind/blink.git"
+    "url": "git+https://github.com/noodlemind/blink.git"
   },
   "bugs": {
     "url": "https://github.com/noodlemind/blink/issues"
   },
   "homepage": "https://github.com/noodlemind/blink#readme",
   "bin": {
-    "blink": "./bin/blink.js"
+    "blink": "bin/blink.js"
   },
   "files": [
     "bin/blink.js",
-    "scripts/install-native.js",
-    "scripts/platform.js",
-    "scripts/resolve-binary.js"
+    "scripts/resolve-binary.js",
+    "binaries/"
   ],
   "scripts": {
-    "postinstall": "node scripts/install-native.js"
+    "prepublishOnly": "node scripts/check-binaries.js"
   },
   "engines": {
     "node": ">=18"

@@ -71,8 +71,8 @@ package-lock.json
 # Rust
 target/
 
-# npm wrapper downloaded binary
-native/
+# bundled per-platform native binaries (populated in CI before publish)
+binaries/
 
 # Cursor
 .cursor/

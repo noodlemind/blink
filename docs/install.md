@@ -1,22 +1,22 @@
 # Installing Blink
 
-Blink is a **native Rust binary**. The npm package is a thin installer — it downloads the right binary for your OS during `npm install`. Users do not need Cargo or Rust.
+Blink is a **native Rust binary**. The npm package **bundles a prebuilt binary for every supported platform**, so there's no separate binary download — `npm install` fetches only the package itself. Users do not need Cargo or Rust.
 
 ## Recommended: npm (global)
 
 Requires [Node.js](https://nodejs.org/) 18+.
 
 ```bash
-npm install -g @noodlemind/blink
+npm install -g @clype/blink
 blink ++ "hello world"
 blink kubernetes
 ```
 
 What happens:
 
-1. npm installs a small wrapper (`bin/blink.js`)
-2. `postinstall` downloads the matching binary from [GitHub Releases](https://github.com/noodlemind/blink/releases)
-3. `blink` on your PATH runs the native binary — no Node on the hot path
+1. npm installs the package, which already contains the native binary for every supported platform
+2. `bin/blink.js` selects and runs the binary matching your OS/arch
+3. No postinstall and no separate binary download
 
 Supported platforms:
 
@@ -30,7 +30,16 @@ Supported platforms:
 ## One-off (no global install)
 
 ```bash
-npx @noodlemind/blink ++ "quick note"
+npx @clype/blink ++ "quick note"
+```
+
+## Migrating from `@noodlemind/blink`
+
+The package moved to `@clype/blink`:
+
+```bash
+npm uninstall -g @noodlemind/blink
+npm install -g @clype/blink
 ```
 
 ## From source (developers)
@@ -46,10 +55,6 @@ cargo build --release
 
 When developing inside the repo, `bin/blink.js` automatically uses `target/release/blink` if present.
 
-## Manual binary (no npm)
-
-Download the artifact for your platform from [GitHub Releases](https://github.com/noodlemind/blink/releases) and put it on your `PATH` as `blink`.
-
 ## Hotkeys
 
 After install, global hotkey scripts call `blink ++ <text>`:
@@ -59,66 +64,36 @@ After install, global hotkey scripts call `blink ++ <text>`:
 
 ## Troubleshooting
 
-**`blink: native binary not found`**
+**`blink: native binary missing for <platform>-<arch>`**
 
-- Ensure a GitHub release exists for your package version (`v0.3.0` etc.)
-- Re-run: `npm install -g @noodlemind/blink`
-- Or build from source with `cargo build --release`
-
-**Skip download (git checkout / CI)**
+The package ships the binary for every supported platform, so a clean reinstall restores it:
 
 ```bash
-BLINK_SKIP_NATIVE_DOWNLOAD=1 npm install
+npm install -g @clype/blink
 ```
 
-**Unsupported platform**
+Or build from source with `cargo build --release`.
 
-Build from source with Rust, or request a release target.
+**`blink: no prebuilt binary for <platform>-<arch>`**
+
+Your OS/arch isn't in the supported set above. Build from source with Rust, or request a release target.
 
 ## Releasing (maintainers)
 
-`@noodlemind/blink` is **not on npmjs.org yet** (it only existed on GitHub Packages historically). npm requires the package to exist before you can configure [trusted publishing](https://docs.npmjs.com/trusted-publishers/) — OIDC cannot create a brand-new package name.
-
-After the one-time bootstrap below, all future releases use OIDC from `release.yml` (no long-lived `NPM_TOKEN`).
+`@clype/blink` is a **single package that bundles all four platform binaries** — no per-platform sub-packages, no runtime download. Releases publish via [trusted publishing](https://docs.npmjs.com/trusted-publishers/) (OIDC) from `release.yml`; no long-lived `NPM_TOKEN`.
 
 ### Bootstrap (one time only)
 
-**Step 1 — GitHub Release with binaries**
+Trusted publishing can't be configured until the package exists, so the first publish uses a token.
 
-```bash
-git tag v0.3.0
-git push origin v0.3.0
-```
+**Step 1 — Register the package on npm**
 
-Wait for the **Release** workflow to finish. The `publish-npm` job will fail until step 3 — that is expected.
+1. Add a granular npm automation token (publish scope, `@clype`) as the `NPM_TOKEN` repo secret.
+2. Run **npm first publish (one-time)** from Actions → Run workflow. It builds all four binaries, assembles `binaries/`, and publishes `@clype/blink`.
 
-**Step 2 — Register the package on npm** (pick one)
+**Step 2 — Enable trusted publishing**
 
-*Option A — from your machine (recommended):*
-
-```bash
-npm login   # npm account with 2FA
-npm publish --access public --registry https://registry.npmjs.org
-```
-
-*Option B — GitHub Actions (one-time token):*
-
-1. Add a granular npm automation token as `NPM_TOKEN` repo secret.
-2. Run **npm first publish (one-time)** from Actions → Run workflow.
-3. Revoke the token when done.
-
-**Step 3 — Enable trusted publishing**
-
-CLI (after `npm login`):
-
-```bash
-npm trust github @noodlemind/blink \
-  --file release.yml \
-  --repo noodlemind/blink \
-  --allow-publish
-```
-
-Or on npmjs.com: package **Settings → Trusted publishing → GitHub Actions**:
+On npmjs.com: `@clype/blink` → **Settings → Trusted publishing → GitHub Actions**:
 
 | Field | Value |
 |-------|-------|
@@ -126,21 +101,23 @@ Or on npmjs.com: package **Settings → Trusted publishing → GitHub Actions**:
 | Repository | `blink` |
 | Workflow filename | `release.yml` |
 
-**Step 4 — Lock down (recommended)**
+> The npm **scope** is `@clype`, but OIDC binds to the **GitHub repo** `noodlemind/blink` — enter `noodlemind`/`blink` here, not `clype`.
 
-On npm package settings → **Publishing access** → **Require 2FA and disallow tokens**.
+**Step 3 — Revoke the token & lock down**
 
-`package.json` `repository.url` must stay `https://github.com/noodlemind/blink.git`.
+Revoke `NPM_TOKEN`, delete `npm-first-publish.yml`, and (optionally) set npm package **Settings → Publishing access → Require 2FA and disallow tokens**.
+
+`package.json` `repository.url` must stay `git+https://github.com/noodlemind/blink.git` (OIDC binds to it).
 
 ### Ongoing releases
 
-1. Bump `package.json` and `blink/Cargo.toml` / workspace version to match.
+1. Bump `package.json`, `Cargo.toml` (`workspace.package.version`), and `blink/Cargo.toml` to the same version.
 2. Merge to `main`.
 3. Tag and push:
 
 ```bash
-git tag v0.3.1
-git push origin v0.3.1
+git tag v0.4.1
+git push origin v0.4.1
 ```
 
-The **Release** workflow builds binaries, creates a GitHub Release, and publishes to npm via OIDC.
+`release.yml` builds the four binaries, assembles them into `binaries/`, verifies the tag matches `package.json` and `blink/Cargo.toml`, then publishes `@clype/blink` via OIDC. `prepublishOnly` refuses to publish if any binary is missing.
