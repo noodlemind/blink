@@ -11,7 +11,9 @@ use super::output::{
     print_matches,
 };
 use super::prompt::{run_meet, run_prompt};
-use super::route::{resolve_route, RouteAction};
+use super::route::{resolve_route, RouteAction, TodoAction};
+use super::todo::{run_done, run_list};
+use crate::retrieval::checkbox::normalize_checkbox_capture;
 
 pub struct CliOptions {
     pub open: bool,
@@ -20,6 +22,7 @@ pub struct CliOptions {
     pub verbose: bool,
     pub no_index: bool,
     pub quiet: bool,
+    pub days: Option<u32>,
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -40,40 +43,29 @@ fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
         verbose: false,
         no_index: false,
         quiet: false,
+        days: None,
     };
 
-    let filtered: Vec<String> = args
-        .into_iter()
-        .filter(|a| {
-            match a.as_str() {
-                "--open" => {
-                    opts.open = true;
-                    false
+    let mut filtered = Vec::new();
+    let mut iter = args.into_iter().peekable();
+    while let Some(a) = iter.next() {
+        match a.as_str() {
+            "--open" => opts.open = true,
+            "--explain" => opts.explain = true,
+            "--json" => opts.json = true,
+            "--verbose" | "-v" => opts.verbose = true,
+            "--no-index" => opts.no_index = true,
+            "-q" | "--quiet" => opts.quiet = true,
+            "--days" => {
+                if let Some(val) = iter.next() {
+                    if let Ok(n) = val.parse::<u32>() {
+                        opts.days = Some(n);
+                    }
                 }
-                "--explain" => {
-                    opts.explain = true;
-                    false
-                }
-                "--json" => {
-                    opts.json = true;
-                    false
-                }
-                "--verbose" | "-v" => {
-                    opts.verbose = true;
-                    false
-                }
-                "--no-index" => {
-                    opts.no_index = true;
-                    false
-                }
-                "-q" | "--quiet" => {
-                    opts.quiet = true;
-                    false
-                }
-                _ => true,
             }
-        })
-        .collect();
+            _ => filtered.push(a),
+        }
+    }
 
     (filtered, opts)
 }
@@ -100,13 +92,21 @@ fn dispatch(
             }
             Ok(())
         }
-        RouteAction::Capture(text) => match engine.capture_with_fallback(&text) {
-            CaptureOutcome::Saved(note) => {
+        RouteAction::Capture(text) => {
+            if let Some(normalized) = normalize_checkbox_capture(&text) {
+                let note = engine.capture_raw(&normalized)?;
                 print_capture(opts.quiet, opts.json, Some(&note));
                 Ok(())
+            } else {
+                match engine.capture_with_fallback(&text) {
+                    CaptureOutcome::Saved(note) => {
+                        print_capture(opts.quiet, opts.json, Some(&note));
+                        Ok(())
+                    }
+                    CaptureOutcome::Spooled { error } => Err(error.into()),
+                }
             }
-            CaptureOutcome::Spooled { error } => Err(error.into()),
-        },
+        }
         RouteAction::Recall(query) => {
             if opts.open {
                 open_top_result(engine, &query)?;
@@ -145,6 +145,10 @@ fn dispatch(
             print_matches(&results, opts.json, opts.verbose);
             Ok(())
         }
+        RouteAction::Todo { action } => match action {
+            TodoAction::List => run_list(engine, opts),
+            TodoAction::Done(target) => run_done(engine, &target, opts),
+        },
         RouteAction::Get { docid, context } => {
             let result = engine.get(&docid, context)?;
             if opts.json {

@@ -2,6 +2,7 @@ use std::io::{self, BufRead, Write};
 
 use crate::engine::session;
 use crate::engine::{apply_session_line, Blink, RecallOptions, SessionAction};
+use crate::retrieval::checkbox::normalize_checkbox_capture;
 
 use super::output::{print_capture, print_matches};
 
@@ -46,18 +47,23 @@ pub fn run_prompt(engine: &Blink) -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        let results = engine.recall(
-            trimmed,
-            RecallOptions {
-                limit: 3,
-                ..Default::default()
-            },
-        )?;
-        if !results.is_empty() {
-            print_matches(&results, false, false);
-        } else {
-            engine.capture(trimmed)?;
+        if let Some(normalized) = normalize_checkbox_capture(trimmed) {
+            engine.capture_raw(&normalized)?;
             print_capture(false, false, None);
+        } else {
+            let results = engine.recall(
+                trimmed,
+                RecallOptions {
+                    limit: 3,
+                    ..Default::default()
+                },
+            )?;
+            if !results.is_empty() {
+                print_matches(&results, false, false);
+            } else {
+                engine.capture(trimmed)?;
+                print_capture(false, false, None);
+            }
         }
 
         write!(stdout, "\u{203a} ")?;

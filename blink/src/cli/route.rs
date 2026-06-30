@@ -4,6 +4,7 @@ const COMMANDS: &[&str] = &[
     "block",
     "meet",
     "recent",
+    "todo",
     "get",
     "open",
     "flush",
@@ -12,6 +13,12 @@ const COMMANDS: &[&str] = &[
     "bench",
     "help",
 ];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TodoAction {
+    List,
+    Done(String),
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RouteAction {
@@ -23,6 +30,7 @@ pub enum RouteAction {
     Block,
     Meet { title: String },
     Recent,
+    Todo { action: TodoAction },
     Get { docid: String, context: u32 },
     Open(String),
     Flush,
@@ -66,6 +74,22 @@ pub fn resolve_route(args: &[String], stdin_tty: bool) -> RouteAction {
                 RouteAction::Meet { title }
             }
             "recent" => RouteAction::Recent,
+            "todo" => {
+                if args.len() > 1 && args[1] == "done" {
+                    let target = args[2..].join(" ");
+                    if target.is_empty() {
+                        RouteAction::Help
+                    } else {
+                        RouteAction::Todo {
+                            action: TodoAction::Done(target),
+                        }
+                    }
+                } else {
+                    RouteAction::Todo {
+                        action: TodoAction::List,
+                    }
+                }
+            }
             "get" => {
                 let docid = args.get(1).cloned().unwrap_or_default();
                 let context = args
@@ -150,6 +174,26 @@ mod tests {
         assert_eq!(
             resolve_route(&args, false),
             RouteAction::Capture("hello rust".into())
+        );
+    }
+
+    #[test]
+    fn routes_checkbox_capture_plus_plus() {
+        let args = vec!["++".into(), "-".into(), "[ ]".into(), "buy".into(), "milk".into()];
+        assert_eq!(
+            resolve_route(&args, true),
+            RouteAction::Capture("- [ ] buy milk".into())
+        );
+    }
+
+    #[test]
+    fn routes_todo_done() {
+        let args = vec!["todo".into(), "done".into(), "buy".into(), "milk".into()];
+        assert_eq!(
+            resolve_route(&args, true),
+            RouteAction::Todo {
+                action: TodoAction::Done("buy milk".into())
+            }
         );
     }
 }

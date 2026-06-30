@@ -265,6 +265,12 @@ impl Store {
         Ok(n as u32)
     }
 
+    pub fn delete_by_path(&self, path: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM documents WHERE path = ?1", params![path])?;
+        Ok(())
+    }
+
     pub fn delete_all(&self) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM documents", [])?;
         Ok(())

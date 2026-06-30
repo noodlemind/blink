@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use crate::engine::{DoctorReport, NoteRef, SearchResult};
+use crate::engine::{DoctorReport, CheckboxItem, NoteRef, SearchResult};
 
 pub fn print_capture(quiet: bool, json: bool, note: Option<&NoteRef>) {
     if json {
@@ -64,6 +64,46 @@ pub fn print_matches(results: &[SearchResult], json: bool, verbose: bool) {
     }
 }
 
+pub fn print_checkboxes(items: &[CheckboxItem], json: bool, verbose: bool) {
+    if items.is_empty() {
+        if json {
+            println!("[]");
+        }
+        return;
+    }
+
+    if json {
+        #[derive(Serialize)]
+        struct Row<'a> {
+            text: &'a str,
+            r#ref: &'a str,
+        }
+        let rows: Vec<Row> = items
+            .iter()
+            .map(|item| Row {
+                text: &item.text,
+                r#ref: &item.ref_id,
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows).unwrap_or_default());
+        return;
+    }
+
+    for item in items {
+        if verbose {
+            println!("#{} {}", item.ref_id, item.text);
+        } else {
+            println!("{}", item.text);
+        }
+    }
+}
+
+pub fn print_ambiguous_checkboxes(items: &[CheckboxItem]) {
+    for item in items {
+        println!("#{} {}", item.ref_id, item.text);
+    }
+}
+
 pub fn print_doctor(report: &DoctorReport, json: bool) {
     if json {
         println!("{}", serde_json::to_string_pretty(report).unwrap_or_default());
@@ -103,6 +143,8 @@ pub fn print_advanced_help() {
     println!(
         "advanced commands:\n  \
          blink recent        entries from the last 7 days\n  \
+         blink todo            open checkbox items\n  \
+         blink todo done #ref  cross out an item\n  \
          blink get #id       fetch entry by docid\n  \
          blink open <query>  open top match in $EDITOR\n  \
          blink flush         drain fallback queue\n  \

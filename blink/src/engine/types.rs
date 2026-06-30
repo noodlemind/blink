@@ -57,6 +57,31 @@ pub enum CaptureOutcome {
     Spooled { error: std::io::Error },
 }
 
+/// An open markdown checkbox item from a daily file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckboxItem {
+    pub text: String,
+    pub path: PathBuf,
+    pub line: u32,
+    pub ref_id: String,
+}
+
+/// Options for listing open checkbox items.
+#[derive(Debug, Clone, Copy)]
+pub struct CheckboxListOptions {
+    pub limit: u32,
+    pub days: u32,
+}
+
+impl Default for CheckboxListOptions {
+    fn default() -> Self {
+        Self {
+            limit: 50,
+            days: 30,
+        }
+    }
+}
+
 /// Diagnostics snapshot from the engine.
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
