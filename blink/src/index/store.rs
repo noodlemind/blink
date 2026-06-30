@@ -53,6 +53,9 @@ pub struct IndexNote {
 
 #[derive(Debug, Clone)]
 pub struct Document {
+    /// SQLite rowid; kept so the struct mirrors the `documents` row even though
+    /// callers currently address rows by `docid`.
+    #[allow(dead_code)]
     pub id: i64,
     pub docid: String,
     pub path: String,

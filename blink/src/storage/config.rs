@@ -35,6 +35,9 @@ pub fn load_config(config_path: &Path) -> UserConfig {
     }
 }
 
+/// Write-side counterpart to [`load_config`], retained as public API for
+/// callers that persist configuration changes.
+#[allow(dead_code)]
 pub fn save_config(config_path: &Path, config: &UserConfig) -> std::io::Result<()> {
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent)?;
