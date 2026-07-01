@@ -1,11 +1,8 @@
-use std::env;
-
-use blink::engine::{Blink, RecallOptions};
+use blink::engine::{Blink, CheckboxListOptions, RecallOptions};
 
 fn temp_engine() -> (Blink, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    env::set_var("BLINK_HOME", dir.path());
-    let engine = Blink::new();
+    let engine = Blink::with_home(dir.path().to_path_buf());
     (engine, dir)
 }
 
@@ -45,6 +42,46 @@ fn reindex_from_markdown() {
         )
         .unwrap();
     assert!(!results.is_empty());
+}
+
+#[test]
+fn todo_capture_list_done_loop() {
+    let (engine, _guard) = temp_engine();
+    engine.capture_raw("- [ ] buy milk").unwrap();
+
+    let open = engine
+        .list_open_checkboxes(CheckboxListOptions::default())
+        .unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].text, "buy milk");
+
+    engine.complete_checkbox("buy milk").unwrap();
+
+    let after = engine
+        .list_open_checkboxes(CheckboxListOptions::default())
+        .unwrap();
+    assert!(after.is_empty());
+
+    let content = std::fs::read_to_string(&open[0].path).unwrap();
+    assert!(content.contains("- [x] buy milk"));
+}
+
+#[test]
+fn todo_done_by_ref() {
+    let (engine, _guard) = temp_engine();
+    engine.capture_raw("- [ ] ship feature").unwrap();
+
+    let open = engine
+        .list_open_checkboxes(CheckboxListOptions::default())
+        .unwrap();
+    let ref_id = open[0].ref_id.clone();
+
+    engine.complete_checkbox(&format!("#{ref_id}")).unwrap();
+
+    let after = engine
+        .list_open_checkboxes(CheckboxListOptions::default())
+        .unwrap();
+    assert!(after.is_empty());
 }
 
 #[test]

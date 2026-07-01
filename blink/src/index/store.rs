@@ -53,6 +53,9 @@ pub struct IndexNote {
 
 #[derive(Debug, Clone)]
 pub struct Document {
+    /// SQLite rowid; kept so the struct mirrors the `documents` row even though
+    /// callers currently address rows by `docid`.
+    #[allow(dead_code)]
     pub id: i64,
     pub docid: String,
     pub path: String,
@@ -263,6 +266,12 @@ impl Store {
             .conn
             .query_row("SELECT COUNT(*) FROM documents WHERE active = 1", [], |r| r.get(0))?;
         Ok(n as u32)
+    }
+
+    pub fn delete_by_path(&self, path: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM documents WHERE path = ?1", params![path])?;
+        Ok(())
     }
 
     pub fn delete_all(&self) -> rusqlite::Result<()> {

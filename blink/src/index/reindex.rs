@@ -104,7 +104,7 @@ pub fn reindex_notebook(paths: &Paths) -> Result<u32, Box<dyn std::error::Error>
     Ok(total)
 }
 
-fn file_date_iso(path: &Path) -> String {
+pub fn file_date_iso(path: &Path) -> String {
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         if let Some(date) = name.strip_suffix(".md") {
             if date.len() == 10 {

@@ -1,6 +1,7 @@
 //! Core Blink engine — capture, recall, and maintenance without user I/O.
 
 mod capture;
+pub mod checkbox;
 mod maintenance;
 mod recall;
 pub mod session;
@@ -10,6 +11,7 @@ use std::path::PathBuf;
 
 use crate::storage::paths::Paths;
 
+pub use checkbox::CompleteError;
 pub use session::{apply_session_line, SessionAction, SessionContext};
 pub use types::*;
 
@@ -46,6 +48,10 @@ impl Blink {
 
     pub fn capture_body(&self, body: &str) -> std::io::Result<Option<NoteRef>> {
         capture::capture_body(&self.paths, body)
+    }
+
+    pub fn capture_raw_with_fallback(&self, text: &str) -> CaptureOutcome {
+        capture::capture_raw_with_fallback(&self.paths, text)
     }
 
     pub fn capture_with_fallback(&self, text: &str) -> CaptureOutcome {
@@ -98,6 +104,21 @@ impl Blink {
 
     pub fn recover_sessions(&self) -> std::io::Result<u32> {
         session::recover_all(&self.paths)
+    }
+
+    pub fn list_open_checkboxes(
+        &self,
+        opts: CheckboxListOptions,
+    ) -> std::io::Result<Vec<CheckboxItem>> {
+        checkbox::list_open(&self.paths, opts)
+    }
+
+    pub fn complete_checkbox(&self, ref_or_text: &str) -> Result<(), checkbox::CompleteError> {
+        checkbox::complete(&self.paths, ref_or_text)
+    }
+
+    pub fn ambiguous_matches(&self, ref_or_text: &str) -> Vec<CheckboxItem> {
+        checkbox::ambiguous_matches(&self.paths, ref_or_text)
     }
 }
 

@@ -10,7 +10,12 @@ pub struct FileLock {
 
 impl FileLock {
     pub fn acquire(path: &Path) -> io::Result<Self> {
-        let file = File::options().read(true).write(true).create(true).open(path)?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
         file.lock_exclusive()?;
         Ok(Self { file })
     }
