@@ -46,4 +46,5 @@ Blink is a Rust CLI for capture-first note-taking. The codebase has two layers:
 ## CI
 
 - `.github/workflows/rust-ci.yml` — test, build, bench smoke
-- `.github/workflows/release.yml` — cross-platform binaries on `v*` tags
+- `.github/workflows/release.yml` — release-please on `main`: merge the "chore: release X.Y.Z" PR to tag, build cross-platform binaries, and publish `@clype/blink` to npm
+- `.github/workflows/pr-title-lint.yml` — enforces conventional PR titles (drive release-please versioning)
