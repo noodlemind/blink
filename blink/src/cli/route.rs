@@ -1,22 +1,14 @@
 use std::io::IsTerminal;
 
 const COMMANDS: &[&str] = &[
-    "block",
-    "meet",
-    "recent",
-    "todo",
-    "get",
-    "open",
-    "flush",
-    "doctor",
-    "reindex",
-    "bench",
-    "help",
+    "block", "meet", "recent", "todo", "todos", "task", "tasks", "search", "find", "version",
+    "get", "open", "flush", "doctor", "reindex", "bench", "help",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TodoAction {
     List,
+    Add(String),
     Done(String),
 }
 
@@ -24,6 +16,7 @@ pub enum TodoAction {
 pub enum RouteAction {
     Help,
     AdvancedHelp,
+    Version,
     Prompt,
     Capture(String),
     Recall(String),
@@ -60,6 +53,10 @@ pub fn resolve_route(args: &[String], stdin_tty: bool) -> RouteAction {
         return RouteAction::Help;
     }
 
+    if matches!(first, "--version" | "-V" | "version") {
+        return RouteAction::Version;
+    }
+
     if COMMANDS.contains(&first) {
         return match first {
             "block" => RouteAction::Block,
@@ -74,22 +71,16 @@ pub fn resolve_route(args: &[String], stdin_tty: bool) -> RouteAction {
                 RouteAction::Meet { title }
             }
             "recent" => RouteAction::Recent,
-            "todo" => {
-                if args.len() > 1 && args[1] == "done" {
-                    let target = args[2..].join(" ");
-                    if target.is_empty() {
-                        RouteAction::Help
-                    } else {
-                        RouteAction::Todo {
-                            action: TodoAction::Done(target),
-                        }
-                    }
+            "todo" | "todos" | "task" | "tasks" => resolve_todo(&args[1..]),
+            "search" | "find" => {
+                let query = args[1..].join(" ");
+                if query.is_empty() {
+                    RouteAction::Help
                 } else {
-                    RouteAction::Todo {
-                        action: TodoAction::List,
-                    }
+                    RouteAction::Recall(query)
                 }
             }
+            "version" => RouteAction::Version,
             "get" => {
                 let docid = args.get(1).cloned().unwrap_or_default();
                 let context = args
@@ -135,6 +126,37 @@ pub fn resolve_route(args: &[String], stdin_tty: bool) -> RouteAction {
     RouteAction::Recall(text)
 }
 
+fn resolve_todo(args: &[String]) -> RouteAction {
+    let Some(first) = args.first() else {
+        return RouteAction::Todo {
+            action: TodoAction::List,
+        };
+    };
+
+    match first.as_str() {
+        "list" | "ls" => RouteAction::Todo {
+            action: TodoAction::List,
+        },
+        "add" | "new" | "create" => todo_text_action(&args[1..], TodoAction::Add),
+        "done" | "complete" | "check" => todo_text_action(&args[1..], TodoAction::Done),
+        _ => todo_text_action(args, TodoAction::Add),
+    }
+}
+
+fn todo_text_action<F>(args: &[String], action: F) -> RouteAction
+where
+    F: FnOnce(String) -> TodoAction,
+{
+    let text = args.join(" ");
+    if text.trim().is_empty() {
+        RouteAction::Help
+    } else {
+        RouteAction::Todo {
+            action: action(text),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,7 +190,13 @@ mod tests {
 
     #[test]
     fn routes_checkbox_capture_plus_plus() {
-        let args = vec!["++".into(), "-".into(), "[ ]".into(), "buy".into(), "milk".into()];
+        let args = vec![
+            "++".into(),
+            "-".into(),
+            "[ ]".into(),
+            "buy".into(),
+            "milk".into(),
+        ];
         assert_eq!(
             resolve_route(&args, true),
             RouteAction::Capture("- [ ] buy milk".into())
@@ -184,5 +212,54 @@ mod tests {
                 action: TodoAction::Done("buy milk".into())
             }
         );
+    }
+
+    #[test]
+    fn routes_version_flags() {
+        assert_eq!(
+            resolve_route(&["--version".into()], true),
+            RouteAction::Version
+        );
+        assert_eq!(resolve_route(&["-V".into()], true), RouteAction::Version);
+    }
+
+    #[test]
+    fn routes_explicit_search() {
+        let args = vec!["search".into(), "buy".into(), "milk".into()];
+        assert_eq!(
+            resolve_route(&args, true),
+            RouteAction::Recall("buy milk".into())
+        );
+    }
+
+    #[test]
+    fn routes_todo_add_and_task_alias() {
+        let args = vec!["task".into(), "add".into(), "buy".into(), "milk".into()];
+        assert_eq!(
+            resolve_route(&args, true),
+            RouteAction::Todo {
+                action: TodoAction::Add("buy milk".into())
+            }
+        );
+
+        let shorthand = vec!["todo".into(), "review".into(), "PR".into()];
+        assert_eq!(
+            resolve_route(&shorthand, true),
+            RouteAction::Todo {
+                action: TodoAction::Add("review PR".into())
+            }
+        );
+    }
+
+    #[test]
+    fn routes_todo_list_aliases() {
+        for command in ["todo", "todos", "task", "tasks"] {
+            assert_eq!(
+                resolve_route(&[command.into()], true),
+                RouteAction::Todo {
+                    action: TodoAction::List
+                }
+            );
+        }
     }
 }

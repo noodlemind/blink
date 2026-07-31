@@ -1,5 +1,8 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{Duration, Local, NaiveDate};
 use sha2::{Digest, Sha256};
@@ -7,32 +10,159 @@ use sha2::{Digest, Sha256};
 use crate::engine::types::CheckboxItem;
 use crate::storage::paths::Paths;
 
+const PERSISTED_REF_PREFIX: &str = "^";
+const PERSISTED_REF_LEN: usize = 16;
+static REF_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) struct CheckboxRefEdit {
+    pub path: PathBuf,
+    pub line: u32,
+    pub expected: String,
+    pub replacement: String,
+}
+
 /// Parse a markdown line for a GFM checkbox. Returns `(done, label)`.
 ///
 /// Returns `None` for non-checkbox lines and for checkboxes with an empty label.
+#[cfg(test)]
 pub fn parse_checkbox_line(line: &str) -> Option<(bool, String)> {
+    parse_checkbox_line_with_ref(line).map(|(done, text, _)| (done, text))
+}
+
+fn parse_checkbox_line_with_ref(line: &str) -> Option<(bool, String, Option<String>)> {
     let after_bullet = strip_bullet(line.trim())?.trim_start();
 
     if let Some(label) = after_bullet.strip_prefix("[ ]") {
-        let label = label.trim();
-        if label.is_empty() {
+        let (text, ref_id) = split_persisted_ref(label.trim());
+        if text.is_empty() {
             return None;
         }
-        return Some((false, label.to_string()));
+        return Some((false, text.to_string(), ref_id.map(str::to_string)));
     }
 
     if let Some(label) = after_bullet
         .strip_prefix("[x]")
         .or_else(|| after_bullet.strip_prefix("[X]"))
     {
-        let label = label.trim();
-        if label.is_empty() {
+        let (text, ref_id) = split_persisted_ref(label.trim());
+        if text.is_empty() {
             return None;
         }
-        return Some((true, label.to_string()));
+        return Some((true, text.to_string(), ref_id.map(str::to_string)));
     }
 
     None
+}
+
+fn split_persisted_ref(label: &str) -> (&str, Option<&str>) {
+    let Some(separator) = label.rfind(char::is_whitespace) else {
+        return (label, None);
+    };
+    let candidate = label[separator..].trim();
+    let Some(ref_id) = candidate.strip_prefix(PERSISTED_REF_PREFIX) else {
+        return (label, None);
+    };
+    if ref_id.len() != PERSISTED_REF_LEN || !ref_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return (label, None);
+    }
+    (label[..separator].trim_end(), Some(ref_id))
+}
+
+/// Add a permanent, embedded identity to a normalized Markdown checkbox.
+/// Existing Blink IDs are retained so retries and fallback capture stay stable.
+pub fn ensure_checkbox_ref(line: &str) -> String {
+    if parse_checkbox_line_with_ref(line)
+        .and_then(|(_, _, ref_id)| ref_id)
+        .is_some()
+    {
+        return line.to_string();
+    }
+
+    create_checkbox_ref(line)
+}
+
+/// Assign a fresh identity to a newly captured task, discarding a copied ID.
+pub fn create_checkbox_ref(line: &str) -> String {
+    let without_ref = hide_checkbox_ref(line);
+    format!(
+        "{} {}{}",
+        without_ref.trim_end(),
+        PERSISTED_REF_PREFIX,
+        new_ref_id(line)
+    )
+}
+
+/// Remove Blink's embedded task identity from human-facing search output.
+/// The marker remains in the Markdown file and indexed body.
+pub fn hide_checkbox_ref(line: &str) -> String {
+    let trimmed = line.trim_end();
+    let Some((_, _, Some(ref_id))) = parse_checkbox_line_with_ref(trimmed) else {
+        return line.to_string();
+    };
+    let suffix = format!(" {PERSISTED_REF_PREFIX}{ref_id}");
+    trimmed.strip_suffix(&suffix).unwrap_or(trimmed).to_string()
+}
+
+fn new_ref_id(seed: &str) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let counter = REF_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    hasher.update(now.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(counter.to_le_bytes());
+    hasher.update(seed.as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    hex.chars().take(PERSISTED_REF_LEN).collect()
+}
+
+/// Plan compare-and-swap edits for copied task lines that share an identity.
+/// The first occurrence retains the original ID; later occurrences get new IDs.
+pub(crate) fn duplicate_checkbox_ref_edits(
+    paths: &Paths,
+) -> std::io::Result<Vec<CheckboxRefEdit>> {
+    paths.ensure_dirs()?;
+    let mut files: Vec<PathBuf> = fs::read_dir(&paths.active_notebook)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
+        .collect();
+    files.sort();
+
+    let mut seen = HashSet::new();
+    let mut edits = Vec::new();
+    for path in files {
+        let content = fs::read_to_string(&path)?;
+        for (index, line) in content.lines().enumerate() {
+            let Some((_, _, Some(ref_id))) = parse_checkbox_line_with_ref(line) else {
+                continue;
+            };
+            let normalized = ref_id.to_ascii_lowercase();
+            if seen.insert(normalized) {
+                continue;
+            }
+
+            let replacement = loop {
+                let candidate = create_checkbox_ref(line);
+                let candidate_ref = parse_checkbox_line_with_ref(&candidate)
+                    .and_then(|(_, _, ref_id)| ref_id)
+                    .expect("new checkbox refs are always parseable")
+                    .to_ascii_lowercase();
+                if seen.insert(candidate_ref) {
+                    break candidate;
+                }
+            };
+            edits.push(CheckboxRefEdit {
+                path: path.clone(),
+                line: (index + 1) as u32,
+                expected: line.to_string(),
+                replacement,
+            });
+        }
+    }
+    Ok(edits)
 }
 
 /// Strip a `-`, `*`, or `+` list bullet, returning the text after it.
@@ -94,13 +224,15 @@ pub fn scan_open_checkboxes(
     for file in files {
         let content = fs::read_to_string(&file)?;
         for (i, line) in content.lines().enumerate() {
-            if let Some((false, text)) = parse_checkbox_line(line) {
+            if let Some((false, text, persisted_ref)) = parse_checkbox_line_with_ref(line) {
                 let line_num = (i + 1) as u32;
                 items.push(CheckboxItem {
                     text,
                     path: file.clone(),
                     line: line_num,
-                    ref_id: compute_ref_id(&file, line_num),
+                    ref_id: persisted_ref
+                        .map(|ref_id| ref_id.to_ascii_lowercase())
+                        .unwrap_or_else(|| compute_ref_id(&file, line_num)),
                 });
             }
         }
@@ -206,6 +338,45 @@ mod tests {
             Some("- [ ] buy milk".into())
         );
         assert!(normalize_checkbox_capture("buy milk").is_none());
+    }
+
+    #[test]
+    fn permanent_ref_is_embedded_but_hidden_from_the_label() {
+        let line = ensure_checkbox_ref("- [ ] buy milk");
+        let (done, text, ref_id) = parse_checkbox_line_with_ref(&line).unwrap();
+
+        assert!(!done);
+        assert_eq!(text, "buy milk");
+        assert_eq!(ref_id.as_deref().map(str::len), Some(PERSISTED_REF_LEN));
+        assert_eq!(ensure_checkbox_ref(&line), line);
+    }
+
+    #[test]
+    fn new_capture_replaces_a_copied_ref() {
+        let original = create_checkbox_ref("- [ ] buy milk");
+        let copied = create_checkbox_ref(&original);
+        let original_ref = parse_checkbox_line_with_ref(&original).unwrap().2.unwrap();
+        let copied_ref = parse_checkbox_line_with_ref(&copied).unwrap().2.unwrap();
+
+        assert_ne!(original_ref, copied_ref);
+        assert_eq!(parse_checkbox_line(&copied).unwrap().1, "buy milk");
+    }
+
+    #[test]
+    fn user_authored_caret_suffix_is_not_treated_as_a_blink_ref() {
+        assert_eq!(
+            parse_checkbox_line("- [ ] explain pointer syntax ^draft"),
+            Some((false, "explain pointer syntax ^draft".into()))
+        );
+    }
+
+    #[test]
+    fn permanent_ref_is_hidden_from_human_facing_output() {
+        assert_eq!(
+            hide_checkbox_ref("- [ ] buy milk ^a1b2c3d4e5f60718"),
+            "- [ ] buy milk"
+        );
+        assert_eq!(hide_checkbox_ref("regular note"), "regular note");
     }
 
     #[test]

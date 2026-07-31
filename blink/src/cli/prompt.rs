@@ -2,7 +2,7 @@ use std::io::{self, BufRead, Write};
 
 use crate::engine::session;
 use crate::engine::{apply_session_line, Blink, RecallOptions, SessionAction};
-use crate::retrieval::checkbox::normalize_checkbox_capture;
+use crate::retrieval::checkbox::{create_checkbox_ref, normalize_checkbox_capture};
 
 use super::output::{print_capture, print_matches};
 
@@ -48,7 +48,7 @@ pub fn run_prompt(engine: &Blink) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if let Some(normalized) = normalize_checkbox_capture(trimmed) {
-            engine.capture_raw(&normalized)?;
+            engine.capture_raw(&create_checkbox_ref(&normalized))?;
             print_capture(false, false, None);
         } else {
             let results = engine.recall(

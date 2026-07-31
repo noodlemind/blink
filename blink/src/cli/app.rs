@@ -8,12 +8,12 @@ use super::io::is_stdin_tty;
 use super::open::open_top_result;
 use super::output::{
     print_advanced_help, print_capture, print_count_action, print_doctor, print_help,
-    print_matches,
+    print_matches, print_version,
 };
 use super::prompt::{run_meet, run_prompt};
 use super::route::{resolve_route, RouteAction, TodoAction};
 use super::todo::{run_done, run_list};
-use crate::retrieval::checkbox::normalize_checkbox_capture;
+use crate::retrieval::checkbox::{create_checkbox_ref, normalize_checkbox_capture};
 
 pub struct CliOptions {
     pub open: bool,
@@ -86,6 +86,10 @@ fn dispatch(
             print_advanced_help();
             Ok(())
         }
+        RouteAction::Version => {
+            print_version();
+            Ok(())
+        }
         RouteAction::Prompt => run_prompt(engine),
         RouteAction::PipeBlock => {
             if capture_from_stdin(engine)? {
@@ -95,7 +99,10 @@ fn dispatch(
         }
         RouteAction::Capture(text) => {
             let outcome = match normalize_checkbox_capture(&text) {
-                Some(normalized) => engine.capture_raw_with_fallback(&normalized),
+                Some(normalized) => {
+                    let checkbox = create_checkbox_ref(&normalized);
+                    engine.capture_raw_with_fallback(&checkbox)
+                }
                 None => engine.capture_with_fallback(&text),
             };
             match outcome {
@@ -146,6 +153,7 @@ fn dispatch(
         }
         RouteAction::Todo { action } => match action {
             TodoAction::List => run_list(engine, opts),
+            TodoAction::Add(text) => super::todo::run_add(engine, &text, opts),
             TodoAction::Done(target) => run_done(engine, &target, opts),
         },
         RouteAction::Get { docid, context } => {

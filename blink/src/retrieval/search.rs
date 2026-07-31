@@ -1,4 +1,5 @@
 use crate::index::store::Document;
+use crate::retrieval::checkbox::hide_checkbox_ref;
 
 #[derive(Debug, Clone)]
 pub struct SearchResult {
@@ -12,7 +13,7 @@ pub struct SearchResult {
 }
 
 pub fn document_to_result(doc: &Document, explain: bool) -> SearchResult {
-    let first_line = doc.body.lines().next().unwrap_or(&doc.title).to_string();
+    let first_line = hide_checkbox_ref(doc.body.lines().next().unwrap_or(&doc.title));
     let display = if explain {
         format!(
             "#{} {:.2} {}",

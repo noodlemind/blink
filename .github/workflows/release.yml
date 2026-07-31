@@ -32,8 +32,23 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
+      - name: Smoke release binary
+        if: >-
+          (runner.arch == 'X64' && startsWith(matrix.target, 'x86_64')) ||
+          (runner.arch == 'ARM64' && startsWith(matrix.target, 'aarch64'))
+        shell: bash
+        run: |
+          EXE="target/${{ matrix.target }}/release/blink"
+          if [ "${{ runner.os }}" = "Windows" ]; then EXE="${EXE}.exe"; fi
+          node scripts/smoke-native.js "$EXE"
+      - name: Verify Windows binary is self-contained
+        if: runner.os == 'Windows'
+        run: node scripts/check-windows-runtime.js target/${{ matrix.target }}/release/blink.exe
       - name: Stage artifact
         shell: bash
         run: |

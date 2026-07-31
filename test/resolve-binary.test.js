@@ -8,6 +8,7 @@ const {
   resolveBinary,
   isSupported,
 } = require('../scripts/resolve-binary');
+const { launchNative } = require('../scripts/launch-native');
 
 test('candidatePaths: bundled first, then dev fallbacks (unix)', () => {
   assert.deepStrictEqual(candidatePaths('darwin', 'arm64', '/r'), [
@@ -57,4 +58,36 @@ test('resolveBinary: null when nothing present', () => {
 test('isSupported: known and unknown', () => {
   assert.ok(isSupported('darwin', 'arm64'));
   assert.ok(!isSupported('linux', 'arm64'));
+});
+
+test('launchNative: returns the native exit status', () => {
+  const spawnSync = (binary, args, options) => {
+    assert.strictEqual(binary, '/blink');
+    assert.deepStrictEqual(args, ['--help']);
+    assert.deepStrictEqual(options, { stdio: 'inherit' });
+    return { status: 7, signal: null };
+  };
+
+  assert.strictEqual(
+    launchNative('/blink', ['--help'], { spawnSync }),
+    7,
+  );
+});
+
+test('launchNative: reports process launch errors instead of failing silently', () => {
+  const messages = [];
+  const spawnSync = () => ({
+    error: new Error('missing runtime'),
+    status: null,
+    signal: null,
+  });
+
+  assert.strictEqual(
+    launchNative('/blink', [], {
+      spawnSync,
+      reportError: (message) => messages.push(message),
+    }),
+    1,
+  );
+  assert.match(messages[0], /failed to start native binary: missing runtime/);
 });

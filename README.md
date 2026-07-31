@@ -5,10 +5,11 @@ Blink is a capture-first CLI for fast plain-text notes — built in **Rust** for
 ## One interface
 
 ```bash
-blink <words>     # save a thought (++ prefix), or find one
-blink             # keep writing (interactive ›)
-blink block       # write more than one line
-blink meet        # capture a session
+blink ++ <words>       # save a thought
+blink search <words>   # find notes (bare queries also work)
+blink                  # keep writing (interactive ›)
+blink block            # write more than one line
+blink meet             # capture a session
 ```
 
 ```bash
@@ -44,6 +45,27 @@ blink ++ buy milk
 
 See `platform/mac/blink.scpt` and `platform/win/blink-hotkey.ps1`.
 
+## Tasks and todos
+
+Tasks are ordinary Markdown checkboxes in the same daily files as your notes.
+`task`, `tasks`, `todo`, and `todos` are interchangeable command names.
+
+```bash
+blink todo add "buy milk"       # add - [ ] buy milk
+blink task "review the PR"      # shorthand for task add
+blink tasks                     # list open tasks
+blink tasks --verbose           # include permanent #refs
+blink todo done "buy milk"      # complete a unique matching task
+blink task done "#a1b2c3"       # complete an exact task by ref
+blink todo --days 90            # search a wider date window
+```
+
+Completing a task changes its checkbox from `[ ]` to `[x]` without moving it
+or converting the note to a proprietary format. Blink-created tasks carry a
+permanent Markdown identity, but normal task and search output hides it. If
+multiple tasks have the same text, `done` automatically prints their refs so
+you can choose the exact task.
+
 ## Install
 
 Requires [Node.js](https://nodejs.org/) 18+ to install. Blink itself runs as a native binary.
@@ -54,6 +76,8 @@ blink ++ hello world
 ```
 
 The package bundles the prebuilt binary for every supported OS — no separate binary download or postinstall step. No Cargo or Rust required.
+The Windows build also statically links its C runtime, so the Visual C++
+Redistributable is not an additional prerequisite.
 
 See [docs/install.md](docs/install.md) for `npx`, migration, and troubleshooting.
 

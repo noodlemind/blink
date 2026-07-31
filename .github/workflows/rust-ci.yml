@@ -12,18 +12,26 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Test
-        run: cargo test --all
+        run: npm test
       - name: Release build
-        run: cargo build --release
-      - name: Bench smoke
-        run: |
-          export BLINK_HOME=$(mktemp -d)
-          ./target/release/blink ++ warmup note
-          ./target/release/blink warmup
-          ./target/release/blink bench
+        run: npm run build
+      - name: Native CLI smoke
+        run: node scripts/smoke-native.js
+      - name: npm launcher smoke
+        run: node scripts/smoke-native.js --launcher
+      - name: Verify Windows binary is self-contained
+        if: runner.os == 'Windows'
+        run: node scripts/check-windows-runtime.js target/release/blink.exe
