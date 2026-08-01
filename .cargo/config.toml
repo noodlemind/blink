@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# End users should not need the Visual C++ Redistributable just to run Blink.
+# This also makes bundled C dependencies (including SQLite) use the static CRT.
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -16,10 +16,14 @@
   },
   "files": [
     "bin/blink.js",
+    "scripts/launch-native.js",
     "scripts/resolve-binary.js",
     "binaries/"
   ],
   "scripts": {
+    "build": "cargo build --release",
+    "lint": "cargo clippy --all-targets --all-features -- -D warnings",
+    "test": "node --test test/resolve-binary.test.js test/check-binaries.test.js && cargo test --all",
     "prepublishOnly": "node scripts/check-binaries.js"
   },
   "engines": {

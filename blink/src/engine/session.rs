@@ -4,6 +4,9 @@ use std::path::PathBuf;
 
 use chrono::Local;
 
+use crate::retrieval::checkbox::{
+    create_checkbox_ref, ensure_checkbox_ref, normalize_checkbox_capture,
+};
 use crate::storage::paths::Paths;
 
 use super::capture;
@@ -70,7 +73,11 @@ pub fn apply_session_line(ctx: &mut SessionContext, line: &str) -> SessionAction
 
     let trimmed = line.trim();
     if !trimmed.starts_with('/') {
-        ctx.buffer.push(line.to_string());
+        if let Some(normalized) = normalize_checkbox_capture(line) {
+            ctx.buffer.push(create_checkbox_ref(&normalized));
+        } else {
+            ctx.buffer.push(line.to_string());
+        }
         return SessionAction::Continue;
     }
 
@@ -87,9 +94,14 @@ pub fn apply_session_line(ctx: &mut SessionContext, line: &str) -> SessionAction
         }
         "/todo" => {
             if !rest.is_empty() {
-                ctx.buffer.push(format!("- [ ] {rest}"));
+                ctx.buffer
+                    .push(create_checkbox_ref(&format!("- [ ] {rest}")));
             } else if let Some(last) = ctx.buffer.last_mut() {
-                *last = format!("- [ ] {last}");
+                *last = if normalize_checkbox_capture(last).is_some() {
+                    ensure_checkbox_ref(last)
+                } else {
+                    create_checkbox_ref(&format!("- [ ] {last}"))
+                };
             }
             SessionAction::Continue
         }
@@ -162,4 +174,37 @@ pub fn recover_all(paths: &Paths) -> io::Result<u32> {
         recover_session(paths, &file, "Recovered session")?;
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::retrieval::checkbox::parse_checkbox_line;
+
+    #[test]
+    fn session_todos_receive_permanent_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().to_path_buf());
+        let mut ctx = SessionContext::new(&paths, "test".into()).unwrap();
+
+        assert_eq!(
+            apply_session_line(&mut ctx, "/todo review PR"),
+            SessionAction::Continue
+        );
+        assert_eq!(
+            parse_checkbox_line(&ctx.buffer[0]),
+            Some((false, "review PR".into()))
+        );
+        let marker = ctx.buffer[0].split_whitespace().last().unwrap();
+        assert_eq!(marker.len(), 17);
+        assert!(marker.starts_with('^'));
+        assert!(marker[1..].bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+        let checkbox = ctx.buffer[0].clone();
+        assert_eq!(
+            apply_session_line(&mut ctx, "/todo"),
+            SessionAction::Continue
+        );
+        assert_eq!(ctx.buffer[0], checkbox);
+    }
 }

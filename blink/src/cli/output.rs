@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use crate::engine::{DoctorReport, CheckboxItem, NoteRef, SearchResult};
+use crate::engine::{CheckboxItem, DoctorReport, NoteRef, SearchResult};
 
 pub fn print_capture(quiet: bool, json: bool, note: Option<&NoteRef>) {
     if json {
@@ -45,19 +45,16 @@ pub fn print_matches(results: &[SearchResult], json: bool, verbose: bool) {
                 score: r.score,
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&rows).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows).unwrap_or_default()
+        );
         return;
     }
 
     for r in results {
         if verbose {
-            println!(
-                "#{} {}:{} {}",
-                r.docid,
-                r.path,
-                r.line_start,
-                r.display
-            );
+            println!("#{} {}:{} {}", r.docid, r.path, r.line_start, r.display);
         } else {
             println!("{}", r.display);
         }
@@ -116,7 +113,10 @@ pub fn print_ambiguous_checkboxes(items: &[CheckboxItem], json: bool) {
 
 pub fn print_doctor(report: &DoctorReport, json: bool) {
     if json {
-        println!("{}", serde_json::to_string_pretty(report).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(report).unwrap_or_default()
+        );
         return;
     }
     super::doctor::print_doctor(report);
@@ -138,13 +138,21 @@ pub fn print_count_action(action: &str, count: u32, json: bool) {
     println!("\u{2713} {action} {count} entries");
 }
 
+pub fn print_version() {
+    println!("blink {}", env!("CARGO_PKG_VERSION"));
+}
+
 pub fn print_help() {
     println!(
         "blink — capture and recall from the terminal\n\n  \
-         blink <words>     save a thought (++ prefix), or find one\n  \
-         blink             keep writing (interactive)\n  \
-         blink block       write more than one line\n  \
-         blink meet        capture a session\n\n\
+         blink ++ <words>       save a thought\n  \
+         blink search <words>   find notes\n  \
+         blink todo <words>     add a task\n  \
+         blink todo             list open tasks\n  \
+         blink todo done <text>  complete a task\n  \
+         blink                  keep writing (interactive)\n  \
+         blink block            write more than one line\n  \
+         blink meet             capture a session\n\n\
          Notes live in ~/blink as plain markdown. No account. No setup."
     );
 }
@@ -153,14 +161,15 @@ pub fn print_advanced_help() {
     println!(
         "advanced commands:\n  \
          blink recent        entries from the last 7 days\n  \
-         blink todo            open checkbox items\n  \
-         blink todo done #ref  cross out an item\n  \
-         blink get #id       fetch entry by docid\n  \
-         blink open <query>  open top match in $EDITOR\n  \
-         blink flush         drain fallback queue\n  \
-         blink doctor        diagnostics\n  \
-         blink reindex       rebuild search index\n  \
-         blink bench         performance benchmarks\n\n\
-         flags: --json --explain --open --no-index -q"
+         blink todo [list]       open checkbox items\n  \
+         blink todo add <text>   add a task (task/tasks are aliases)\n  \
+         blink todo done <text|#ref> cross out an item\n  \
+         blink get #id           fetch entry by docid\n  \
+         blink open <query>      open top match in $EDITOR\n  \
+         blink flush             drain fallback queue\n  \
+         blink doctor            diagnostics\n  \
+         blink reindex           rebuild search index\n  \
+         blink bench             performance benchmarks\n\n\
+         flags: --version --json --explain --open --no-index --days -q"
     );
 }

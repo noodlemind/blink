@@ -116,10 +116,6 @@ impl Blink {
     pub fn complete_checkbox(&self, ref_or_text: &str) -> Result<(), checkbox::CompleteError> {
         checkbox::complete(&self.paths, ref_or_text)
     }
-
-    pub fn ambiguous_matches(&self, ref_or_text: &str) -> Vec<CheckboxItem> {
-        checkbox::ambiguous_matches(&self.paths, ref_or_text)
-    }
 }
 
 impl Default for Blink {

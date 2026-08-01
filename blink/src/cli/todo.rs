@@ -1,7 +1,29 @@
-use crate::engine::{Blink, CheckboxListOptions};
+use crate::engine::{Blink, CaptureOutcome, CheckboxListOptions};
+use crate::retrieval::checkbox::{create_checkbox_ref, normalize_checkbox_capture};
 
-use super::output::{print_ambiguous_checkboxes, print_capture, print_checkboxes};
 use super::app::CliOptions;
+use super::output::{print_ambiguous_checkboxes, print_capture, print_checkboxes};
+
+pub fn run_add(
+    engine: &Blink,
+    text: &str,
+    opts: &CliOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("task text cannot be empty".into());
+    }
+    let checkbox =
+        normalize_checkbox_capture(trimmed).unwrap_or_else(|| format!("- [ ] {trimmed}"));
+    let checkbox = create_checkbox_ref(&checkbox);
+    match engine.capture_raw_with_fallback(&checkbox) {
+        CaptureOutcome::Saved(note) => {
+            print_capture(opts.quiet, opts.json, Some(&note));
+            Ok(())
+        }
+        CaptureOutcome::Spooled { error } => Err(error.into()),
+    }
+}
 
 pub fn run_list(engine: &Blink, opts: &CliOptions) -> Result<(), Box<dyn std::error::Error>> {
     let list_opts = CheckboxListOptions {
@@ -24,11 +46,11 @@ pub fn run_done(
             Ok(())
         }
         Err(err) => {
-            // On an ambiguous label, optionally surface the candidate #refs; the
-            // error itself is returned so the top-level handler sets the exit code.
-            if opts.verbose && matches!(err, crate::engine::CompleteError::Ambiguous(_)) {
-                let items = engine.ambiguous_matches(target);
-                print_ambiguous_checkboxes(&items, opts.json);
+            // Ambiguity is the exceptional case where refs must be visible even
+            // without --verbose; otherwise the user is told to use a ref that
+            // the command did not reveal.
+            if let crate::engine::CompleteError::Ambiguous(items) = &err {
+                print_ambiguous_checkboxes(items, opts.json);
             }
             Err(err.into())
         }

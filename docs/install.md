@@ -27,6 +27,9 @@ Supported platforms:
 | macOS | Intel (x86_64) |
 | Windows | x86_64 |
 
+Windows does not require a separate Visual C++ Redistributable: the bundled
+executable statically links the runtime.
+
 ## One-off (no global install)
 
 ```bash
@@ -77,6 +80,26 @@ Or build from source with `cargo build --release`.
 **`blink: no prebuilt binary for <platform>-<arch>`**
 
 Your OS/arch isn't in the supported set above. Build from source with Rust, or request a release target.
+
+**A command exits without output on Windows**
+
+Upgrade or reinstall Blink. Release builds are verified to be self-contained
+and smoke-tested on Windows, macOS, and Linux:
+
+```powershell
+npm uninstall -g @clype/blink
+npm install -g @clype/blink@latest
+blink --version
+blink --help
+```
+
+If the problem remains, invoke the packaged Node launcher directly to capture
+its diagnostic:
+
+```powershell
+$npmRoot = npm root -g
+node (Join-Path $npmRoot '@clype/blink/bin/blink.js') --help
+```
 
 ## Releasing (maintainers)
 

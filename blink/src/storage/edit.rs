@@ -1,5 +1,5 @@
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
 use crate::storage::lock::with_notebook_lock;
@@ -33,7 +33,11 @@ pub fn replace_line(
     let lock_path = paths.active_notebook.join(".blink.lock");
     with_notebook_lock(&lock_path, || {
         let content = fs::read_to_string(filepath)?;
-        let newline = if content.contains("\r\n") { "\r\n" } else { "\n" };
+        let newline = if content.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
         let had_trailing_newline = content.ends_with('\n');
         let mut lines: Vec<&str> = content.lines().collect();
         let idx = line.saturating_sub(1) as usize;
@@ -57,9 +61,12 @@ pub fn replace_line(
         let parent = filepath
             .parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent directory"))?;
-        let tmp = parent.join(format!(".blink-edit-{}.tmp", std::process::id()));
-        fs::write(&tmp, out)?;
-        fs::rename(&tmp, filepath)?;
+        let permissions = fs::metadata(filepath)?.permissions();
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(out.as_bytes())?;
+        tmp.as_file().set_permissions(permissions)?;
+        tmp.as_file_mut().sync_all()?;
+        tmp.persist(filepath).map_err(|error| error.error)?;
         Ok(())
     })
 }
