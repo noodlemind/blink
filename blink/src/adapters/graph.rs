@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use blink_core::markdown::{
     extract_links, extract_title, file_date, leading_spaces, normalize_node_key,
@@ -262,13 +264,19 @@ pub fn resolve_node_markdown(
         return Ok(None);
     }
     let nodes = list_nodes_markdown(reader, "", 10_000)?;
-    if let Some(n) = nodes.iter().find(|n| n.norm_key == needle) {
+    if let Some(n) = nodes
+        .iter()
+        .find(|n| n.kind != NodeKind::Virtual && n.norm_key == needle)
+    {
         return Ok(Some(n.clone()));
     }
     if let Some(n) = nodes
         .iter()
         .find(|n| n.aliases.iter().any(|a| normalize_node_key(a) == needle))
     {
+        return Ok(Some(n.clone()));
+    }
+    if let Some(n) = nodes.iter().find(|n| n.norm_key == needle) {
         return Ok(Some(n.clone()));
     }
     if let Some(n) = nodes
@@ -466,6 +474,91 @@ fn line_is_unlinked_match(line: &str, term: &str, canonical: &str, aliases: &[St
         }
     }
     find_whole_word_range(&cleaned, term).is_some()
+}
+
+/// Add `alias` to a Zettel Markdown note's YAML frontmatter atomically, avoiding duplicates.
+pub fn add_alias_to_note_file(path: &Path, alias: &str) -> io::Result<Vec<String>> {
+    let clean = alias.trim();
+    if clean.is_empty() || clean.contains('\n') || clean.contains('\r') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "alias cannot be empty or multiline",
+        ));
+    }
+    let raw = fs::read_to_string(path)?;
+    let (mut fm, body_start_idx) = parse_frontmatter(&raw);
+    let canonical_title = fm.title.clone().unwrap_or_else(|| note_stem_title(path));
+    let clean_norm = normalize_node_key(clean);
+    if normalize_node_key(&canonical_title) == clean_norm
+        || fm
+            .aliases
+            .iter()
+            .any(|existing| normalize_node_key(existing) == clean_norm)
+    {
+        return Ok(fm.aliases);
+    }
+    fm.aliases.push(clean.to_string());
+
+    let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = String::new();
+    out.push_str("---");
+    out.push_str(newline);
+    if let Some(id) = fm.id {
+        out.push_str(&format!("id: {id}{newline}"));
+    }
+    out.push_str(&format!(
+        "title: {}{newline}",
+        yaml_scalar(&canonical_title)
+    ));
+    if let Some(created) = fm.created {
+        out.push_str(&format!("created: {created}{newline}"));
+    }
+    if !fm.aliases.is_empty() {
+        let items: Vec<String> = fm.aliases.iter().map(|a| yaml_scalar(a)).collect();
+        out.push_str(&format!("aliases: [{}]{newline}", items.join(", ")));
+    }
+    if !fm.tags.is_empty() {
+        let items: Vec<String> = fm.tags.iter().map(|t| yaml_scalar(t)).collect();
+        out.push_str(&format!("tags: [{}]{newline}", items.join(", ")));
+    }
+    out.push_str("---");
+    out.push_str(newline);
+
+    let body_lines: Vec<&str> = raw.lines().skip(body_start_idx).collect();
+    if !body_lines.is_empty() {
+        out.push_str(&body_lines.join(newline));
+        if raw.ends_with('\n') {
+            out.push_str(newline);
+        }
+    }
+
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "note path has no parent directory")
+    })?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(out.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+
+    Ok(fm.aliases)
+}
+
+fn yaml_scalar(raw: &str) -> String {
+    let needs_quotes = raw.is_empty()
+        || raw.contains(':')
+        || raw.contains('#')
+        || raw.contains('"')
+        || raw.contains('\'')
+        || raw.contains('[')
+        || raw.contains(']')
+        || raw.contains(',')
+        || raw.starts_with(' ')
+        || raw.ends_with(' ');
+    if needs_quotes {
+        format!("\"{}\"", raw.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        raw.to_string()
+    }
 }
 
 fn file_display_label(path: &std::path::Path) -> String {

@@ -2,7 +2,7 @@ use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use blink::cli::repl::run_repl_with_io;
-use blink::engine::{Blink, RecallOptions};
+use blink::engine::{Blink, CheckboxListOptions, RecallOptions};
 
 #[test]
 fn prompt_appears_without_initializing_engine_on_quit_or_eof() {
@@ -618,5 +618,116 @@ fn immediate_capture_assigns_next_index_and_supports_bare_zoom() {
     assert!(
         text_out.contains("zoom: ") && text_out.contains("Updated bug title"),
         "output:\n{text_out}"
+    );
+}
+
+#[test]
+fn qol_six_features_rollover_defer_recurrence_template_alias_nav_and_undo_redo() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    // Seed a prior-day task to verify rollover age badges, /defer, /undo, and /redo.
+    let engine = Blink::with_home(root.clone());
+    let yesterday = chrono::Local::now().date_naive() - chrono::Duration::days(1);
+    engine
+        .capture_raw_for_date(yesterday, "- [ ] Overdue yesterday task ^a1b2c3d4e5f60001")
+        .unwrap();
+
+    let input = concat!(
+        // Feature #1 & #2: rollover age badge + /defer + /undo + /redo
+        "/todo\n",
+        "/defer 1 tomorrow\n",
+        "/undo\n",
+        "/redo\n",
+        // Feature #3 & #2: recurring task completion spawns next occurrence + /undo + /redo
+        "[] Standup every Monday at 9am\n",
+        "/done Standup\n",
+        "/undo\n",
+        "/redo\n",
+        // Feature #4: markdown template create, list, use
+        "/template new standup\n",
+        "/template\n",
+        "/template standup\n",
+        // Feature #6: page aliases + backlink resolution
+        "/page SER Data Conversion Plan\n",
+        "/alias SER\n",
+        "/today\n",
+        "[[SER]] review\n",
+        "/page ser\n",
+        // Feature #5: /back and /forward navigation jump stack
+        "/today\n",
+        "/zoom 1\n",
+        "/back\n",
+        "/forward\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    let today = chrono::Local::now().date_naive();
+    let tomorrow = today + chrono::Duration::days(1);
+
+    assert!(
+        text_out.contains("(yesterday)") && text_out.contains("Overdue yesterday task"),
+        "expected rollover badge in /todo:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("deferred") && text_out.contains(&format!("→ {tomorrow}")),
+        "expected /defer confirmation:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("↻ next:"),
+        "expected recurring spawn output:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("undone") && text_out.contains("redone"),
+        "expected /undo and /redo output:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("created template") && text_out.contains("standup.md"),
+        "expected /template create & list:\n{text_out}"
+    );
+    assert!(
+        text_out.contains(&format!("standup ({})", today.format("%Y-%m-%d")))
+            && !text_out.contains("{{cursor}}"),
+        "expected /template standup expansion:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("alias \"SER\" → [[SER Data Conversion Plan]]")
+            && text_out.contains("aka: SER")
+            && text_out.contains("Linked References (1)"),
+        "expected alias + backlink resolution:\n{text_out}"
+    );
+    assert!(
+        !text_out.contains("at oldest view")
+            && !text_out.contains("at newest view")
+            && !text_out.contains("error:"),
+        "expected /back and /forward navigation without errors:\n{text_out}"
+    );
+    assert!(
+        text_out.matches("zoom:").count() >= 2,
+        "expected /forward to return to zoomed view:\n{text_out}"
+    );
+
+    // Verify persistent markdown state after /redo of recurring completion and /defer.
+    let reloaded = Blink::with_home(root);
+    let open_todos = reloaded
+        .list_open_checkboxes(CheckboxListOptions::default())
+        .unwrap();
+    assert!(
+        open_todos
+            .iter()
+            .any(|item| item.text.contains("Overdue yesterday task")
+                && item.text.contains(&format!("[[{}]]", tomorrow.format("%Y-%m-%d")))),
+        "expected deferred date in open todos: {open_todos:#?}"
+    );
+    assert!(
+        open_todos.iter().any(|item| item.text.contains("Standup")),
+        "expected spawned recurring next occurrence after /redo: {open_todos:#?}"
     );
 }

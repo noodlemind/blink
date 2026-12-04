@@ -113,11 +113,9 @@ fn dispatch(
         RouteAction::Capture(text) => {
             let outcome = match normalize_checkbox_capture(&text) {
                 Some(normalized) => {
-                    let with_date = crate::adapters::dates::apply_detected_task_date(
-                        &normalized,
-                        chrono::Local::now().date_naive(),
-                    );
-                    let checkbox = create_checkbox_ref(&with_date);
+                    let today = chrono::Local::now().date_naive();
+                    let scheduled = crate::adapters::dates::apply_task_scheduling(&normalized, today);
+                    let checkbox = create_checkbox_ref(&scheduled);
                     engine.capture_raw_with_fallback(&checkbox)
                 }
                 None => engine.capture_with_fallback(&text),

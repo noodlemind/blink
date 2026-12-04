@@ -1,6 +1,25 @@
 use chrono::{Datelike, Duration, NaiveDate, Weekday};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecurrenceRule {
+    Daily,
+    Weekdays,
+    Weekly(Option<Weekday>),
+    Monthly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedRecurrence {
+    pub start: usize,
+    pub end: usize,
+    pub rule: RecurrenceRule,
+    pub time_label: Option<String>,
+    pub first_date: NaiveDate,
+    pub canonical_phrase: String,
+    pub short_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedDate {
     pub start: usize,
     pub end: usize,
@@ -600,6 +619,355 @@ fn collect_visible_tokens(line: &str, start_pos: usize) -> Vec<(usize, usize)> {
     tokens
 }
 
+/// Find the first `[[YYYY-MM-DD]]` (or `[[YYYY-MM-DD|...]]`) link inside `text`.
+pub fn extract_first_iso_date(text: &str) -> Option<NaiveDate> {
+    let mut rest = text;
+    while let Some(open) = rest.find("[[") {
+        let after = &rest[open + 2..];
+        let close = after.find("]]")?;
+        let inside = &after[..close];
+        let target = inside.split('|').next().unwrap_or("").trim();
+        if let Ok(d) = NaiveDate::parse_from_str(target, "%Y-%m-%d") {
+            return Some(d);
+        }
+        rest = &after[close + 2..];
+    }
+    None
+}
+
+/// Replace the first `[[YYYY-MM-DD...]]` link date with `new_date`, or append ` [[YYYY-MM-DD]]`.
+pub fn replace_or_append_iso_date(text: &str, new_date: NaiveDate) -> String {
+    let new_iso = new_date.format("%Y-%m-%d").to_string();
+    let mut offset = 0usize;
+    while let Some(rel_open) = text[offset..].find("[[") {
+        let open = offset + rel_open;
+        let after_start = open + 2;
+        let Some(rel_close) = text[after_start..].find("]]") else {
+            break;
+        };
+        let close = after_start + rel_close;
+        let inside = &text[after_start..close];
+        let target = inside.split('|').next().unwrap_or("").trim();
+        if NaiveDate::parse_from_str(target, "%Y-%m-%d").is_ok() {
+            let mut out = String::with_capacity(text.len() + 4);
+            out.push_str(&text[..after_start]);
+            if let Some((_, alias)) = inside.split_once('|') {
+                out.push_str(&new_iso);
+                out.push('|');
+                out.push_str(alias);
+            } else {
+                out.push_str(&new_iso);
+            }
+            out.push_str(&text[close..]);
+            return out;
+        }
+        offset = close + 2;
+    }
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
+        format!("[[{new_iso}]]")
+    } else {
+        format!("{trimmed} [[{new_iso}]]")
+    }
+}
+
+/// Detect simple recurring task phrases (`every Monday`, `every Monday at 9am`, `every weekday`,
+/// `daily`, `weekly`, `monthly`), ignoring code spans, URLs, and text inside `[[...]]`.
+pub fn detect_recurrence(line: &str, today: NaiveDate) -> Option<DetectedRecurrence> {
+    if line.is_empty() {
+        return None;
+    }
+    let prefix_end = task_body_start(line);
+    let tokens = collect_visible_tokens(line, prefix_end);
+    if tokens.is_empty() {
+        return None;
+    }
+
+    for left in (0..tokens.len()).rev() {
+        let (rule, base_tokens, base_phrase) = if let Some(parsed) = parse_recurrence_prefix(line, &tokens[left..]) {
+            parsed
+        } else {
+            continue;
+        };
+        let mut end_tok_idx = left + base_tokens - 1;
+        let (time_label, time_tokens) = parse_optional_time_suffix(line, &tokens[end_tok_idx + 1..]);
+        end_tok_idx += time_tokens;
+
+        if !contiguous_whitespace_only(line, &tokens[left..=end_tok_idx]) {
+            continue;
+        }
+
+        let start = tokens[left].0;
+        let raw_end = tokens[end_tok_idx].1;
+        let (clean, _) = split_trailing_punct(&line[start..raw_end]);
+        let end = start + clean.len();
+        let first_date = first_recurrence_date(&rule, today);
+        let canonical_phrase = match &time_label {
+            Some(t) => format!("{base_phrase} at {t}"),
+            None => base_phrase,
+        };
+        let short_label = match rule {
+            RecurrenceRule::Daily => "\u{21bb} daily".to_string(),
+            RecurrenceRule::Weekdays => "\u{21bb} weekdays".to_string(),
+            RecurrenceRule::Weekly(Some(wd)) => {
+                format!("\u{21bb} {wd} \u{00b7} {}", first_date.format("%b %-d"))
+            }
+            RecurrenceRule::Weekly(None) => "\u{21bb} weekly".to_string(),
+            RecurrenceRule::Monthly => "\u{21bb} monthly".to_string(),
+        };
+        return Some(DetectedRecurrence {
+            start,
+            end,
+            rule,
+            time_label,
+            first_date,
+            canonical_phrase,
+            short_label,
+        });
+    }
+
+    None
+}
+
+/// Compute the next occurrence strictly after `base.max(today)`.
+pub fn next_recurrence_date(rule: &RecurrenceRule, base: NaiveDate, today: NaiveDate) -> NaiveDate {
+    let anchor = base.max(today);
+    match rule {
+        RecurrenceRule::Daily => anchor + Duration::days(1),
+        RecurrenceRule::Weekdays => {
+            let mut d = anchor + Duration::days(1);
+            while d.weekday().num_days_from_monday() >= 5 {
+                d += Duration::days(1);
+            }
+            d
+        }
+        RecurrenceRule::Weekly(Some(wd)) => {
+            let a = anchor.weekday().num_days_from_monday() as i64;
+            let t = wd.num_days_from_monday() as i64;
+            let mut diff = (t - a + 7) % 7;
+            if diff == 0 {
+                diff = 7;
+            }
+            anchor + Duration::days(diff)
+        }
+        RecurrenceRule::Weekly(None) => anchor + Duration::days(7),
+        RecurrenceRule::Monthly => {
+            let (y, m) = if anchor.month() == 12 {
+                (anchor.year() + 1, 1)
+            } else {
+                (anchor.year(), anchor.month() + 1)
+            };
+            let day = anchor.day().min(days_in_month(y, m));
+            NaiveDate::from_ymd_opt(y, m, day).unwrap_or(anchor + Duration::days(30))
+        }
+    }
+}
+
+/// Append ` [[YYYY-MM-DD]]` on line 1 when a recurring phrase is detected and no ISO date link exists yet.
+pub fn apply_detected_task_recurrence(text: &str, today: NaiveDate) -> String {
+    let mut parts = text.splitn(2, '\n');
+    let first = parts.next().unwrap_or("");
+    let rest = parts.next();
+    let updated_first = if !contains_iso_date_link(first) {
+        if let Some(rec) = detect_recurrence(first, today) {
+            format!(
+                "{} [[{}]]",
+                first.trim_end(),
+                rec.first_date.format("%Y-%m-%d")
+            )
+        } else {
+            first.to_string()
+        }
+    } else {
+        first.to_string()
+    };
+    match rest {
+        Some(tail) => format!("{updated_first}\n{tail}"),
+        None => updated_first,
+    }
+}
+
+/// Apply task recurrence scheduling first (preserving phrases like `every Monday`) and fall back
+/// to one-off Todoist natural-language date rewriting when no recurrence pattern is present.
+pub fn apply_task_scheduling(text: &str, today: NaiveDate) -> String {
+    let with_recurrence = apply_detected_task_recurrence(text, today);
+    apply_detected_task_date(&with_recurrence, today)
+}
+
+fn first_recurrence_date(rule: &RecurrenceRule, today: NaiveDate) -> NaiveDate {
+    match rule {
+        RecurrenceRule::Daily | RecurrenceRule::Weekly(None) | RecurrenceRule::Monthly => today,
+        RecurrenceRule::Weekdays => {
+            let mut d = today;
+            while d.weekday().num_days_from_monday() >= 5 {
+                d += Duration::days(1);
+            }
+            d
+        }
+        RecurrenceRule::Weekly(Some(wd)) => {
+            let a = today.weekday().num_days_from_monday() as i64;
+            let t = wd.num_days_from_monday() as i64;
+            let diff = (t - a + 7) % 7;
+            today + Duration::days(diff)
+        }
+    }
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let (next_y, next_m) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let first_of_next = NaiveDate::from_ymd_opt(next_y, next_m, 1).unwrap();
+    (first_of_next - Duration::days(1)).day()
+}
+
+fn parse_recurrence_prefix(
+    line: &str,
+    tokens: &[(usize, usize)],
+) -> Option<(RecurrenceRule, usize, String)> {
+    let t0 = split_trailing_punct(&line[tokens[0].0..tokens[0].1]).0;
+    if t0.starts_with(['/', '@', '#', '[']) {
+        return None;
+    }
+    let w0 = t0.to_ascii_lowercase();
+
+    if w0 == "every" && tokens.len() >= 2 && contiguous_whitespace_only(line, &tokens[..2]) {
+        let t1 = split_trailing_punct(&line[tokens[1].0..tokens[1].1]).0;
+        let w1 = t1.to_ascii_lowercase();
+        return match w1.as_str() {
+            "day" | "daily" => Some((RecurrenceRule::Daily, 2, "every day".into())),
+            "weekday" | "weekdays" => Some((RecurrenceRule::Weekdays, 2, "every weekday".into())),
+            "week" => Some((RecurrenceRule::Weekly(None), 2, "every week".into())),
+            "month" => Some((RecurrenceRule::Monthly, 2, "every month".into())),
+            _ => parse_weekday_name(&w1).map(|wd| {
+                (
+                    RecurrenceRule::Weekly(Some(wd)),
+                    2,
+                    format!("every {}", full_weekday_name(wd)),
+                )
+            }),
+        };
+    }
+
+    // Only treat single-word `daily`/`weekly`/`monthly`/`weekdays` if not followed by something mid-noun;
+    // any token boundaries from collect_visible_tokens are already whole words.
+    match w0.as_str() {
+        "daily" => Some((RecurrenceRule::Daily, 1, "every day".into())),
+        "weekdays" => Some((RecurrenceRule::Weekdays, 1, "every weekday".into())),
+        "weekly" => Some((RecurrenceRule::Weekly(None), 1, "every week".into())),
+        "monthly" => Some((RecurrenceRule::Monthly, 1, "every month".into())),
+        _ => None,
+    }
+}
+
+fn parse_optional_time_suffix(line: &str, rest: &[(usize, usize)]) -> (Option<String>, usize) {
+    if rest.len() < 2 || !contiguous_whitespace_only(line, &rest[..2]) {
+        return (None, 0);
+    }
+    let w0 = line[rest[0].0..rest[0].1].to_ascii_lowercase();
+    if w0 != "at" {
+        return (None, 0);
+    }
+    let raw1 = split_trailing_punct(&line[rest[1].0..rest[1].1]).0;
+    if let Some(hhmm) = parse_time_token(raw1, None) {
+        return (Some(hhmm), 2);
+    }
+    if rest.len() >= 3 && contiguous_whitespace_only(line, &rest[..3]) {
+        let raw2 = split_trailing_punct(&line[rest[2].0..rest[2].1]).0;
+        if let Some(hhmm) = parse_time_token(raw1, Some(raw2)) {
+            return (Some(hhmm), 3);
+        }
+    }
+    (None, 0)
+}
+
+fn parse_time_token(tok: &str, ampm_tok: Option<&str>) -> Option<String> {
+    let lower = tok.to_ascii_lowercase();
+    let (core, inline_ampm) = if let Some(s) = lower.strip_suffix("am") {
+        (s, Some("am"))
+    } else if let Some(s) = lower.strip_suffix("pm") {
+        (s, Some("pm"))
+    } else {
+        (lower.as_str(), None)
+    };
+    let sep_ampm = ampm_tok.map(str::to_ascii_lowercase);
+    let ampm = inline_ampm.or(match sep_ampm.as_deref() {
+        Some("am") => Some("am"),
+        Some("pm") => Some("pm"),
+        _ => None,
+    });
+    if ampm_tok.is_some() && ampm.is_none() {
+        return None;
+    }
+    let (h_str, m_str) = match core.split_once(':') {
+        Some((h, m)) => (h, m),
+        None => {
+            // Bare numbers without `am`/`pm` (like `at 9`) shouldn't greedily parse unless unambiguous or am/pm present.
+            ampm?;
+            (core, "00")
+        }
+    };
+    if m_str.len() != 2 {
+        return None;
+    }
+    let mut hour: u32 = h_str.parse().ok()?;
+    let min: u32 = m_str.parse().ok()?;
+    if min >= 60 {
+        return None;
+    }
+    match ampm {
+        Some("am") => {
+            if hour == 0 || hour > 12 {
+                return None;
+            }
+            if hour == 12 {
+                hour = 0;
+            }
+        }
+        Some("pm") => {
+            if hour == 0 || hour > 12 {
+                return None;
+            }
+            if hour < 12 {
+                hour += 12;
+            }
+        }
+        _ => {
+            if hour >= 24 {
+                return None;
+            }
+        }
+    }
+    Some(format!("{hour:02}:{min:02}"))
+}
+
+fn parse_weekday_name(w: &str) -> Option<Weekday> {
+    match w {
+        "mon" | "monday" => Some(Weekday::Mon),
+        "tue" | "tues" | "tuesday" => Some(Weekday::Tue),
+        "wed" | "wednesday" => Some(Weekday::Wed),
+        "thu" | "thur" | "thurs" | "thursday" => Some(Weekday::Thu),
+        "fri" | "friday" => Some(Weekday::Fri),
+        "sat" | "saturday" => Some(Weekday::Sat),
+        "sun" | "sunday" => Some(Weekday::Sun),
+        _ => None,
+    }
+}
+
+fn full_weekday_name(wd: Weekday) -> &'static str {
+    match wd {
+        Weekday::Mon => "Monday",
+        Weekday::Tue => "Tuesday",
+        Weekday::Wed => "Wednesday",
+        Weekday::Thu => "Thursday",
+        Weekday::Fri => "Friday",
+        Weekday::Sat => "Saturday",
+        Weekday::Sun => "Sunday",
+    }
+}
+
 fn contiguous_whitespace_only(line: &str, span: &[(usize, usize)]) -> bool {
     for pair in span.windows(2) {
         let gap = &line[pair[0].1..pair[1].0];
@@ -740,5 +1108,45 @@ mod tests {
         assert!(detect_task_date("[] Check tomorrow's roadmap", today).is_none());
         assert!(detect_task_date("[] Review `tomorrow` literal", today).is_none());
         assert!(detect_task_date("[] Already scheduled [[2026-12-10]]", today).is_none());
+    }
+
+    #[test]
+    fn detects_and_advances_recurrence_rules_cleanly() {
+        let friday = anchor(); // 2026-12-04 (Fri)
+        let rec = detect_recurrence("[] Send agenda every Monday at 9am", friday).unwrap();
+        assert_eq!(rec.rule, RecurrenceRule::Weekly(Some(Weekday::Mon)));
+        assert_eq!(rec.time_label.as_deref(), Some("09:00"));
+        assert_eq!(rec.first_date, NaiveDate::from_ymd_opt(2026, 12, 7).unwrap());
+        assert_eq!(rec.canonical_phrase, "every Monday at 09:00");
+        assert_eq!(
+            next_recurrence_date(&rec.rule, rec.first_date, friday),
+            NaiveDate::from_ymd_opt(2026, 12, 14).unwrap()
+        );
+
+        let wd = detect_recurrence("[] Sync standup every weekday", friday).unwrap();
+        assert_eq!(wd.first_date, friday);
+        assert_eq!(
+            next_recurrence_date(&wd.rule, friday, friday),
+            NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()
+        );
+
+        let jan31 = NaiveDate::from_ymd_opt(2027, 1, 31).unwrap();
+        assert_eq!(
+            next_recurrence_date(&RecurrenceRule::Monthly, jan31, jan31),
+            NaiveDate::from_ymd_opt(2027, 2, 28).unwrap()
+        );
+
+        assert!(detect_recurrence("[] Keep `every Monday` literal", friday).is_none());
+        assert_eq!(
+            apply_detected_task_recurrence("[] Standup every Monday at 9am", friday),
+            "[] Standup every Monday at 9am [[2026-12-07]]"
+        );
+        assert_eq!(
+            replace_or_append_iso_date(
+                "[] Standup every Monday at 9am [[2026-12-07]]",
+                NaiveDate::from_ymd_opt(2026, 12, 14).unwrap()
+            ),
+            "[] Standup every Monday at 9am [[2026-12-14]]"
+        );
     }
 }

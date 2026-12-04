@@ -2,7 +2,7 @@ use std::env;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use crate::adapters::dates::{self, DetectedDate};
+use crate::adapters::dates::{self, DetectedDate, DetectedRecurrence};
 use crate::adapters::graph::{NodeKind, NodeSummary};
 
 const MAX_MENU_ITEMS: usize = 6;
@@ -78,6 +78,30 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         takes_args: true,
     },
     SlashSpec {
+        name: "/defer",
+        usage: "<#ref|n> <date>",
+        description: "reschedule an open task",
+        takes_args: true,
+    },
+    SlashSpec {
+        name: "/template",
+        usage: "[name|new <name>]",
+        description: "insert or create markdown snippet",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/alias",
+        usage: "<name>",
+        description: "add alias/acronym to current page",
+        takes_args: true,
+    },
+    SlashSpec {
+        name: "/back",
+        usage: "",
+        description: "navigate to previous view",
+        takes_args: false,
+    },
+    SlashSpec {
         name: "/meet",
         usage: "[title]",
         description: "start meeting session",
@@ -98,7 +122,13 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "/undo",
         usage: "",
-        description: "undo last capture into editor",
+        description: "undo last capture or task action",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/redo",
+        usage: "",
+        description: "redo last undone action",
         takes_args: false,
     },
     SlashSpec {
@@ -233,6 +263,8 @@ pub enum KeyEvent {
     End,
     WordLeft,
     WordRight,
+    AltLeft,
+    AltRight,
     Tab,
     BackTab,
     Esc,
@@ -259,6 +291,8 @@ pub enum ComposerOutcome {
     EditSearchHit(SearchPopupItem),
     OpenEditor(String),
     UndoLast,
+    NavBack,
+    NavForward,
     RedrawFull,
     Exit,
 }
@@ -277,7 +311,9 @@ pub struct ComposerState {
     pub wiki_items: Vec<WikiSuggestion>,
     pub picker_kind: Option<LinkPickerKind>,
     pub task_date: Option<DetectedDate>,
+    pub task_recurrence: Option<DetectedRecurrence>,
     task_date_dismissed: bool,
+    pasted_literal: bool,
     history: Vec<String>,
     history_loaded: bool,
     history_pos: Option<usize>,
@@ -309,7 +345,9 @@ impl ComposerState {
             wiki_items: Vec::new(),
             picker_kind: None,
             task_date: None,
+            task_recurrence: None,
             task_date_dismissed: false,
+            pasted_literal: false,
             history: Vec::new(),
             history_loaded: false,
             history_pos: None,
@@ -325,20 +363,34 @@ impl ComposerState {
         self.selected_match = None;
         self.done_items.clear();
         self.task_date = None;
+        self.task_recurrence = None;
         self.task_date_dismissed = false;
+        self.pasted_literal = false;
         self.notice = None;
         self.esc_empty_armed = false;
     }
 
     pub fn set_draft(&mut self, text: String) {
+        self.set_draft_with_cursor(text, None);
+    }
+
+    pub fn set_draft_with_cursor(&mut self, text: String, cursor_pos: Option<usize>) {
         self.buffer = text;
-        self.cursor = self.buffer.len();
+        let len = self.buffer.len();
+        let requested = cursor_pos.unwrap_or(len).min(len);
+        self.cursor = if self.buffer.is_char_boundary(requested) {
+            requested
+        } else {
+            len
+        };
         self.menu_dismissed = false;
         self.selected_idx = 0;
         self.selected_match = None;
         self.done_items.clear();
         self.task_date = None;
+        self.task_recurrence = None;
         self.task_date_dismissed = false;
+        self.pasted_literal = false;
         self.esc_empty_armed = false;
     }
 
@@ -660,6 +712,12 @@ impl ComposerState {
                     self.selected_match = None;
                     return ComposerOutcome::Continue;
                 }
+                if self.task_recurrence.is_some() {
+                    self.task_date_dismissed = true;
+                    self.task_recurrence = None;
+                    self.notice = Some("kept recurrence literal \u{00b7} press enter to save".into());
+                    return ComposerOutcome::Continue;
+                }
                 if self.task_date.is_some() {
                     self.task_date_dismissed = true;
                     self.task_date = None;
@@ -910,8 +968,18 @@ impl ComposerState {
             }
             KeyEvent::Paste(text) => {
                 let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                self.pasted_literal = normalized.contains('\n')
+                    || normalized.contains("```")
+                    || normalized.trim_start().starts_with('/');
                 self.insert_str(&normalized);
                 self.after_edit(cb);
+                if self.pasted_literal {
+                    self.menu_dismissed = true;
+                    self.selected_match = None;
+                    self.task_date = None;
+                    self.task_recurrence = None;
+                    self.task_date_dismissed = true;
+                }
                 ComposerOutcome::Continue
             }
             KeyEvent::Char(ch) => {
@@ -959,6 +1027,20 @@ impl ComposerState {
                 ComposerOutcome::Continue
             }
             KeyEvent::WordRight => {
+                self.cursor = self.next_word_boundary();
+                ComposerOutcome::Continue
+            }
+            KeyEvent::AltLeft => {
+                if self.buffer.is_empty() {
+                    return ComposerOutcome::NavBack;
+                }
+                self.cursor = self.prev_word_boundary();
+                ComposerOutcome::Continue
+            }
+            KeyEvent::AltRight => {
+                if self.buffer.is_empty() {
+                    return ComposerOutcome::NavForward;
+                }
                 self.cursor = self.next_word_boundary();
                 ComposerOutcome::Continue
             }
@@ -1160,18 +1242,29 @@ impl ComposerState {
         if !self.is_explicit_search()
             && self.picker_kind.is_none()
             && !matches!(self.mode, ComposerMode::Meeting { .. })
+            && !self.pasted_literal
             && is_task_buffer(&self.buffer)
         {
             let first_line = self.buffer.split('\n').next().unwrap_or("");
-            let detected = dates::detect_task_date(first_line, chrono::Local::now().date_naive());
-            if detected.is_none() {
-                self.task_date_dismissed = false;
+            let today = chrono::Local::now().date_naive();
+            if let Some(rec) = dates::detect_recurrence(first_line, today) {
                 self.task_date = None;
-            } else if !self.task_date_dismissed {
-                self.task_date = detected;
+                if !self.task_date_dismissed {
+                    self.task_recurrence = Some(rec);
+                }
+            } else {
+                self.task_recurrence = None;
+                let detected = dates::detect_task_date(first_line, today);
+                if detected.is_none() {
+                    self.task_date_dismissed = false;
+                    self.task_date = None;
+                } else if !self.task_date_dismissed {
+                    self.task_date = detected;
+                }
             }
         } else {
             self.task_date = None;
+            self.task_recurrence = None;
         }
 
         if self.is_omnibar_lookup_eligible() {
@@ -1189,14 +1282,26 @@ impl ComposerState {
     }
 
     fn apply_detected_task_date_to_buffer(&mut self) {
-        if !self.task_date_dismissed {
-            if let Some(d) = self.task_date.take() {
-                let line1_end = self.buffer.find('\n').unwrap_or(self.buffer.len());
-                if d.end <= line1_end {
-                    self.buffer
-                        .replace_range(d.start..d.end, &format!("[[{}]]", d.iso));
-                    self.cursor = self.buffer.len();
-                }
+        if self.task_date_dismissed || self.pasted_literal {
+            self.task_date = None;
+            self.task_recurrence = None;
+            return;
+        }
+        if self.task_recurrence.take().is_some() {
+            let today = chrono::Local::now().date_naive();
+            let updated = dates::apply_detected_task_recurrence(&self.buffer, today);
+            if updated != self.buffer {
+                self.buffer = updated;
+                self.cursor = self.buffer.len();
+            }
+            return;
+        }
+        if let Some(d) = self.task_date.take() {
+            let line1_end = self.buffer.find('\n').unwrap_or(self.buffer.len());
+            if d.end <= line1_end {
+                self.buffer
+                    .replace_range(d.start..d.end, &format!("[[{}]]", d.iso));
+                self.cursor = self.buffer.len();
             }
         }
     }
@@ -1225,7 +1330,9 @@ impl ComposerState {
         self.wiki_items.clear();
         self.picker_kind = None;
         self.task_date = None;
+        self.task_recurrence = None;
         self.task_date_dismissed = false;
+        self.pasted_literal = false;
     }
 
     fn insert_str(&mut self, s: &str) {
@@ -1240,6 +1347,9 @@ impl ComposerState {
         let prev = prev_char_boundary(&self.buffer, self.cursor);
         self.buffer.drain(prev..self.cursor);
         self.cursor = prev;
+        if self.buffer.is_empty() {
+            self.pasted_literal = false;
+        }
     }
 
     fn delete_char_at_cursor(&mut self) {
@@ -1248,6 +1358,9 @@ impl ComposerState {
         }
         let next = next_char_boundary(&self.buffer, self.cursor);
         self.buffer.drain(self.cursor..next);
+        if self.buffer.is_empty() {
+            self.pasted_literal = false;
+        }
     }
 
     fn current_line_start(&self) -> usize {
@@ -1510,7 +1623,9 @@ impl FrameRenderer {
         };
         let cont_spaces = " ".repeat(prompt_cols);
 
-        let right_tag = if let Some(d) = &state.task_date {
+        let right_tag = if let Some(r) = &state.task_recurrence {
+            format!("task \u{00b7} {}", r.short_label)
+        } else if let Some(d) = &state.task_date {
             format!("task \u{00b7} {}", d.short_label)
         } else if done_open {
             "done".to_string()
@@ -1564,14 +1679,19 @@ impl FrameRenderer {
                 line
             };
             if idx == 0 && !explicit_search {
-                if let Some(d) = &state.task_date {
-                    if d.end <= visible_text.len() && self.use_color {
-                        frame.push_str(&visible_text[..d.start]);
+                let highlight_span = state
+                    .task_recurrence
+                    .as_ref()
+                    .map(|r| (r.start, r.end))
+                    .or_else(|| state.task_date.as_ref().map(|d| (d.start, d.end)));
+                if let Some((h_start, h_end)) = highlight_span {
+                    if h_end <= visible_text.len() && self.use_color {
+                        frame.push_str(&visible_text[..h_start]);
                         frame.push_str(cyan);
                         frame.push_str("\x1b[4m");
-                        frame.push_str(&visible_text[d.start..d.end]);
+                        frame.push_str(&visible_text[h_start..h_end]);
                         frame.push_str(reset);
-                        frame.push_str(&visible_text[d.end..]);
+                        frame.push_str(&visible_text[h_end..]);
                     } else {
                         frame.push_str(visible_text);
                     }
@@ -1662,6 +1782,15 @@ impl FrameRenderer {
                     "^s save".into(),
                 )
             }
+        } else if let Some(r) = &state.task_recurrence {
+            (
+                format!(
+                    "\u{21bb} {} \u{00b7} next {} \u{00b7} esc keep literal",
+                    r.canonical_phrase,
+                    r.first_date.format("%b %-d")
+                ),
+                "shift+\u{21b5} nest".into(),
+            )
         } else if let Some(d) = &state.task_date {
             (
                 format!(
@@ -1711,13 +1840,14 @@ impl FrameRenderer {
         };
 
         frame.push('\n');
-        let max_left = width.saturating_sub(right_hint.len() + 6);
+        let right_cols = right_hint.chars().count();
+        let max_left = width.saturating_sub(right_cols + 6);
         let clipped_left: String = left_status.chars().take(max_left).collect();
         frame.push_str("  ");
         frame.push_str(dim);
         frame.push_str(&clipped_left);
-        if !right_hint.is_empty() && 2 + clipped_left.chars().count() + right_hint.len() + 4 <= width {
-            let pad = width - 2 - clipped_left.chars().count() - right_hint.len() - 2;
+        if !right_hint.is_empty() && 2 + clipped_left.chars().count() + right_cols + 4 <= width {
+            let pad = width - 2 - clipped_left.chars().count() - right_cols - 2;
             frame.push_str(&" ".repeat(pad));
             frame.push_str(&right_hint);
         }
@@ -1881,19 +2011,38 @@ fn is_task_prefix(trimmed: &str) -> bool {
 }
 
 fn build_picker_suggestions(matches: Vec<NodeSummary>, query: &str) -> Vec<WikiSuggestion> {
+    let q_lower = query.trim().to_ascii_lowercase();
+    let exact_match_exists = !q_lower.is_empty()
+        && matches.iter().any(|n| {
+            n.title.to_ascii_lowercase() == q_lower
+                || n.aliases.iter().any(|a| a.to_ascii_lowercase() == q_lower)
+        });
     let mut items: Vec<WikiSuggestion> = matches
         .into_iter()
         .take(MAX_MENU_ITEMS)
-        .map(|n| WikiSuggestion {
-            title: n.title,
-            kind: Some(n.kind),
-            backlink_count: n.backlink_count,
-            is_create: false,
-            custom_meta: None,
+        .map(|n| {
+            let matched_alias =
+                if !q_lower.is_empty() && !n.title.to_ascii_lowercase().contains(&q_lower) {
+                    n.aliases
+                        .iter()
+                        .find(|a| a.to_ascii_lowercase().contains(&q_lower))
+                        .cloned()
+                } else {
+                    None
+                };
+            let custom_meta = matched_alias
+                .map(|alias| format!("aka {alias} \u{00b7} {} backlinks", n.backlink_count));
+            WikiSuggestion {
+                title: n.title,
+                kind: Some(n.kind),
+                backlink_count: n.backlink_count,
+                is_create: false,
+                custom_meta,
+            }
         })
         .collect();
     let trimmed = query.trim();
-    if !trimmed.is_empty() && !items.iter().any(|i| i.title.eq_ignore_ascii_case(trimmed)) {
+    if !trimmed.is_empty() && !exact_match_exists {
         items.push(WikiSuggestion {
             title: trimmed.to_string(),
             kind: None,
@@ -2102,8 +2251,10 @@ pub mod unix_tty {
             "F" | "4~" => KeyEvent::End,
             "3~" => KeyEvent::Delete,
             "Z" => KeyEvent::BackTab,
-            "1;3D" | "1;5D" | "1;9D" => KeyEvent::WordLeft,
-            "1;3C" | "1;5C" | "1;9C" => KeyEvent::WordRight,
+            "1;3D" => KeyEvent::AltLeft,
+            "1;3C" => KeyEvent::AltRight,
+            "1;5D" | "1;9D" => KeyEvent::WordLeft,
+            "1;5C" | "1;9C" => KeyEvent::WordRight,
             "13;2u" | "13;3u" | "27;2;13~" | "27;3;13~" => KeyEvent::Newline,
             _ => return read_key_event(),
         };
@@ -2655,6 +2806,112 @@ mod tests {
         assert_eq!(
             state.apply_key(KeyEvent::Enter, &mut cb),
             ComposerOutcome::Submit("/done 1".into())
+        );
+    }
+
+    #[test]
+    fn recurrence_preview_paste_guardrails_alt_nav_and_alias_picker_work() {
+        let mut state = ComposerState::new("Dec 4".into());
+        let mut cb = MockCb::default();
+
+        // Recurrence live preview + Esc literal escape + 80-col width fit
+        for ch in "[] Standup every Wednesday at 9am".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert!(state.task_recurrence.is_some());
+        let mut renderer = FrameRenderer::with_color(false);
+        let mut frame_buf = Vec::new();
+        renderer.render(&mut frame_buf, &state, 80).unwrap();
+        let frame = String::from_utf8(frame_buf).unwrap();
+        assert!(
+            frame.contains("every Wednesday at 09:00") && frame.contains("esc keep literal"),
+            "expected untruncated 80-col recurrence hint:\n{frame}"
+        );
+        assert_eq!(
+            state.apply_key(KeyEvent::Esc, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert!(state.task_recurrence.is_none());
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit("[] Standup every Wednesday at 9am".into())
+        );
+
+        // Fresh recurrence auto-appends [[YYYY-MM-DD]] on Enter
+        for ch in "[] Standup every Monday at 9am".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        let ComposerOutcome::Submit(submitted) = state.apply_key(KeyEvent::Enter, &mut cb) else {
+            panic!("expected submit");
+        };
+        assert!(submitted.contains("[[20"), "got {submitted}");
+
+        // Multiline slash paste stays literal with no menu or date mutation
+        state.apply_key(
+            KeyEvent::Paste("/usr/local/bin\nrun tomorrow".into()),
+            &mut cb,
+        );
+        assert!(state.menu_dismissed);
+        assert!(state.task_date.is_none());
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit("/usr/local/bin\nrun tomorrow".into())
+        );
+
+        // Alt+Left/Right navigates when prompt is empty, moves by word when non-empty
+        assert_eq!(
+            state.apply_key(KeyEvent::AltLeft, &mut cb),
+            ComposerOutcome::NavBack
+        );
+        assert_eq!(
+            state.apply_key(KeyEvent::AltRight, &mut cb),
+            ComposerOutcome::NavForward
+        );
+        for ch in "hello world".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(
+            state.apply_key(KeyEvent::AltLeft, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert_eq!(state.cursor, 6);
+
+        // Alias-matched picker suppresses duplicate "+ Create" row and shows "aka ..."
+        let mut alias_cb = MockCb::default();
+        alias_cb.nodes.push(NodeSummary {
+            norm_key: "ser data conversion plan".into(),
+            zettel_id: Some("202612040100".into()),
+            title: "SER Data Conversion Plan".into(),
+            kind: NodeKind::Zettel,
+            path: None,
+            aliases: vec!["SER".into()],
+            backlink_count: 2,
+        });
+        let suggestions = build_picker_suggestions(alias_cb.suggest_nodes("SER"), "SER");
+        assert!(
+            suggestions.iter().all(|s| !s.is_create),
+            "should suppress create row for exact alias: {suggestions:?}"
+        );
+        let plan_cb_nodes = vec![alias_cb.nodes.last().unwrap().clone()];
+        let alias_only = build_picker_suggestions(
+            plan_cb_nodes,
+            "SER", // Note: "SER Data Conversion Plan" contains "SER", test alias-only below:
+        );
+        assert!(!alias_only.is_empty());
+        let nickname_node = vec![NodeSummary {
+            norm_key: "michael simpson".into(),
+            zettel_id: Some("202612040101".into()),
+            title: "Michael Simpson".into(),
+            kind: NodeKind::Zettel,
+            path: None,
+            aliases: vec!["MikeS".into()],
+            backlink_count: 1,
+        }];
+        let nick_suggestions = build_picker_suggestions(nickname_node, "mikes");
+        assert_eq!(nick_suggestions.len(), 1);
+        assert_eq!(
+            nick_suggestions[0].custom_meta.as_deref(),
+            Some("aka MikeS \u{00b7} 1 backlinks")
         );
     }
 }

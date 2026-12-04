@@ -266,30 +266,77 @@ pub fn list_open(
 /// Complete a checkbox item by `#ref` (exact or unique prefix) or label (exact, substring,
 /// or all-words) via [`ReadPort`] + [`MutatePort`].
 ///
-/// Returns `(completed_item, migrated_paths)` so callers can optionally refresh derived indices.
+/// Returns `(completed_item, old_line, new_line, migrated_paths)`.
 pub fn complete(
     reader: &dyn ReadPort,
     mutator: &dyn MutatePort,
     ref_or_text: &str,
-) -> Result<(CheckboxItem, Vec<PathBuf>), CompleteError> {
+) -> Result<(CheckboxItem, String, String, Vec<PathBuf>), CompleteError> {
+    mutate_resolved_checkbox(reader, mutator, ref_or_text, flip_checkbox_line)
+}
+
+/// Reschedule an open checkbox item to `target_date` in place via [`ReadPort`] + [`MutatePort`].
+///
+/// Replaces any existing `[[YYYY-MM-DD]]` token or appends ` [[YYYY-MM-DD]]` before ` ^<ref>`.
+pub fn defer(
+    reader: &dyn ReadPort,
+    mutator: &dyn MutatePort,
+    ref_or_text: &str,
+    target_date: chrono::NaiveDate,
+) -> Result<(CheckboxItem, String, String, Vec<PathBuf>), CompleteError> {
+    mutate_resolved_checkbox(reader, mutator, ref_or_text, |line| {
+        reschedule_checkbox_line(line, target_date)
+    })
+}
+
+fn mutate_resolved_checkbox<F>(
+    reader: &dyn ReadPort,
+    mutator: &dyn MutatePort,
+    ref_or_text: &str,
+    transform: F,
+) -> Result<(CheckboxItem, String, String, Vec<PathBuf>), CompleteError>
+where
+    F: FnOnce(&str) -> Option<String>,
+{
     let migrated = migrate_duplicate_refs(reader, mutator)?;
-    // Completion scans every file regardless of age, so an item that is too old
-    // to show in the default `todo` list can still be completed.
+    // Completion/reschedule scans every file regardless of age, so an item that is too old
+    // to show in the default `todo` list can still be acted upon.
     let open = scan_open_checkboxes(reader, u32::MAX, u32::MAX)?;
     let item = resolve_item(&open, ref_or_text)?.clone();
 
     let line_res = reader.read(&ReadRequest::line_range(&item.path, item.line, item.line, 0))?;
-    let line_content = line_res.body;
-    let flipped = flip_checkbox_line(&line_content).ok_or(CompleteError::NotFound)?;
+    let old_line = line_res.body;
+    let new_line = transform(&old_line).ok_or(CompleteError::NotFound)?;
 
     mutator.mutate(&Mutation::ReplaceLine {
         path: item.path.clone(),
         line: item.line,
-        expected: line_content,
-        replacement: flipped,
+        expected: old_line.clone(),
+        replacement: new_line.clone(),
     })?;
 
-    Ok((item, migrated))
+    Ok((item, old_line, new_line, migrated))
+}
+
+/// Update or append `[[YYYY-MM-DD]]` on an open checkbox line while preserving any trailing `^ref`.
+pub fn reschedule_checkbox_line(line: &str, target_date: chrono::NaiveDate) -> Option<String> {
+    let trimmed_end = line.trim_end();
+    let (_, _, ref_opt) = parse_checkbox_line_with_ref(trimmed_end)?;
+    let (head, ref_suffix) = if let Some(ref_id) = ref_opt {
+        let suffix = format!(" {PERSISTED_REF_PREFIX}{ref_id}");
+        if let Some(prefix) = trimmed_end.strip_suffix(&suffix) {
+            (prefix, Some(suffix))
+        } else {
+            (trimmed_end, None)
+        }
+    } else {
+        (trimmed_end, None)
+    };
+    let updated_head = crate::adapters::dates::replace_or_append_iso_date(head, target_date);
+    Some(match ref_suffix {
+        Some(suf) => format!("{updated_head}{suf}"),
+        None => updated_head,
+    })
 }
 
 fn scan_open_checkboxes(
@@ -771,26 +818,49 @@ mod tests {
             .unwrap();
 
         // Exact match wins over substring ("buy milk" is also a substring of "buy milk and eggs").
-        let (done_exact, _) = complete(&sub, &sub, "buy milk").unwrap();
+        let (done_exact, _, _, _) = complete(&sub, &sub, "buy milk").unwrap();
         assert_eq!(done_exact.text, "buy milk");
 
         // Substring match completes unique match.
-        let (done_substr, _) = complete(&sub, &sub, "Review the SER").unwrap();
+        let (done_substr, _, _, _) = complete(&sub, &sub, "Review the SER").unwrap();
         assert_eq!(done_substr.text, "Review the SER Data Conversion Plan");
 
         // Unique 4-char #ref prefix works.
-        let (done_prefix, _) = complete(&sub, &sub, "#7f63").unwrap();
+        let (done_prefix, _, _, _) = complete(&sub, &sub, "#7f63").unwrap();
         assert!(done_prefix.text.starts_with("Testing to add"));
 
         // Multi-word unordered match works on remaining open item.
         sub.capture(&CaptureRequest::raw("- [ ] Deploy new analytics pipeline tomorrow"))
             .unwrap();
-        let (done_words, _) = complete(&sub, &sub, "analytics deploy").unwrap();
+        let (done_words, _, _, _) = complete(&sub, &sub, "analytics deploy").unwrap();
         assert!(done_words.text.contains("analytics pipeline"));
 
         // Ambiguous substring returns CompleteError::Ambiguous.
         sub.capture(&CaptureRequest::raw("- [ ] another milk item")).unwrap();
         let err = complete(&sub, &sub, "milk").unwrap_err();
         assert!(matches!(err, CompleteError::Ambiguous(items) if items.len() == 2));
+    }
+
+    #[test]
+    fn defer_replaces_existing_date_or_inserts_before_permanent_ref() {
+        let (sub, _guard) = temp_substrate();
+        sub.capture(&CaptureRequest::raw(
+            "- [ ] Review SER plan ^7f63ddf820bf0744",
+        ))
+        .unwrap();
+        let target = chrono::NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let (_, old_line, new_line, _) = defer(&sub, &sub, "#7f63", target).unwrap();
+        assert!(old_line.ends_with("^7f63ddf820bf0744"));
+        assert_eq!(
+            new_line,
+            "- [ ] Review SER plan [[2026-12-10]] ^7f63ddf820bf0744"
+        );
+
+        let target2 = chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let (_, _, replaced_line, _) = defer(&sub, &sub, "Review SER", target2).unwrap();
+        assert_eq!(
+            replaced_line,
+            "- [ ] Review SER plan [[2026-12-12]] ^7f63ddf820bf0744"
+        );
     }
 }

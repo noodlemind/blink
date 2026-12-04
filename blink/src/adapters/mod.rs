@@ -8,3 +8,4 @@ pub mod maintenance;
 pub mod paths;
 pub mod ripgrep;
 pub mod session;
+pub mod templates;

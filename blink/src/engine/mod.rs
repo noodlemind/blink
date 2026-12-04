@@ -7,14 +7,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use blink_core::markdown::{
-    normalize_node_key, parse_entries, parse_frontmatter, strip_bullet_prefix, unwrap_node_target,
+    file_date, normalize_node_key, parse_entries, parse_frontmatter, strip_bullet_prefix,
+    unwrap_node_target,
 };
 use blink_core::{
     CapturePort, CaptureRecord, CaptureRequest, CaptureTarget, CoreError, FindHit, FindPort,
     FindQuery, MarkdownSubstrate, MutatePort, Mutation, MutationReceipt, ReadPort, ReadRequest,
 };
 
-use crate::adapters::checkbox::{self, hide_checkbox_ref};
+use crate::adapters::checkbox::{self, create_checkbox_ref, hide_checkbox_ref};
 use crate::adapters::dates;
 use crate::adapters::fallback::{enqueue_fallback, enqueue_fallback_raw, flush_fallback};
 use crate::adapters::graph::{
@@ -25,10 +26,19 @@ use crate::adapters::maintenance;
 use crate::adapters::paths::AppPaths;
 use crate::adapters::ripgrep;
 use crate::adapters::session::{self, SessionContext};
+use crate::adapters::templates::{self, TemplateSummary};
 
 pub use crate::adapters::checkbox::CompleteError;
 pub use crate::adapters::session::{apply_session_line, SessionAction};
 pub use types::*;
+
+#[derive(Debug, Clone)]
+pub struct CheckboxMutationReceipt {
+    pub item: CheckboxItem,
+    pub old_line: String,
+    pub new_line: String,
+    pub spawned_next: Option<(NoteRef, chrono::NaiveDate)>,
+}
 
 /// Blink application facade coordinating the core Markdown substrate,
 /// adapters (checkboxes, fallback, graph/Zettels, sessions, ripgrep), and optional derived SQLite index.
@@ -544,19 +554,112 @@ impl Blink {
         Ok(items)
     }
 
-    pub fn complete_checkbox_item(&self, ref_or_text: &str) -> Result<CheckboxItem, CompleteError> {
-        let (item, migrated) =
+    pub fn complete_checkbox_receipt(
+        &self,
+        ref_or_text: &str,
+    ) -> Result<CheckboxMutationReceipt, CompleteError> {
+        let (item, old_line, new_line, migrated) =
             checkbox::complete(&self.substrate, &self.substrate, ref_or_text)?;
         self.refresh_paths(&migrated);
         self.refresh_paths(std::slice::from_ref(&item.path));
-        Ok(item)
+
+        let today = chrono::Local::now().date_naive();
+        let spawned_next = if let Some(rec) = dates::detect_recurrence(&item.text, today) {
+            let base = dates::extract_first_iso_date(&item.text)
+                .or_else(|| file_date(&item.path))
+                .unwrap_or(today);
+            let next_date = dates::next_recurrence_date(&rec.rule, base, today);
+            let next_text = dates::replace_or_append_iso_date(&item.text, next_date);
+            let next_cb = create_checkbox_ref(&format!("- [ ] {next_text}"));
+            match self.capture_raw_for_date(next_date, &next_cb) {
+                Ok(note) => Some((note, next_date)),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        Ok(CheckboxMutationReceipt {
+            item,
+            old_line,
+            new_line,
+            spawned_next,
+        })
+    }
+
+    pub fn complete_checkbox_item(&self, ref_or_text: &str) -> Result<CheckboxItem, CompleteError> {
+        self.complete_checkbox_receipt(ref_or_text)
+            .map(|r| r.item)
     }
 
     pub fn complete_checkbox(&self, ref_or_text: &str) -> Result<(), CompleteError> {
         self.complete_checkbox_item(ref_or_text).map(|_| ())
     }
 
-    fn refresh_paths(&self, paths: &[PathBuf]) {
+    pub fn defer_checkbox(
+        &self,
+        ref_or_text: &str,
+        date: chrono::NaiveDate,
+    ) -> Result<CheckboxMutationReceipt, CompleteError> {
+        let (item, old_line, new_line, migrated) =
+            checkbox::defer(&self.substrate, &self.substrate, ref_or_text, date)?;
+        self.refresh_paths(&migrated);
+        self.refresh_paths(std::slice::from_ref(&item.path));
+        Ok(CheckboxMutationReceipt {
+            item,
+            old_line,
+            new_line,
+            spawned_next: None,
+        })
+    }
+
+    pub fn list_rollover_checkboxes(&self, today: chrono::NaiveDate) -> io::Result<Vec<CheckboxItem>> {
+        let open = self.list_open_checkboxes(CheckboxListOptions::default())?;
+        Ok(open
+            .into_iter()
+            .filter(|item| {
+                dates::extract_first_iso_date(&item.text)
+                    .or_else(|| file_date(&item.path))
+                    .is_some_and(|d| d < today)
+            })
+            .collect())
+    }
+
+    pub fn add_alias(
+        &self,
+        target: &str,
+        alias: &str,
+    ) -> Result<(String, Vec<String>), Box<dyn std::error::Error>> {
+        let clean_alias = alias.trim();
+        if clean_alias.is_empty() {
+            return Err("alias cannot be empty".into());
+        }
+        let view = self.open_node(target)?;
+        if chrono::NaiveDate::parse_from_str(&view.node.title, "%Y-%m-%d").is_ok() {
+            return Err("cannot attach aliases to a daily date page".into());
+        }
+        let note_path = match view.node.path.filter(|p| p.exists()) {
+            Some(p) => p,
+            None => self.create_note(&view.node.title, "", Vec::new(), Vec::new())?.filepath,
+        };
+        let aliases = graph::add_alias_to_note_file(&note_path, clean_alias)?;
+        self.refresh_paths(std::slice::from_ref(&note_path));
+        Ok((view.node.title, aliases))
+    }
+
+    pub fn list_templates(&self) -> io::Result<Vec<TemplateSummary>> {
+        templates::list_templates(&self.paths.templates())
+    }
+
+    pub fn load_template(&self, name: &str) -> io::Result<Option<(TemplateSummary, String)>> {
+        templates::load_template(&self.paths.templates(), name)
+    }
+
+    pub fn create_template(&self, name: &str) -> io::Result<PathBuf> {
+        templates::create_template(&self.paths.templates(), name)
+    }
+
+    pub fn refresh_paths(&self, paths: &[PathBuf]) {
         #[cfg(feature = "sqlite-index")]
         if blink_core::DerivedIndex::is_available(&self.index) {
             for path in paths {

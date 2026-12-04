@@ -1055,8 +1055,11 @@ impl Store {
         }
 
         let nodes = self.list_nodes("", 10_000)?;
-        // 1. Exact title match
-        if let Some(n) = nodes.iter().find(|n| n.norm_key == needle) {
+        // 1. Exact real-page title match (Zettel / Daily before Virtual so [[alias]] links cannot shadow a page alias)
+        if let Some(n) = nodes
+            .iter()
+            .find(|n| n.kind != NodeKind::Virtual && n.norm_key == needle)
+        {
             return Ok(Some(n.clone()));
         }
         // 2. Exact alias match
@@ -1064,6 +1067,10 @@ impl Store {
             .iter()
             .find(|n| n.aliases.iter().any(|a| normalize_node_key(a) == needle))
         {
+            return Ok(Some(n.clone()));
+        }
+        // 3. Exact virtual node title match
+        if let Some(n) = nodes.iter().find(|n| n.norm_key == needle) {
             return Ok(Some(n.clone()));
         }
         // 3. Exact Zettel ID match
