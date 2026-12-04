@@ -10,6 +10,9 @@ use std::process::Command;
 use blink_core::markdown::{
     extract_title, file_date, parse_entries, parse_frontmatter, unwrap_node_target,
 };
+use blink_core::paths::{
+    clear_configured_home, resolve_blink_home_info, write_configured_home, HomeSource,
+};
 use blink_core::{Mutation, ReadPort, ReadRequest};
 use chrono::{Local, NaiveDate};
 
@@ -81,6 +84,9 @@ pub enum ReplCommand {
     Meet { title: String },
     Reindex,
     Recover,
+    HomeShow,
+    HomeSet(String),
+    HomeReset,
     Ext { name: String, args: Vec<String> },
     Usage(String),
     Unknown(String),
@@ -333,6 +339,15 @@ impl ReplCommand {
             }
             "/reindex" => Self::Reindex,
             "/recover" => Self::Recover,
+            "/home" => {
+                if rest.is_empty() {
+                    Self::HomeShow
+                } else if matches!(rest, "reset" | "--reset") {
+                    Self::HomeReset
+                } else {
+                    Self::HomeSet(rest.to_string())
+                }
+            }
             "/ext" => {
                 let mut ep = rest.split_whitespace();
                 let Some(name) = ep.next() else {
@@ -579,10 +594,24 @@ pub fn run_prompt_lazy<F>(init_engine: F) -> Result<(), Box<dyn std::error::Erro
 where
     F: FnOnce() -> Blink,
 {
+    run_prompt_lazy_with_home(None, init_engine)
+}
+
+/// Interactive REPL entrypoint with an optional CLI `--home` override, delaying engine/config
+/// initialization until the first engine-requiring command.
+pub fn run_prompt_lazy_with_home<F>(
+    home_override: Option<PathBuf>,
+    init_engine: F,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: FnOnce() -> Blink,
+{
     #[cfg(unix)]
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        return run_interactive_repl(init_engine);
+        return run_interactive_repl(home_override, init_engine);
     }
+    #[cfg(not(unix))]
+    let _ = home_override;
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -713,7 +742,10 @@ where
 }
 
 #[cfg(unix)]
-fn run_interactive_repl<F>(init_engine: F) -> Result<(), Box<dyn std::error::Error>>
+fn run_interactive_repl<F>(
+    home_override: Option<PathBuf>,
+    init_engine: F,
+) -> Result<(), Box<dyn std::error::Error>>
 where
     F: FnOnce() -> Blink,
 {
@@ -730,7 +762,10 @@ where
     let mut state = ReplState::new(today_label);
     let use_color = std::env::var_os("NO_COLOR").is_none();
 
-    let probe_paths = AppPaths::new();
+    let probe_paths = home_override
+        .as_deref()
+        .map(|h| AppPaths::from_home(h.to_path_buf()))
+        .unwrap_or_default();
     let today = Local::now().date_naive();
     let today_file = probe_paths.notebook_paths().daily_file_for(today);
     let index_file = probe_paths.index_db();
@@ -1868,7 +1903,11 @@ where
                         writeln!(writer, "\u{2713} #{}", note.docid)?;
                     }
                 }
-                Err(err) => writeln!(writer, "error: {err}")?,
+                Err(err) => writeln!(
+                    writer,
+                    "error: {}",
+                    super::app::format_store_write_error(&err, &eng.paths().root)
+                )?,
             }
         }
         ReplCommand::TodoDonePicker => {
@@ -1972,6 +2011,50 @@ where
                 Err(err) => writeln!(writer, "error: {err}")?,
             }
         }
+        ReplCommand::HomeShow => {
+            let eng = get_or_init(engine, init_opt);
+            let (resolved, source) = resolve_blink_home_info(None);
+            if eng.paths().root == resolved {
+                writeln!(
+                    writer,
+                    "home: {} ({})",
+                    eng.paths().root.display(),
+                    source.as_str()
+                )?;
+            } else {
+                writeln!(writer, "home: {} (override)", eng.paths().root.display())?;
+            }
+        }
+        ReplCommand::HomeSet(raw) => match write_configured_home(&raw) {
+            Ok(new_path) => {
+                let (effective, source) = resolve_blink_home_info(None);
+                *engine = Some(Blink::with_home(new_path.clone()));
+                reset_session_view_state(state);
+                writeln!(writer, "\u{2713} blink home set to {}", new_path.display())?;
+                if source == HomeSource::EnvVar && effective != new_path {
+                    writeln!(
+                        writer,
+                        "  note: BLINK_HOME ({}) is set and will take precedence in future runs",
+                        effective.display()
+                    )?;
+                }
+            }
+            Err(err) => writeln!(writer, "error: {err}")?,
+        },
+        ReplCommand::HomeReset => match clear_configured_home() {
+            Ok(()) => {
+                let (path, source) = resolve_blink_home_info(None);
+                *engine = Some(Blink::with_home(path.clone()));
+                reset_session_view_state(state);
+                writeln!(
+                    writer,
+                    "\u{2713} reset blink home; now using {} ({})",
+                    path.display(),
+                    source.as_str()
+                )?;
+            }
+            Err(err) => writeln!(writer, "error: {err}")?,
+        },
         ReplCommand::Ext { name, args } => {
             if let Err(err) = ext::run_external(&name, &args) {
                 writeln!(writer, "error: {err}")?;
@@ -1985,6 +2068,19 @@ where
         }
     }
     Ok(false)
+}
+
+fn reset_session_view_state(state: &mut ReplState) {
+    state.focus = ReplFocus::Today;
+    state.current_node_title = None;
+    state.last_docids.clear();
+    state.last_todos.clear();
+    state.last_unlinked.clear();
+    state.last_captured = None;
+    state.undo_stack.clear();
+    state.redo_stack.clear();
+    state.nav_back.clear();
+    state.nav_forward.clear();
 }
 
 fn capture_into_focus<W, F>(
@@ -2088,7 +2184,11 @@ where
                 writeln!(writer, "\u{2713} #{}", note.docid)?;
             }
         }
-        Err(err) => writeln!(writer, "error: {err}")?,
+        Err(err) => writeln!(
+            writer,
+            "error: {}",
+            super::app::format_store_write_error(&err, &eng.paths().root)
+        )?,
     }
     Ok(())
 }
@@ -3524,6 +3624,13 @@ mod tests {
         assert_eq!(ReplCommand::parse("/back"), ReplCommand::Back);
         assert_eq!(ReplCommand::parse("/forward"), ReplCommand::Forward);
         assert_eq!(ReplCommand::parse("/redo"), ReplCommand::Redo);
+        assert_eq!(ReplCommand::parse("/home"), ReplCommand::HomeShow);
+        assert_eq!(
+            ReplCommand::parse("/home /tmp/blink-notes"),
+            ReplCommand::HomeSet("/tmp/blink-notes".into())
+        );
+        assert_eq!(ReplCommand::parse("/home reset"), ReplCommand::HomeReset);
+        assert_eq!(ReplCommand::parse("/home --reset"), ReplCommand::HomeReset);
     }
 
     #[test]

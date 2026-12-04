@@ -731,3 +731,56 @@ fn qol_six_features_rollover_defer_recurrence_template_alias_nav_and_undo_redo()
         "expected spawned recurring next occurrence after /redo: {open_todos:#?}"
     );
 }
+
+#[test]
+fn repl_home_command_switches_store_and_resets() {
+    struct EnvRestore {
+        xdg: Option<std::ffi::OsString>,
+        blink_home: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.xdg {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+            match &self.blink_home {
+                Some(v) => std::env::set_var("BLINK_HOME", v),
+                None => std::env::remove_var("BLINK_HOME"),
+            }
+        }
+    }
+
+    let _restore = EnvRestore {
+        xdg: std::env::var_os("XDG_CONFIG_HOME"),
+        blink_home: std::env::var_os("BLINK_HOME"),
+    };
+
+    let xdg_dir = tempfile::tempdir().unwrap();
+    let initial_dir = tempfile::tempdir().unwrap();
+    let custom_dir = tempfile::tempdir().unwrap();
+    std::env::set_var("XDG_CONFIG_HOME", xdg_dir.path());
+    std::env::remove_var("BLINK_HOME");
+
+    let input = format!(
+        "/home\n/home {}\ncaptured in custom repl home\n/home\n/home reset\n/quit\n",
+        custom_dir.path().display()
+    );
+    let mut out = Vec::new();
+    let init_root = initial_dir.path().to_path_buf();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(init_root)
+    })
+    .unwrap();
+
+    let stdout = String::from_utf8(out).unwrap();
+    assert!(stdout.contains("home:"), "{stdout}");
+    assert!(stdout.contains("blink home set to"), "{stdout}");
+    assert!(stdout.contains("(config)"), "{stdout}");
+    assert!(stdout.contains("reset blink home"), "{stdout}");
+
+    let hits = Blink::with_home(custom_dir.path().to_path_buf())
+        .recall("custom repl home", RecallOptions::default())
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+}

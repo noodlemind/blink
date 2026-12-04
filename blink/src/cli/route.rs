@@ -3,7 +3,7 @@ use std::io::IsTerminal;
 const COMMANDS: &[&str] = &[
     "block", "meet", "recent", "todo", "todos", "task", "tasks", "search", "find", "version",
     "get", "open", "note", "nodes", "backlinks", "promote", "flush", "doctor", "reindex", "bench",
-    "ext", "help",
+    "home", "ext", "help",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -14,10 +14,18 @@ pub enum TodoAction {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub enum HomeAction {
+    Show,
+    Set(String),
+    Reset,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum RouteAction {
     Help,
     AdvancedHelp,
     Version,
+    Home(HomeAction),
     Prompt,
     Capture(String),
     Recall(String),
@@ -132,6 +140,20 @@ pub fn resolve_route(args: &[String], stdin_tty: bool) -> RouteAction {
             "doctor" => RouteAction::Doctor,
             "reindex" => RouteAction::Reindex,
             "bench" => RouteAction::Bench,
+            "home" => {
+                if args.len() <= 1 {
+                    RouteAction::Home(HomeAction::Show)
+                } else if args.len() == 2 && matches!(args[1].as_str(), "--reset" | "reset") {
+                    RouteAction::Home(HomeAction::Reset)
+                } else {
+                    let target = args[1..].join(" ").trim().to_string();
+                    if target.is_empty() {
+                        RouteAction::Home(HomeAction::Show)
+                    } else {
+                        RouteAction::Home(HomeAction::Set(target))
+                    }
+                }
+            }
             "ext" => {
                 let Some(name) = args.get(1).cloned() else {
                     return RouteAction::AdvancedHelp;
@@ -317,6 +339,26 @@ mod tests {
                 name: "stats".into(),
                 args: vec!["--json".into()],
             }
+        );
+    }
+
+    #[test]
+    fn routes_home_commands() {
+        assert_eq!(
+            resolve_route(&["home".into()], true),
+            RouteAction::Home(HomeAction::Show)
+        );
+        assert_eq!(
+            resolve_route(&["home".into(), "--reset".into()], true),
+            RouteAction::Home(HomeAction::Reset)
+        );
+        assert_eq!(
+            resolve_route(&["home".into(), "reset".into()], true),
+            RouteAction::Home(HomeAction::Reset)
+        );
+        assert_eq!(
+            resolve_route(&["home".into(), "/tmp/my-blink".into()], true),
+            RouteAction::Home(HomeAction::Set("/tmp/my-blink".into()))
         );
     }
 }

@@ -284,3 +284,101 @@ fn no_index_capture_recall_and_recent_never_create_sqlite_db() {
     assert!(recent[0].body.contains("solo noindex token"));
     assert!(!engine.paths().index_db().exists());
 }
+
+#[test]
+fn cli_home_command_cli_flag_and_tilde_expansion() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_blink");
+    let fake_home = tempfile::tempdir().unwrap();
+    let xdg_dir = tempfile::tempdir().unwrap();
+    let custom_dir = tempfile::tempdir().unwrap();
+    let override_dir = tempfile::tempdir().unwrap();
+
+    // Persist a custom writable Blink home via `blink home <dir>`
+    let set_out = Command::new(bin)
+        .args(["home", &custom_dir.path().to_string_lossy()])
+        .env("HOME", fake_home.path())
+        .env("XDG_CONFIG_HOME", xdg_dir.path())
+        .env_remove("BLINK_HOME")
+        .output()
+        .unwrap();
+    assert!(
+        set_out.status.success(),
+        "set failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&set_out.stdout).contains("blink home set to"),
+        "{}",
+        String::from_utf8_lossy(&set_out.stdout)
+    );
+
+    // Capturing without BLINK_HOME writes into custom_dir
+    let cap = Command::new(bin)
+        .args(["++", "enterprise configured note"])
+        .env("HOME", fake_home.path())
+        .env("XDG_CONFIG_HOME", xdg_dir.path())
+        .env_remove("BLINK_HOME")
+        .output()
+        .unwrap();
+    assert!(cap.status.success());
+
+    let found_in_custom = Blink::with_home(custom_dir.path().to_path_buf())
+        .recall("enterprise configured", RecallOptions::default())
+        .unwrap();
+    assert_eq!(found_in_custom.len(), 1);
+
+    // `--home <override>` beats saved config
+    let cap_override = Command::new(bin)
+        .args(["--home", &override_dir.path().to_string_lossy(), "++", "flag override note"])
+        .env("HOME", fake_home.path())
+        .env("XDG_CONFIG_HOME", xdg_dir.path())
+        .env_remove("BLINK_HOME")
+        .output()
+        .unwrap();
+    assert!(cap_override.status.success());
+    let found_in_override = Blink::with_home(override_dir.path().to_path_buf())
+        .recall("flag override", RecallOptions::default())
+        .unwrap();
+    assert_eq!(found_in_override.len(), 1);
+
+    // Tilde expansion works in BLINK_HOME (`~/sub-blink`)
+    let cap_tilde = Command::new(bin)
+        .args(["++", "tilde env note"])
+        .env("HOME", fake_home.path())
+        .env("XDG_CONFIG_HOME", xdg_dir.path())
+        .env("BLINK_HOME", "~/sub-blink")
+        .output()
+        .unwrap();
+    assert!(
+        cap_tilde.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cap_tilde.stderr)
+    );
+    let found_tilde = Blink::with_home(fake_home.path().join("sub-blink"))
+        .recall("tilde env", RecallOptions::default())
+        .unwrap();
+    assert_eq!(found_tilde.len(), 1);
+
+    // `blink home --reset` restores default `~/blink`
+    let reset_out = Command::new(bin)
+        .args(["home", "--reset"])
+        .env("HOME", fake_home.path())
+        .env("XDG_CONFIG_HOME", xdg_dir.path())
+        .env_remove("BLINK_HOME")
+        .output()
+        .unwrap();
+    assert!(reset_out.status.success());
+
+    let show_json = Command::new(bin)
+        .args(["home", "--json"])
+        .env("HOME", fake_home.path())
+        .env("XDG_CONFIG_HOME", xdg_dir.path())
+        .env_remove("BLINK_HOME")
+        .output()
+        .unwrap();
+    assert!(show_json.status.success());
+    let show_str = String::from_utf8_lossy(&show_json.stdout);
+    assert!(show_str.contains("\"source\": \"default\""), "{show_str}");
+}

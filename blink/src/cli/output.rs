@@ -153,7 +153,7 @@ pub fn print_help() {
          blink                  keep writing (interactive)\n  \
          blink block            write more than one line\n  \
          blink meet             capture a session\n\n\
-         Notes live in ~/blink as plain markdown. No account. No setup."
+         Notes default to ~/blink (override with `blink home <path>` or BLINK_HOME)."
     );
 }
 
@@ -173,8 +173,9 @@ pub fn print_advanced_help() {
          blink flush             drain fallback queue\n  \
          blink doctor            diagnostics\n  \
          blink reindex           rebuild search index\n  \
+         blink home [path]       show or set notes directory (--reset clears)\n  \
          blink ext <name>        run external blink-<name> binary\n  \
          blink bench             performance benchmarks\n\n\
-         flags: --version --json --explain --open --no-index --days -q"
+         flags: --home <path> --version --json --explain --open --no-index --days -q"
     );
 }
