@@ -1,4 +1,15 @@
 # Changelog
 
+## [0.5.0](https://github.com/noodlemind/blink/compare/v0.4.0...v0.5.0) (2026-12-04)
+
+
+### Features
+
+* auto-release pipeline via release-please ([#86](https://github.com/noodlemind/blink/issues/86)) ([655f385](https://github.com/noodlemind/blink/commit/655f3855cf4469b8c66b004741570149df74993d))
+* explicit thin core substrate, derived index, and first-class REPL ([#88](https://github.com/noodlemind/blink/issues/88)) ([bab522d](https://github.com/noodlemind/blink/commit/bab522d3b34d9b1e82b5af4e883cd79a3bda6707))
+* markdown-native todo checkboxes ([#85](https://github.com/noodlemind/blink/issues/85)) ([63b0262](https://github.com/noodlemind/blink/commit/63b0262f9653c35eced18c4009f4617d80cda6a3))
+
+## Changelog
+
 All notable changes to `@clype/blink` are documented here.
 This file is maintained automatically by release-please.
