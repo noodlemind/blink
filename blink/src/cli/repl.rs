@@ -1,5 +1,9 @@
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, Write};
+#[cfg(unix)]
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -11,7 +15,10 @@ use chrono::{Local, NaiveDate};
 
 use crate::adapters::checkbox::{create_checkbox_ref, hide_checkbox_ref, normalize_checkbox_capture};
 use crate::adapters::dates;
-use crate::adapters::graph::{DayView, NodeKind, NodeSummary, NodeView, UnlinkedHit};
+use crate::adapters::graph::{DayView, NodeKind, NodeView, UnlinkedHit};
+#[cfg(unix)]
+use crate::adapters::graph::NodeSummary;
+#[cfg(unix)]
 use crate::adapters::paths::AppPaths;
 use crate::adapters::session::{self, SessionContext};
 use crate::adapters::templates;
@@ -19,14 +26,17 @@ use crate::engine::{
     apply_session_line, Blink, CheckboxListOptions, RecallOptions, SessionAction,
 };
 
+use super::composer::ComposerMode;
+#[cfg(unix)]
 use super::composer::{
-    ComposerCallbacks, ComposerMode, ComposerOutcome, ComposerState, FrameRenderer, KeyEvent,
-    SearchItemKind, SearchPopupItem, TodoSuggestion, SLASH_COMMANDS,
+    ComposerCallbacks, ComposerOutcome, ComposerState, FrameRenderer, KeyEvent, SearchItemKind,
+    SearchPopupItem, TodoSuggestion, SLASH_COMMANDS,
 };
 use super::ext;
 
 const PROMPT_STR: &str = "\u{203a} ";
 const MEET_PROMPT_STR: &str = "\u{1f4dd} \u{203a} ";
+#[cfg(unix)]
 const MAX_HISTORY_LINES: usize = 500;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2479,6 +2489,7 @@ fn format_rollover_origin(d: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
+#[cfg(unix)]
 fn render_rollover_summary<W: Write>(
     writer: &mut W,
     state: &mut ReplState,
@@ -2518,6 +2529,7 @@ fn render_rollover_summary<W: Write>(
     Ok(())
 }
 
+#[cfg(any(unix, test))]
 fn has_markdown_entries(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
@@ -2973,7 +2985,6 @@ fn print_repl_matches<W: Write>(
     Ok(())
 }
 
-#[cfg(unix)]
 fn echo_submitted_command<W: Write>(
     writer: &mut W,
     line: &str,
@@ -3000,6 +3011,7 @@ fn echo_submitted_command<W: Write>(
     Ok(())
 }
 
+#[cfg(unix)]
 fn clip_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
@@ -3012,6 +3024,7 @@ fn clip_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+#[cfg(unix)]
 fn write_help_entry<W: Write>(
     writer: &mut W,
     left: &str,
