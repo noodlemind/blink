@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/noodlemind/blink/compare/v0.5.0...v0.6.0) (2026-12-04)
+
+
+### Features
+
+* add configurable blink home (--home, blink home, /home, and tilde expansion) ([#91](https://github.com/noodlemind/blink/issues/91)) ([8c92ff9](https://github.com/noodlemind/blink/commit/8c92ff9819a670346366ed2d942574e6ed7ee925))
+
 ## [0.5.0](https://github.com/noodlemind/blink/compare/v0.4.0...v0.5.0) (2026-12-04)
 
 
