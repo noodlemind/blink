@@ -113,7 +113,11 @@ fn dispatch(
         RouteAction::Capture(text) => {
             let outcome = match normalize_checkbox_capture(&text) {
                 Some(normalized) => {
-                    let checkbox = create_checkbox_ref(&normalized);
+                    let with_date = crate::adapters::dates::apply_detected_task_date(
+                        &normalized,
+                        chrono::Local::now().date_naive(),
+                    );
+                    let checkbox = create_checkbox_ref(&with_date);
                     engine.capture_raw_with_fallback(&checkbox)
                 }
                 None => engine.capture_with_fallback(&text),
@@ -160,7 +164,11 @@ fn dispatch(
         }
         RouteAction::Meet { title } => run_meet(engine, &title),
         RouteAction::Recent => {
-            let results = engine.recent(20, 7)?;
+            let results = if opts.no_index {
+                engine.recent_no_index(20, 7)?
+            } else {
+                engine.recent(20, 7)?
+            };
             print_matches(&results, opts.json, opts.verbose);
             Ok(())
         }
@@ -186,6 +194,108 @@ fn dispatch(
         }
         RouteAction::Open(query) => {
             open_top_result(engine, &query)?;
+            Ok(())
+        }
+        RouteAction::Note { title } => {
+            let note = engine.create_note(&title, "", Vec::new(), Vec::new())?;
+            print_capture(opts.quiet, opts.json, Some(&note));
+            Ok(())
+        }
+        RouteAction::Nodes { query } => {
+            let nodes = engine.list_nodes(&query, 50)?;
+            if opts.json {
+                let rows: Vec<serde_json::Value> = nodes
+                    .iter()
+                    .map(|n| {
+                        serde_json::json!({
+                            "title": n.title,
+                            "kind": match n.kind {
+                                crate::adapters::graph::NodeKind::Zettel => "zettel",
+                                crate::adapters::graph::NodeKind::Daily => "daily",
+                                crate::adapters::graph::NodeKind::Virtual => "virtual",
+                            },
+                            "zettel_id": n.zettel_id,
+                            "backlinks": n.backlink_count,
+                            "path": n.path,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else if nodes.is_empty() {
+                println!("no nodes");
+            } else {
+                for n in nodes {
+                    let badge = match n.kind {
+                        crate::adapters::graph::NodeKind::Zettel => "\u{25c6}",
+                        _ => "\u{25cb}",
+                    };
+                    println!(
+                        "{badge} [[{}]] ({} backlinks)",
+                        n.title, n.backlink_count
+                    );
+                }
+            }
+            Ok(())
+        }
+        RouteAction::Backlinks(title) => {
+            let view = engine.open_node(&title)?;
+            if opts.json {
+                let rows = serde_json::json!({
+                    "title": view.node.title,
+                    "path": view.node.path,
+                    "linked": view.linked.iter().map(|b| serde_json::json!({
+                        "docid": b.source_docid,
+                        "source": b.source_label,
+                        "line": b.source_line,
+                        "parent": b.parent_text,
+                        "text": b.line_text,
+                        "children": b.child_lines,
+                    })).collect::<Vec<_>>(),
+                    "unlinked": view.unlinked.iter().map(|u| serde_json::json!({
+                        "docid": u.docid,
+                        "source": u.source_label,
+                        "line": u.line,
+                        "text": u.line_text,
+                    })).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                println!("[[{}]]", view.node.title);
+                if let Some(body) = view.body {
+                    println!("{body}");
+                }
+                println!("Linked References ({})", view.linked.len());
+                for b in &view.linked {
+                    println!("  \u{2022} {}  {}  #{}", b.source_label, b.line_text, b.source_docid);
+                }
+                if !view.unlinked.is_empty() {
+                    println!("Unlinked References ({})", view.unlinked.len());
+                    for (i, u) in view.unlinked.iter().enumerate() {
+                        println!("  [u{}] {}  {}", i + 1, u.source_label, u.line_text);
+                    }
+                }
+            }
+            Ok(())
+        }
+        RouteAction::Promote { docid, title } => {
+            let receipt = engine.promote_block(&docid, title.as_deref())?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "title": receipt.title,
+                        "note_path": receipt.note_path,
+                        "source_path": receipt.source_path,
+                        "docid": receipt.note_docid,
+                    }))?
+                );
+            } else {
+                println!(
+                    "\u{2713} promoted \u{2192} [[{}]] ({})",
+                    receipt.title,
+                    receipt.note_path.display()
+                );
+            }
             Ok(())
         }
         RouteAction::Flush => {

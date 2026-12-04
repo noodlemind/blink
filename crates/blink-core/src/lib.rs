@@ -1,13 +1,13 @@
 //! Blink core substrate and ports.
 //!
 //! `blink-core` owns only the four kernel primitives over plain-text Markdown files:
-//! - [`CapturePort`] — append timestamped or raw entries to today's daily file
-//! - [`ReadPort`] — read entries by `docid`, line range, or full file, and list notebook files
+//! - [`CapturePort`] — append outliner blocks (`Today`, `UnderBlock`) or note prose (`Note`)
+//! - [`ReadPort`] — read entries by `docid`, line range, or full file, and list daily/note files
 //! - [`FindPort`] — literal/boolean text search and chronological listing directly over Markdown
-//! - [`MutatePort`] — atomic compare-and-swap line, entry-replace, and entry-delete operations
+//! - [`MutatePort`] — atomic CAS edits (`ReplaceLine`, `ReplaceEntry`, `DeleteEntry`) & `CreateNote`
 //!
-//! All optional subsystems (SQLite FTS5 indexing, fallback spooling, GFM checkbox semantics,
-//! meeting sessions, CLI formatting) live outside `blink-core` as adapters.
+//! All optional subsystems (SQLite FTS5 + backlink graph, checkboxes, fallback spool, sessions, CLI)
+//! live outside `blink-core` as adapters.
 
 pub mod error;
 pub mod lock;
@@ -17,13 +17,12 @@ pub mod ports;
 pub mod substrate;
 pub mod types;
 
-pub const ENTRY_DELIMITER: &str = "<!-- blink:entry -->";
-
 pub use error::CoreError;
 pub use paths::NotebookPaths;
 pub use ports::{CapturePort, DerivedIndex, FindPort, MutatePort, ReadPort};
 pub use substrate::MarkdownSubstrate;
 pub use types::{
-    CaptureMode, CaptureRecord, CaptureRequest, Entry, FindHit, FindQuery, FindScope, Mutation,
-    MutationReceipt, ReadRequest, ReadResult, ReadTarget,
+    BlockNode, CaptureMode, CaptureRecord, CaptureRequest, CaptureTarget, Entry, ExtractedLink,
+    FindHit, FindQuery, FindScope, LinkKind, Mutation, MutationReceipt, NoteFrontmatter,
+    ReadRequest, ReadResult, ReadTarget,
 };

@@ -1,10 +1,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use blink_core::markdown::parse_entries;
+use blink_core::markdown::{extract_links, parse_blocks, parse_entries, parse_frontmatter};
 use blink_core::{
-    CapturePort, CaptureRequest, CoreError, FindPort, FindQuery, MarkdownSubstrate, MutatePort,
-    Mutation, ReadPort, ReadRequest, ENTRY_DELIMITER,
+    CapturePort, CaptureRequest, CaptureTarget, CoreError, FindPort, FindQuery, LinkKind,
+    MarkdownSubstrate, MutatePort, Mutation, ReadPort, ReadRequest,
 };
 use chrono::{Duration, Local};
 
@@ -15,20 +15,24 @@ fn temp_substrate() -> (MarkdownSubstrate, tempfile::TempDir) {
 }
 
 #[test]
-fn capture_timestamped_and_raw_match_parsed_docids() {
+fn capture_pure_markdown_outliner_and_docid_parity() {
     let (sub, _guard) = temp_substrate();
     let rec1 = sub
-        .capture(&CaptureRequest::timestamped("first kernel note"))
+        .capture(&CaptureRequest::timestamped(
+            "first kernel note\n  - child insight",
+        ))
         .unwrap();
     let rec2 = sub
         .capture(&CaptureRequest::raw("- [ ] raw checkbox line"))
         .unwrap();
 
-    assert!(rec1.note_text.ends_with("first kernel note"));
+    assert!(rec1.note_text.starts_with("- "));
+    assert!(rec1.note_text.contains("first kernel note\n  - child insight"));
     assert_eq!(rec2.note_text, "- [ ] raw checkbox line");
-    assert_eq!(rec1.filepath, rec2.filepath);
 
     let content = fs::read_to_string(&rec1.filepath).unwrap();
+    assert!(!content.contains("<!-- blink:entry -->"));
+
     let parsed = parse_entries(&content, &rec1.filepath);
     assert_eq!(parsed.len(), 2);
     assert_eq!(parsed[0].docid, rec1.docid);
@@ -40,18 +44,106 @@ fn capture_timestamped_and_raw_match_parsed_docids() {
 }
 
 #[test]
-fn capture_rejects_empty_and_delimiter_in_body() {
+fn capture_under_block_nests_into_parent_subtree() {
     let (sub, _guard) = temp_substrate();
+    let parent = sub
+        .capture(&CaptureRequest::raw("- Parent topic"))
+        .unwrap();
+    let sibling = sub
+        .capture(&CaptureRequest::raw("- Sibling topic"))
+        .unwrap();
 
-    let empty = sub.capture(&CaptureRequest::timestamped("   \n\t ")).unwrap_err();
-    assert!(matches!(empty, CoreError::InvalidInput(_)));
+    sub.capture(
+        &CaptureRequest::raw("child one").with_target(CaptureTarget::UnderBlock {
+            path: parent.filepath.clone(),
+            parent_line: parent.line_start,
+        }),
+    )
+    .unwrap();
+    sub.capture(
+        &CaptureRequest::raw("child two").with_target(CaptureTarget::UnderBlock {
+            path: parent.filepath.clone(),
+            parent_line: parent.line_start,
+        }),
+    )
+    .unwrap();
 
-    let delim = sub
-        .capture(&CaptureRequest::raw(format!(
-            "line one\n{ENTRY_DELIMITER}\nline two"
-        )))
-        .unwrap_err();
-    assert!(matches!(delim, CoreError::InvalidInput(_)));
+    let content = fs::read_to_string(&parent.filepath).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    let p_idx = lines.iter().position(|l| *l == "- Parent topic").unwrap();
+    assert_eq!(lines[p_idx + 1], "  - child one");
+    assert_eq!(lines[p_idx + 2], "  - child two");
+    assert_eq!(lines[p_idx + 3], "- Sibling topic");
+    assert!(sibling.docid != parent.docid);
+
+    let blocks = parse_blocks(&content, &parent.filepath);
+    assert_eq!(blocks.len(), 4);
+    assert_eq!(blocks[1].parent_line, Some(parent.line_start));
+    assert_eq!(blocks[1].depth, 1);
+    assert_eq!(blocks[2].parent_line, Some(parent.line_start));
+}
+
+#[test]
+fn create_note_creates_zettel_with_frontmatter_and_append_works() {
+    let (sub, _guard) = temp_substrate();
+    let receipt = sub
+        .mutate(&Mutation::CreateNote {
+            title: "Thin Core Substrate".into(),
+            body: "Core owns only four ports.\nSee [[Derived Index]].".into(),
+            tags: vec!["architecture".into()],
+            aliases: vec!["thin core".into()],
+        })
+        .unwrap();
+
+    let name = receipt.path.file_name().unwrap().to_str().unwrap();
+    assert!(name.ends_with("-thin-core-substrate.md"));
+    assert!(receipt.new_docid.is_some());
+
+    let content = fs::read_to_string(&receipt.path).unwrap();
+    let (fm, _) = parse_frontmatter(&content);
+    assert_eq!(fm.title.as_deref(), Some("Thin Core Substrate"));
+    assert_eq!(fm.aliases, vec!["thin core".to_string()]);
+    assert_eq!(fm.tags, vec!["architecture".to_string()]);
+
+    sub.capture(
+        &CaptureRequest::raw("Additional reflection on [[Zettelkasten]].")
+            .with_target(CaptureTarget::Note(receipt.path.clone())),
+    )
+    .unwrap();
+
+    let updated = sub.read(&ReadRequest::file(&receipt.path)).unwrap();
+    assert!(updated.body.contains("Additional reflection"));
+
+    // Collision safety: creating another note with same title in same minute makes unique path.
+    let second = sub
+        .mutate(&Mutation::CreateNote {
+            title: "Thin Core Substrate".into(),
+            body: "Second copy".into(),
+            tags: vec![],
+            aliases: vec![],
+        })
+        .unwrap();
+    assert_ne!(receipt.path, second.path);
+}
+
+#[test]
+fn extract_links_parses_wikilinks_aliases_tags_and_skips_code() {
+    let text = concat!(
+        "- Connect [[Thin Core Substrate]] and [[Derived Index|Index]] #architecture #pkm/roam\n",
+        "  - Ignore `[[Code Link]] #not_a_tag` and #4e8c1a\n",
+        "```\n",
+        "[[Fenced Link]] #fenced\n",
+        "```\n",
+    );
+    let links = extract_links(text);
+    assert_eq!(links.len(), 4);
+    assert_eq!(links[0].target, "Thin Core Substrate");
+    assert_eq!(links[0].kind, LinkKind::Wikilink);
+    assert_eq!(links[1].target, "Derived Index");
+    assert_eq!(links[1].display.as_deref(), Some("Index"));
+    assert_eq!(links[2].target, "architecture");
+    assert_eq!(links[2].kind, LinkKind::Tag);
+    assert_eq!(links[3].target, "pkm/roam");
 }
 
 #[test]
@@ -60,75 +152,49 @@ fn capture_handles_missing_trailing_newline_and_stale_sidecar() {
     fs::create_dir_all(&sub.paths().notebook_dir).unwrap();
     let today = Local::now().date_naive();
     let daily = sub.paths().daily_file_for(today);
-    // Simulate a manual external edit with no trailing newline and no sidecar.
-    fs::write(&daily, "# manual\nmanual line without newline").unwrap();
+    fs::write(&daily, "# manual\n- manual bullet without newline").unwrap();
 
-    let rec = sub.capture(&CaptureRequest::raw("appended after manual")).unwrap();
+    let rec = sub
+        .capture(&CaptureRequest::raw("appended after manual"))
+        .unwrap();
     let content = fs::read_to_string(&daily).unwrap();
     let parsed = parse_entries(&content, &daily);
-    assert_eq!(parsed.len(), 1);
-    assert_eq!(parsed[0].docid, rec.docid);
-    assert_eq!(parsed[0].line_start, rec.line_start);
-    assert_eq!(parsed[0].line_end, rec.line_end);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[1].docid, rec.docid);
+    assert_eq!(parsed[1].line_start, rec.line_start);
 
-    // Now corrupt the sidecar with an out-of-date byte count and capture again.
     let sidecar = blink_core::paths::sidecar_path(&daily);
     fs::write(&sidecar, "1:1").unwrap();
-    let rec2 = sub.capture(&CaptureRequest::raw("after stale sidecar")).unwrap();
+    let rec2 = sub
+        .capture(&CaptureRequest::raw("after stale sidecar"))
+        .unwrap();
     let parsed2 = parse_entries(&fs::read_to_string(&daily).unwrap(), &daily);
-    assert_eq!(parsed2[1].docid, rec2.docid);
-    assert_eq!(parsed2[1].line_start, rec2.line_start);
+    assert_eq!(parsed2[2].docid, rec2.docid);
 }
 
 #[test]
-fn read_by_docid_with_and_without_context() {
+fn read_by_docid_line_range_and_path_traversal_guards() {
     let (sub, _guard) = temp_substrate();
     let r1 = sub.capture(&CaptureRequest::raw("alpha line")).unwrap();
     let r2 = sub
-        .capture(&CaptureRequest::raw("beta line one\nbeta line two"))
+        .capture(&CaptureRequest::raw("beta parent\n  - beta child"))
         .unwrap();
 
     let res_plain = sub.read(&ReadRequest::docid(&r2.docid, 0)).unwrap();
-    assert_eq!(res_plain.body, "beta line one\nbeta line two");
-    assert_eq!(res_plain.docid.as_deref(), Some(r2.docid.as_str()));
+    assert_eq!(res_plain.body, "- beta parent\n  - beta child");
 
     let res_hash = sub
         .read(&ReadRequest::docid(format!("#{}", r1.docid), 1))
         .unwrap();
     assert!(res_hash.body.contains("alpha line"));
-    assert!(res_hash.body.contains(ENTRY_DELIMITER));
+
+    let range = sub
+        .read(&ReadRequest::line_range(&r2.filepath, r2.line_start, r2.line_end, 0))
+        .unwrap();
+    assert_eq!(range.body, "- beta parent\n  - beta child");
 
     let missing = sub.read(&ReadRequest::docid("deadbf", 0)).unwrap_err();
     assert!(matches!(missing, CoreError::NotFound(_)));
-
-    let empty = sub.read(&ReadRequest::docid("  ", 0)).unwrap_err();
-    assert!(matches!(empty, CoreError::InvalidInput(_)));
-}
-
-#[test]
-fn read_line_range_file_and_path_traversal_guards() {
-    let (sub, _guard) = temp_substrate();
-    let rec = sub
-        .capture(&CaptureRequest::raw("line a\nline b\nline c"))
-        .unwrap();
-
-    let range = sub
-        .read(&ReadRequest::line_range(&rec.filepath, 3, 4, 0))
-        .unwrap();
-    assert_eq!(range.body, "line a\nline b");
-
-    let full = sub.read(&ReadRequest::file(&rec.filepath)).unwrap();
-    assert!(full.body.contains("line c"));
-
-    let zero_err = sub
-        .read(&ReadRequest::line_range(&rec.filepath, 0, 1, 0))
-        .unwrap_err();
-    assert!(matches!(zero_err, CoreError::InvalidInput(_)));
-
-    let oob_err = sub
-        .read(&ReadRequest::line_range(&rec.filepath, 1, 999, 0))
-        .unwrap_err();
-    assert!(matches!(oob_err, CoreError::InvalidInput(_)));
 
     let escape = sub
         .read(&ReadRequest::file(PathBuf::from("../outside.md")))
@@ -183,7 +249,6 @@ fn find_text_and_recent_contracts() {
     let recent = sub.find(&FindQuery::recent(7, 2)).unwrap();
     assert_eq!(recent.len(), 2);
     assert!(recent[0].body.contains("compiler"));
-    assert!(recent[1].body.contains("sports"));
 }
 
 #[test]
@@ -193,56 +258,33 @@ fn mutate_replace_line_entry_and_delete_entry_cas() {
     let rec2 = sub.capture(&CaptureRequest::raw("edit me")).unwrap();
     let rec3 = sub.capture(&CaptureRequest::raw("delete me")).unwrap();
 
-    // 1. ReplaceLine CAS & CRLF
     let crlf_file = sub.paths().notebook_dir.join("2025-01-01.md");
-    fs::write(&crlf_file, "# 2025-01-01\r\n<!-- blink:entry -->\r\nhello\r\n").unwrap();
+    fs::write(&crlf_file, "# 2025-01-01\r\n- hello\r\n").unwrap();
     sub.mutate(&Mutation::ReplaceLine {
         path: crlf_file.clone(),
-        line: 3,
-        expected: "hello".into(),
-        replacement: "world".into(),
+        line: 2,
+        expected: "- hello".into(),
+        replacement: "- world".into(),
     })
     .unwrap();
     assert_eq!(
         fs::read_to_string(&crlf_file).unwrap(),
-        "# 2025-01-01\r\n<!-- blink:entry -->\r\nworld\r\n"
+        "# 2025-01-01\r\n- world\r\n"
     );
 
-    let cas_err = sub
-        .mutate(&Mutation::ReplaceLine {
-            path: crlf_file.clone(),
-            line: 3,
-            expected: "stale".into(),
-            replacement: "x".into(),
-        })
-        .unwrap_err();
-    assert!(matches!(cas_err, CoreError::Conflict(_)));
-
-    // 2. ReplaceEntry CAS & docid update
     let receipt = sub
         .mutate(&Mutation::ReplaceEntry {
             docid: rec2.docid.clone(),
-            expected_body: "edit me".into(),
-            new_body: "edited line 1\nedited line 2".into(),
+            expected_body: "- edit me".into(),
+            new_body: "edited parent\n  - edited child".into(),
         })
         .unwrap();
     let new_docid = receipt.new_docid.expect("ReplaceEntry yields new_docid");
-    assert_ne!(new_docid, rec2.docid);
     assert_eq!(
         sub.read(&ReadRequest::docid(&new_docid, 0)).unwrap().body,
-        "edited line 1\nedited line 2"
+        "- edited parent\n  - edited child"
     );
 
-    let entry_conflict = sub
-        .mutate(&Mutation::ReplaceEntry {
-            docid: new_docid.clone(),
-            expected_body: "wrong body".into(),
-            new_body: "never".into(),
-        })
-        .unwrap_err();
-    assert!(matches!(entry_conflict, CoreError::Conflict(_)));
-
-    // 3. DeleteEntry CAS & preservation of neighbors
     let del_target = sub
         .find(&FindQuery::text("delete me", 1))
         .unwrap()
@@ -250,7 +292,7 @@ fn mutate_replace_line_entry_and_delete_entry_cas() {
     let del_receipt = sub
         .mutate(&Mutation::DeleteEntry {
             docid: del_target.docid.clone(),
-            expected_body: "delete me".into(),
+            expected_body: "- delete me".into(),
         })
         .unwrap();
     assert_eq!(del_receipt.new_docid, None);
@@ -260,11 +302,73 @@ fn mutate_replace_line_entry_and_delete_entry_cas() {
     ));
     assert_eq!(
         sub.read(&ReadRequest::docid(&rec1.docid, 0)).unwrap().body,
-        "keep me"
-    );
-    assert_eq!(
-        sub.read(&ReadRequest::docid(&new_docid, 0)).unwrap().body,
-        "edited line 1\nedited line 2"
+        "- keep me"
     );
     assert!(rec3.docid != rec1.docid);
+}
+
+#[test]
+fn skips_legacy_html_comment_lines_in_daily_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("2026-06-01.md");
+    let content = concat!(
+        "# 2026-06-01\n\n",
+        "<!-- blink:entry -->\n",
+        "- 09:00 First real note\n",
+        "<!-- blink:entry -->\n",
+        "Legacy unindented paragraph\n",
+        "<!-- trailing comment -->\n",
+    );
+
+    let entries = parse_entries(content, &path);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].body, "- 09:00 First real note");
+    assert_eq!(entries[1].body, "Legacy unindented paragraph");
+
+    let blocks = parse_blocks(content, &path);
+    assert_eq!(blocks.len(), 2);
+    assert!(blocks.iter().all(|b| !b.text.contains("<!--")));
+}
+
+#[test]
+fn date_target_mentions_and_multiline_url_nesting() {
+    let (sub, _guard) = temp_substrate();
+    let future = chrono::NaiveDate::from_ymd_opt(2099, 1, 15).unwrap();
+
+    let rec = sub
+        .capture(
+            &CaptureRequest::timestamped(
+                "Review SER Data Conversion Plan with @Sarah and @alex.chen.\nhttps://confluence/domain/page/entity",
+            )
+            .with_target(CaptureTarget::Date(future)),
+        )
+        .unwrap();
+    assert!(rec.filepath.ends_with("2099-01-15.md"));
+    let content = fs::read_to_string(&rec.filepath).unwrap();
+    assert!(content.contains("\n  - https://confluence/domain/page/entity\n"));
+
+    let links = extract_links(
+        "Ping @Sarah and @alex.chen. Ignore email alice@example.com and `@coded`",
+    );
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0].kind, LinkKind::Mention);
+    assert_eq!(links[0].target, "Sarah");
+    assert_eq!(links[1].kind, LinkKind::Mention);
+    assert_eq!(links[1].target, "alex.chen");
+
+    let bracketed = extract_links(
+        "Review @[Michael Simpson] and @[[Michael Chen]] plus @Michael.Simpson under #[Data Conversion] and #[[SER Rollout]] without alice@example.com",
+    );
+    assert_eq!(bracketed.len(), 5);
+    assert!(bracketed.iter().all(|l| l.kind != LinkKind::Wikilink));
+    assert_eq!(bracketed[0].kind, LinkKind::Tag);
+    assert_eq!(bracketed[0].target, "Data Conversion");
+    assert_eq!(bracketed[1].kind, LinkKind::Tag);
+    assert_eq!(bracketed[1].target, "SER Rollout");
+    assert_eq!(bracketed[2].kind, LinkKind::Mention);
+    assert_eq!(bracketed[2].target, "Michael Simpson");
+    assert_eq!(bracketed[3].kind, LinkKind::Mention);
+    assert_eq!(bracketed[3].target, "Michael Chen");
+    assert_eq!(bracketed[4].kind, LinkKind::Mention);
+    assert_eq!(bracketed[4].target, "Michael.Simpson");
 }

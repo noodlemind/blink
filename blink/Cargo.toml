@@ -25,3 +25,6 @@ sha2 = "0.10"
 # Used by both the editor-capture flow (src/cli/block.rs) and tests, so it is a
 # normal dependency and is automatically available to the test target too.
 tempfile = "=3.14.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

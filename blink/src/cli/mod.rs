@@ -1,5 +1,6 @@
 pub mod app;
 pub mod block;
+pub mod composer;
 pub mod doctor;
 pub mod ext;
 pub mod io;

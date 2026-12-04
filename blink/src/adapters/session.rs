@@ -6,7 +6,7 @@ use blink_core::{CapturePort, CaptureRequest};
 use chrono::Local;
 
 use crate::adapters::checkbox::{
-    create_checkbox_ref, ensure_checkbox_ref, normalize_checkbox_capture,
+    create_checkbox_ref, ensure_checkbox_ref, hide_checkbox_ref, normalize_checkbox_capture,
 };
 
 use super::paths::AppPaths;
@@ -61,6 +61,7 @@ pub enum SessionAction {
     Continue,
     End,
     Cancel,
+    Updated(String),
     Message(String),
     Unknown(String),
 }
@@ -93,38 +94,57 @@ pub fn apply_session_line(ctx: &mut SessionContext, line: &str) -> SessionAction
             SessionAction::Cancel
         }
         "/todo" => {
-            if !rest.is_empty() {
+            let trimmed_rest = rest.trim();
+            if !trimmed_rest.is_empty() {
                 ctx.buffer
-                    .push(create_checkbox_ref(&format!("- [ ] {rest}")));
+                    .push(create_checkbox_ref(&format!("- [ ] {trimmed_rest}")));
+                SessionAction::Continue
             } else if let Some(last) = ctx.buffer.last_mut() {
                 *last = if normalize_checkbox_capture(last).is_some() {
                     ensure_checkbox_ref(last)
                 } else {
                     create_checkbox_ref(&format!("- [ ] {last}"))
                 };
+                SessionAction::Updated(format!("  \u{21b3} {}", hide_checkbox_ref(last)))
+            } else {
+                SessionAction::Message("usage: /todo <task> (or add a line first)".into())
             }
-            SessionAction::Continue
         }
-        "/tag" if !rest.is_empty()
-            && rest
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '-') =>
-        {
-            if let Some(last) = ctx.buffer.last_mut() {
-                last.push_str(&format!(" #{rest}"));
+        "/tag" => {
+            let tag = rest.trim().trim_start_matches('#');
+            let valid = !tag.is_empty()
+                && tag
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '/');
+            if !valid {
+                return SessionAction::Message("usage: /tag <name>".into());
             }
-            SessionAction::Continue
+            if let Some(last) = ctx.buffer.last_mut() {
+                last.push_str(&format!(" #{tag}"));
+                SessionAction::Updated(format!("  \u{21b3} {}", hide_checkbox_ref(last)))
+            } else {
+                SessionAction::Message("no previous line to tag yet".into())
+            }
         }
         "/link" => {
-            if let Some(target) = rest.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
-                if let Some(last) = ctx.buffer.last_mut() {
-                    last.push_str(&format!(" [[{target}]]"));
-                }
+            let target = rest
+                .trim()
+                .strip_prefix("[[")
+                .and_then(|s| s.strip_suffix("]]"))
+                .unwrap_or(rest)
+                .trim();
+            if target.is_empty() {
+                return SessionAction::Message("usage: /link <page> (or [[page]])".into());
             }
-            SessionAction::Continue
+            if let Some(last) = ctx.buffer.last_mut() {
+                last.push_str(&format!(" [[{target}]]"));
+                SessionAction::Updated(format!("  \u{21b3} {}", hide_checkbox_ref(last)))
+            } else {
+                SessionAction::Message("no previous line to link yet".into())
+            }
         }
         "/help" => SessionAction::Message(
-            "commands: /end /cancel /todo /tag <name> /link [[target]] /help".into(),
+            "commands: /end /cancel /todo [text] /tag <name> /link <page> /help".into(),
         ),
         other => SessionAction::Unknown(format!("unknown command · {other}")),
     }
@@ -133,15 +153,18 @@ pub fn apply_session_line(ctx: &mut SessionContext, line: &str) -> SessionAction
 pub fn save_session(capturer: &dyn CapturePort, ctx: &SessionContext) -> io::Result<()> {
     let start_str = ctx.start.format("%H:%M").to_string();
     let end_str = Local::now().format("%H:%M").to_string();
-    let header = format!("### 📝 {} ({start_str}-{end_str})", ctx.title);
-    let body = ctx.buffer.join("\n");
-    let text = if body.is_empty() {
-        header
-    } else {
-        format!("{header}\n{body}")
-    };
+    let header = format!("- \u{1f4dd} {} ({start_str}-{end_str})", ctx.title);
+    let mut lines = vec![header];
+    for item in &ctx.buffer {
+        let trimmed = item.trim_start();
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+            lines.push(format!("  {trimmed}"));
+        } else {
+            lines.push(format!("  - {trimmed}"));
+        }
+    }
     capturer
-        .capture(&CaptureRequest::raw(text))
+        .capture(&CaptureRequest::raw(lines.join("\n")))
         .map_err(|err| io::Error::other(err.to_string()))?;
     Ok(())
 }
@@ -214,8 +237,45 @@ mod tests {
         let checkbox = ctx.buffer[0].clone();
         assert_eq!(
             apply_session_line(&mut ctx, "/todo"),
-            SessionAction::Continue
+            SessionAction::Updated("  \u{21b3} - [ ] review PR".into())
         );
         assert_eq!(ctx.buffer[0], checkbox);
+    }
+
+    #[test]
+    fn session_link_and_tag_accept_bare_or_decorated_inputs_and_give_feedback() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_home(dir.path().to_path_buf());
+        let mut ctx = SessionContext::new(&paths, "sync".into()).unwrap();
+
+        assert_eq!(
+            apply_session_line(&mut ctx, "/link"),
+            SessionAction::Message("usage: /link <page> (or [[page]])".into())
+        );
+        assert_eq!(
+            apply_session_line(&mut ctx, "/tag"),
+            SessionAction::Message("usage: /tag <name>".into())
+        );
+
+        assert_eq!(
+            apply_session_line(&mut ctx, "Discussed architecture"),
+            SessionAction::Continue
+        );
+        assert_eq!(
+            apply_session_line(&mut ctx, "/link Hello World"),
+            SessionAction::Updated("  \u{21b3} Discussed architecture [[Hello World]]".into())
+        );
+        assert_eq!(
+            apply_session_line(&mut ctx, "/link [[Second Node]]"),
+            SessionAction::Updated(
+                "  \u{21b3} Discussed architecture [[Hello World]] [[Second Node]]".into()
+            )
+        );
+        assert_eq!(
+            apply_session_line(&mut ctx, "/tag #sync"),
+            SessionAction::Updated(
+                "  \u{21b3} Discussed architecture [[Hello World]] [[Second Node]] #sync".into()
+            )
+        );
     }
 }

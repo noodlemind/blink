@@ -2,18 +2,25 @@
 
 pub mod types;
 
+use std::collections::HashSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-#[cfg(not(feature = "sqlite-index"))]
-use blink_core::{FindPort, FindQuery};
+use blink_core::markdown::{
+    normalize_node_key, parse_entries, parse_frontmatter, strip_bullet_prefix, unwrap_node_target,
+};
 use blink_core::{
-    CapturePort, CaptureRecord, CaptureRequest, CoreError, FindHit, MarkdownSubstrate, MutatePort,
-    Mutation, MutationReceipt, ReadPort, ReadRequest,
+    CapturePort, CaptureRecord, CaptureRequest, CaptureTarget, CoreError, FindHit, FindPort,
+    FindQuery, MarkdownSubstrate, MutatePort, Mutation, MutationReceipt, ReadPort, ReadRequest,
 };
 
 use crate::adapters::checkbox::{self, hide_checkbox_ref};
+use crate::adapters::dates;
 use crate::adapters::fallback::{enqueue_fallback, enqueue_fallback_raw, flush_fallback};
+use crate::adapters::graph::{
+    self, BacklinkHit, DayView, NodeKind, NodeSummary, NodeView, PromoteReceipt, SavedLink,
+    UnlinkedHit,
+};
 use crate::adapters::maintenance;
 use crate::adapters::paths::AppPaths;
 use crate::adapters::ripgrep;
@@ -24,7 +31,7 @@ pub use crate::adapters::session::{apply_session_line, SessionAction};
 pub use types::*;
 
 /// Blink application facade coordinating the core Markdown substrate,
-/// adapters (fallback, checkboxes, sessions, ripgrep), and optional derived SQLite index.
+/// adapters (checkboxes, fallback, graph/Zettels, sessions, ripgrep), and optional derived SQLite index.
 #[derive(Debug, Clone)]
 pub struct Blink {
     paths: AppPaths,
@@ -63,19 +70,100 @@ impl Blink {
     }
 
     pub fn capture(&self, text: &str) -> io::Result<NoteRef> {
+        let expanded = dates::expand_natural_date_links(text, chrono::Local::now().date_naive());
         let rec = self
             .substrate
-            .capture(&CaptureRequest::timestamped(text))
+            .capture(&CaptureRequest::timestamped(expanded))
             .map_err(core_to_io_error)?;
         Ok(map_capture_record(rec))
     }
 
     pub fn capture_raw(&self, text: &str) -> io::Result<NoteRef> {
+        let expanded = dates::expand_natural_date_links(text, chrono::Local::now().date_naive());
         let rec = self
             .substrate
-            .capture(&CaptureRequest::raw(text))
+            .capture(&CaptureRequest::raw(expanded))
             .map_err(core_to_io_error)?;
         Ok(map_capture_record(rec))
+    }
+
+    pub fn capture_for_date(&self, date: chrono::NaiveDate, text: &str) -> io::Result<NoteRef> {
+        let today = chrono::Local::now().date_naive();
+        let expanded = dates::expand_natural_date_links(text, today);
+        let req = if date == today {
+            CaptureRequest::timestamped(expanded)
+        } else {
+            CaptureRequest::raw(expanded)
+        }
+        .with_target(CaptureTarget::Date(date));
+        let rec = self.substrate.capture(&req).map_err(core_to_io_error)?;
+        self.refresh_paths(std::slice::from_ref(&rec.filepath));
+        Ok(map_capture_record(rec))
+    }
+
+    pub fn capture_raw_for_date(
+        &self,
+        date: chrono::NaiveDate,
+        text: &str,
+    ) -> io::Result<NoteRef> {
+        let expanded = dates::expand_natural_date_links(text, chrono::Local::now().date_naive());
+        let rec = self
+            .substrate
+            .capture(&CaptureRequest::raw(expanded).with_target(CaptureTarget::Date(date)))
+            .map_err(core_to_io_error)?;
+        self.refresh_paths(std::slice::from_ref(&rec.filepath));
+        Ok(map_capture_record(rec))
+    }
+
+    pub fn capture_under(&self, path: &Path, parent_line: u32, text: &str) -> io::Result<NoteRef> {
+        let expanded = dates::expand_natural_date_links(text, chrono::Local::now().date_naive());
+        let rec = self
+            .substrate
+            .capture(
+                &CaptureRequest::raw(expanded).with_target(CaptureTarget::UnderBlock {
+                    path: path.to_path_buf(),
+                    parent_line,
+                }),
+            )
+            .map_err(core_to_io_error)?;
+        self.refresh_paths(std::slice::from_ref(&rec.filepath));
+        Ok(map_capture_record(rec))
+    }
+
+    pub fn capture_to_note(&self, path: &Path, text: &str) -> io::Result<NoteRef> {
+        let expanded = dates::expand_natural_date_links(text, chrono::Local::now().date_naive());
+        let rec = self
+            .substrate
+            .capture(
+                &CaptureRequest::raw(expanded).with_target(CaptureTarget::Note(path.to_path_buf())),
+            )
+            .map_err(core_to_io_error)?;
+        self.refresh_paths(std::slice::from_ref(&rec.filepath));
+        Ok(map_capture_record(rec))
+    }
+
+    pub fn create_note(
+        &self,
+        title: &str,
+        body: &str,
+        tags: Vec<String>,
+        aliases: Vec<String>,
+    ) -> Result<NoteRef, CoreError> {
+        let receipt = self.mutate(&Mutation::CreateNote {
+            title: title.to_string(),
+            body: body.to_string(),
+            tags,
+            aliases,
+        })?;
+        Ok(NoteRef {
+            id: receipt.new_docid.clone().unwrap_or_default(),
+            docid: receipt.new_docid.unwrap_or_default(),
+            timestamp: chrono::Local::now().to_rfc3339(),
+            filepath: receipt.path,
+            line_start: receipt.line_start,
+            line_end: receipt.line_end,
+            note_text: title.to_string(),
+        })
     }
 
     pub fn capture_body(&self, body: &str) -> io::Result<Option<NoteRef>> {
@@ -118,6 +206,34 @@ impl Blink {
             return ripgrep::search(&self.paths.active_notebook, &self.substrate, query, opts.limit);
         }
 
+        if let Some(node_key) = is_single_tag_query(query).or_else(|| is_single_mention_query(query))
+        {
+            let linked = if let Some(node) = self.resolve_node(node_key)? {
+                self.linked_references_for(&node.title, &node.aliases)?
+            } else {
+                let matching = self.list_nodes(node_key, 10)?;
+                if matching.is_empty() {
+                    self.linked_references_for(node_key, &[])?
+                } else {
+                    let mut collected = Vec::new();
+                    let mut seen = HashSet::new();
+                    for node in matching {
+                        for hit in self.linked_references_for(&node.title, &node.aliases)? {
+                            if seen.insert((hit.source_path.clone(), hit.source_line)) {
+                                collected.push(hit);
+                            }
+                        }
+                    }
+                    collected
+                }
+            };
+            return Ok(linked
+                .into_iter()
+                .take(opts.limit as usize)
+                .map(|hit| backlink_to_search_result(hit, opts.explain))
+                .collect());
+        }
+
         #[cfg(feature = "sqlite-index")]
         {
             let hits = self.index.search(&self.substrate, query, opts.limit)?;
@@ -152,11 +268,17 @@ impl Blink {
 
         #[cfg(not(feature = "sqlite-index"))]
         {
-            let hits = self
-                .substrate
-                .find(&FindQuery::recent(days, limit))?;
-            Ok(hits.into_iter().map(|h| hit_to_result(h, false)).collect())
+            self.recent_no_index(limit, days)
         }
+    }
+
+    pub fn recent_no_index(
+        &self,
+        limit: u32,
+        days: u32,
+    ) -> Result<Vec<SearchResult>, Box<dyn std::error::Error>> {
+        let hits = self.substrate.find(&FindQuery::recent(days, limit))?;
+        Ok(hits.into_iter().map(|h| hit_to_result(h, false)).collect())
     }
 
     pub fn get(
@@ -176,21 +298,201 @@ impl Blink {
 
         let res = self.substrate.read(&ReadRequest::docid(docid, context))?;
         Ok(GetResult {
-            docid: res.docid.unwrap_or_else(|| docid.trim_start_matches('#').to_string()),
+            docid: res
+                .docid
+                .unwrap_or_else(|| docid.trim_start_matches('#').to_string()),
             body: res.body,
         })
     }
 
+    pub fn list_nodes(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<NodeSummary>, Box<dyn std::error::Error>> {
+        #[cfg(feature = "sqlite-index")]
+        {
+            let nodes = self.index.list_nodes(&self.substrate, query, limit)?;
+            Ok(nodes.into_iter().map(Into::into).collect())
+        }
+        #[cfg(not(feature = "sqlite-index"))]
+        {
+            Ok(graph::list_nodes_markdown(&self.substrate, query, limit)?)
+        }
+    }
+
+    pub fn resolve_node(
+        &self,
+        target: &str,
+    ) -> Result<Option<NodeSummary>, Box<dyn std::error::Error>> {
+        let clean = unwrap_node_target(target);
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        #[cfg(feature = "sqlite-index")]
+        {
+            Ok(self.index.resolve_node(&self.substrate, clean)?.map(Into::into))
+        }
+        #[cfg(not(feature = "sqlite-index"))]
+        {
+            Ok(graph::resolve_node_markdown(&self.substrate, clean)?)
+        }
+    }
+
+    fn linked_references_for(
+        &self,
+        title: &str,
+        aliases: &[String],
+    ) -> Result<Vec<BacklinkHit>, Box<dyn std::error::Error>> {
+        #[cfg(feature = "sqlite-index")]
+        {
+            Ok(self
+                .index
+                .linked_references(&self.substrate, title, aliases)?
+                .into_iter()
+                .map(Into::into)
+                .collect())
+        }
+        #[cfg(not(feature = "sqlite-index"))]
+        {
+            Ok(graph::linked_references_markdown(
+                &self.substrate,
+                title,
+                aliases,
+            )?)
+        }
+    }
+
+    pub fn open_node(&self, target: &str) -> Result<NodeView, Box<dyn std::error::Error>> {
+        let clean = unwrap_node_target(target);
+        if clean.is_empty() {
+            return Err("node name cannot be empty".into());
+        }
+
+        let resolved = self.resolve_node(clean)?;
+
+        let node = resolved.unwrap_or_else(|| NodeSummary {
+            norm_key: normalize_node_key(clean),
+            zettel_id: None,
+            title: clean.to_string(),
+            kind: NodeKind::Virtual,
+            path: None,
+            aliases: Vec::new(),
+            backlink_count: 0,
+        });
+
+        let body = if let Some(path) = &node.path {
+            let raw = self.substrate.read(&ReadRequest::file(path))?.body;
+            let (_, body_start) = parse_frontmatter(&raw);
+            let lines: Vec<&str> = raw.lines().collect();
+            Some(lines[body_start..].join("\n").trim().to_string())
+        } else {
+            None
+        };
+
+        let linked = self.linked_references_for(&node.title, &node.aliases)?;
+
+        #[cfg(feature = "sqlite-index")]
+        let unlinked: Vec<UnlinkedHit> = self
+            .index
+            .unlinked_references(
+                &self.substrate,
+                &node.title,
+                &node.aliases,
+                node.path.as_deref(),
+                5,
+            )?
+            .into_iter()
+            .map(Into::into)
+            .collect();
+
+        #[cfg(not(feature = "sqlite-index"))]
+        let unlinked: Vec<UnlinkedHit> = graph::unlinked_references_markdown(
+            &self.substrate,
+            &node.title,
+            &node.aliases,
+            node.path.as_deref(),
+            5,
+        )?;
+
+        Ok(NodeView {
+            node,
+            body,
+            linked,
+            unlinked,
+        })
+    }
+
+    pub fn open_day(&self, date: chrono::NaiveDate) -> Result<DayView, Box<dyn std::error::Error>> {
+        let date_str = date.format("%Y-%m-%d").to_string();
+        let path = self.substrate.paths().daily_file_for(date);
+        let entries = if path.exists() {
+            let raw = self.substrate.read(&ReadRequest::file(&path))?.body;
+            parse_entries(&raw, &path)
+                .into_iter()
+                .map(|e| {
+                    let first = e.body.lines().next().unwrap_or(&e.title);
+                    SearchResult {
+                        display: clean_display_line(first),
+                        docid: e.docid,
+                        path: e.path.to_string_lossy().to_string(),
+                        line_start: e.line_start,
+                        line_end: e.line_end,
+                        score: 0.0,
+                        body: e.body,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let scheduled = self
+            .linked_references_for(&date_str, &[])?
+            .into_iter()
+            .filter(|hit| hit.source_path != path)
+            .collect();
+
+        Ok(DayView {
+            date,
+            date_str,
+            path,
+            entries,
+            scheduled,
+        })
+    }
+
+    pub fn list_links(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<SavedLink>, Box<dyn std::error::Error>> {
+        Ok(graph::list_saved_links(&self.substrate, query, limit)?)
+    }
+
+    pub fn link_unlinked(
+        &self,
+        hit: &UnlinkedHit,
+        canonical_title: &str,
+    ) -> Result<PathBuf, CoreError> {
+        let path = graph::link_unlinked_reference(&self.substrate, &self.substrate, hit, canonical_title)?;
+        self.refresh_paths(std::slice::from_ref(&path));
+        Ok(path)
+    }
+
+    pub fn promote_block(
+        &self,
+        docid: &str,
+        title_override: Option<&str>,
+    ) -> Result<PromoteReceipt, CoreError> {
+        let receipt = graph::promote_block(&self.substrate, &self.substrate, docid, title_override)?;
+        self.refresh_paths(&[receipt.note_path.clone(), receipt.source_path.clone()]);
+        Ok(receipt)
+    }
+
     pub fn mutate(&self, mutation: &Mutation) -> Result<MutationReceipt, CoreError> {
         let receipt = self.substrate.mutate(mutation)?;
-        #[cfg(feature = "sqlite-index")]
-        if blink_core::DerivedIndex::is_available(&self.index) {
-            let _ = blink_core::DerivedIndex::refresh_file(
-                &self.index,
-                &self.substrate,
-                &receipt.path,
-            );
-        }
+        self.refresh_paths(std::slice::from_ref(&receipt.path));
         Ok(receipt)
     }
 
@@ -242,12 +544,16 @@ impl Blink {
         Ok(items)
     }
 
-    pub fn complete_checkbox(&self, ref_or_text: &str) -> Result<(), CompleteError> {
-        let (path, migrated) =
+    pub fn complete_checkbox_item(&self, ref_or_text: &str) -> Result<CheckboxItem, CompleteError> {
+        let (item, migrated) =
             checkbox::complete(&self.substrate, &self.substrate, ref_or_text)?;
         self.refresh_paths(&migrated);
-        self.refresh_paths(&[path]);
-        Ok(())
+        self.refresh_paths(std::slice::from_ref(&item.path));
+        Ok(item)
+    }
+
+    pub fn complete_checkbox(&self, ref_or_text: &str) -> Result<(), CompleteError> {
+        self.complete_checkbox_item(ref_or_text).map(|_| ())
     }
 
     fn refresh_paths(&self, paths: &[PathBuf]) {
@@ -280,8 +586,79 @@ fn map_capture_record(rec: CaptureRecord) -> NoteRef {
     }
 }
 
+/// Return `Some(tag)` if `query` is a standalone `#tag`, `#[Multi Word]`, or `#[[Multi Word]]` query.
+pub fn is_single_tag_query(query: &str) -> Option<&str> {
+    is_single_sigil_query(
+        query,
+        '#',
+        |b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/'),
+        '/',
+    )
+}
+
+/// Return `Some(name)` if `query` is a standalone `@mention`, `@[First Last]`, or `@[[First Last]]` query.
+pub fn is_single_mention_query(query: &str) -> Option<&str> {
+    is_single_sigil_query(
+        query,
+        '@',
+        |b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'),
+        '.',
+    )
+}
+
+fn is_single_sigil_query(
+    query: &str,
+    sigil: char,
+    allowed_byte: fn(u8) -> bool,
+    trim_trailing: char,
+) -> Option<&str> {
+    let trimmed = query.trim();
+    let rest = trimmed.strip_prefix(sigil)?;
+    if let Some(inner) = rest.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+        let clean = inner.trim();
+        if clean.is_empty() || clean.contains("]]") || clean.contains('\n') {
+            return None;
+        }
+        return Some(clean);
+    }
+    if let Some(inner) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let clean = inner.trim();
+        if clean.is_empty()
+            || clean.contains('[')
+            || clean.contains(']')
+            || clean.contains('\n')
+        {
+            return None;
+        }
+        return Some(clean);
+    }
+    let name = rest.trim_end_matches(trim_trailing);
+    let first = name.as_bytes().first().copied()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !name.bytes().all(allowed_byte) {
+        return None;
+    }
+    Some(name)
+}
+
+fn clean_display_line(line: &str) -> String {
+    let hidden = hide_checkbox_ref(line);
+    let trimmed = hidden.trim_start();
+    if trimmed.starts_with("- [ ] ")
+        || trimmed.starts_with("- [x] ")
+        || trimmed.starts_with("- [X] ")
+    {
+        trimmed.to_string()
+    } else {
+        strip_bullet_prefix(trimmed).unwrap_or(trimmed).to_string()
+    }
+}
+
 fn hit_to_result(hit: FindHit, explain: bool) -> SearchResult {
-    let first_line = hide_checkbox_ref(hit.body.lines().next().unwrap_or(&hit.title));
+    let raw_first = hit.body.lines().next().unwrap_or(&hit.title);
+    let first_line = clean_display_line(raw_first);
     let display = if explain {
         format!("#{} {:.2} {}", hit.docid, hit.score.abs(), first_line)
     } else {
@@ -295,6 +672,24 @@ fn hit_to_result(hit: FindHit, explain: bool) -> SearchResult {
         line_end: hit.line_end,
         score: hit.score,
         body: hit.body,
+    }
+}
+
+fn backlink_to_search_result(hit: BacklinkHit, explain: bool) -> SearchResult {
+    let first_line = clean_display_line(&hit.line_text);
+    let display = if explain {
+        format!("#{} 1.00 {}", hit.source_docid, first_line)
+    } else {
+        first_line
+    };
+    SearchResult {
+        display,
+        docid: hit.source_docid,
+        path: hit.source_path.to_string_lossy().to_string(),
+        line_start: hit.source_line,
+        line_end: hit.source_line,
+        score: -1.0,
+        body: hit.line_text,
     }
 }
 

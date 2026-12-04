@@ -13,8 +13,12 @@ pub fn run_add(
     if trimmed.is_empty() {
         return Err("task text cannot be empty".into());
     }
+    let with_date = crate::adapters::dates::apply_detected_task_date(
+        trimmed,
+        chrono::Local::now().date_naive(),
+    );
     let checkbox =
-        normalize_checkbox_capture(trimmed).unwrap_or_else(|| format!("- [ ] {trimmed}"));
+        normalize_checkbox_capture(&with_date).unwrap_or_else(|| format!("- [ ] {with_date}"));
     let checkbox = create_checkbox_ref(&checkbox);
     match engine.capture_raw_with_fallback(&checkbox) {
         CaptureOutcome::Saved(note) => {

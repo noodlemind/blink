@@ -20,8 +20,18 @@ impl NotebookPaths {
         self.notebook_dir.join(".blink.lock")
     }
 
+    pub fn notes_dir(&self) -> PathBuf {
+        self.notebook_dir.join("notes")
+    }
+
     pub fn daily_file_for(&self, date: NaiveDate) -> PathBuf {
         self.notebook_dir.join(format!("{}.md", date.format("%Y-%m-%d")))
+    }
+
+    pub fn is_note_file(&self, path: &Path) -> bool {
+        let norm_path = normalize_lexical(path);
+        let norm_notes = normalize_lexical(&self.notes_dir());
+        norm_path.starts_with(&norm_notes) && norm_path != norm_notes
     }
 
     /// Validate that `path` resides strictly inside `self.notebook_dir` (lexical + existing canonical check).

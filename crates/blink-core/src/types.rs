@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-/// Parsed entry from a Markdown daily file.
+/// Parsed entry from a Markdown daily outliner file or permanent Zettel note.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub docid: String,
@@ -12,13 +12,63 @@ pub struct Entry {
     pub created_at: String,
 }
 
-/// How captured text is formatted before appending to today's Markdown file.
+/// A single bullet/block node in a Markdown file, preserving parent-child indentation hierarchy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockNode {
+    pub line: u32,
+    pub parent_line: Option<u32>,
+    pub depth: u32,
+    pub text: String,
+    pub docid: String,
+}
+
+/// Kind of link extracted from Markdown text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    Wikilink,
+    Tag,
+    Mention,
+}
+
+/// A `[[wikilink]]` or `#tag` reference extracted from Markdown text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedLink {
+    pub target: String,
+    pub display: Option<String>,
+    pub kind: LinkKind,
+}
+
+/// Parsed YAML frontmatter metadata from a permanent Zettel note (`notes/*.md`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NoteFrontmatter {
+    pub id: Option<String>,
+    pub title: Option<String>,
+    pub created: Option<String>,
+    pub aliases: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+/// How captured text is formatted before appending to Markdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureMode {
-    /// Prefix the note with `HH:MM `.
+    /// Prefix the root line with `HH:MM ` (local clock).
     Timestamped,
-    /// Write the normalized text verbatim (used for checkboxes, sessions, and pre-formatted blocks).
+    /// Write normalized text verbatim (still ensures bullet formatting in daily outliner files).
     Raw,
+}
+
+/// Where [`crate::ports::CapturePort::capture`] writes the captured text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CaptureTarget {
+    /// Append a top-level bullet block to today's `YYYY-MM-DD.md`.
+    #[default]
+    Today,
+    /// Append a top-level bullet block to a specific daily note (`YYYY-MM-DD.md`).
+    Date(chrono::NaiveDate),
+    /// Append a nested child bullet underneath `parent_line` in `path`.
+    UnderBlock { path: PathBuf, parent_line: u32 },
+    /// Append to a specific Markdown file (such as a permanent Zettel in `notes/`).
+    Note(PathBuf),
 }
 
 /// Input to [`crate::ports::CapturePort::capture`].
@@ -26,6 +76,7 @@ pub enum CaptureMode {
 pub struct CaptureRequest {
     pub text: String,
     pub mode: CaptureMode,
+    pub target: CaptureTarget,
 }
 
 impl CaptureRequest {
@@ -33,6 +84,7 @@ impl CaptureRequest {
         Self {
             text: text.into(),
             mode: CaptureMode::Timestamped,
+            target: CaptureTarget::Today,
         }
     }
 
@@ -40,7 +92,13 @@ impl CaptureRequest {
         Self {
             text: text.into(),
             mode: CaptureMode::Raw,
+            target: CaptureTarget::Today,
         }
+    }
+
+    pub fn with_target(mut self, target: CaptureTarget) -> Self {
+        self.target = target;
+        self
     }
 }
 
@@ -177,10 +235,17 @@ pub enum Mutation {
         expected_body: String,
         new_body: String,
     },
-    /// Delete an entry addressed by `docid` (including its delimiter) if its body still equals `expected_body`.
+    /// Delete an entry addressed by `docid` if its body still equals `expected_body`.
     DeleteEntry {
         docid: String,
         expected_body: String,
+    },
+    /// Create a permanent Zettel note in `notes/YYYYMMDDHHMM-<slug>.md` with YAML frontmatter.
+    CreateNote {
+        title: String,
+        body: String,
+        tags: Vec<String>,
+        aliases: Vec<String>,
     },
 }
 

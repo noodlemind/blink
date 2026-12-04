@@ -166,6 +166,10 @@ pub fn print_advanced_help() {
          blink todo done <text|#ref> cross out an item\n  \
          blink get #id           fetch entry by docid\n  \
          blink open <query>      open top match in $EDITOR\n  \
+         blink note <title>      create permanent zettel note\n  \
+         blink nodes [query]     list zettels & linked nodes\n  \
+         blink backlinks <title> show linked & unlinked references\n  \
+         blink promote #id       distill daily block into zettel\n  \
          blink flush             drain fallback queue\n  \
          blink doctor            diagnostics\n  \
          blink reindex           rebuild search index\n  \

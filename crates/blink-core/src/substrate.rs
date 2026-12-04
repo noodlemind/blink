@@ -1,26 +1,26 @@
 use std::cmp::Ordering;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::Local;
 
 use crate::error::CoreError;
 use crate::markdown::{
-    compute_docid, file_date, file_within_days, parse_entries, read_line_count_and_len,
-    write_line_count_and_len,
+    compute_docid, file_date, file_within_days, is_bullet_line, leading_spaces, parse_entries,
+    read_line_count_and_len, slugify, strip_bullet_prefix, write_line_count_and_len,
 };
 use crate::paths::NotebookPaths;
 use crate::ports::{CapturePort, FindPort, MutatePort, ReadPort};
 use crate::types::{
-    CaptureMode, CaptureRecord, CaptureRequest, Entry, FindHit, FindQuery, FindScope, Mutation,
-    MutationReceipt, ReadRequest, ReadResult, ReadTarget,
+    CaptureMode, CaptureRecord, CaptureRequest, CaptureTarget, Entry, FindHit, FindQuery,
+    FindScope, Mutation, MutationReceipt, ReadRequest, ReadResult, ReadTarget,
 };
-use crate::ENTRY_DELIMITER;
 
 /// Markdown-backed implementation of the four Blink kernel primitives.
 ///
-/// All state lives in plain-text `.md` files inside `paths.notebook_dir`.
+/// Daily notes live at `<notebook_dir>/YYYY-MM-DD.md` as pure outliner bullet trees,
+/// and permanent Zettels live at `<notebook_dir>/notes/YYYYMMDDHHMM-<slug>.md`.
 /// No SQLite or derived index is ever required or opened here.
 #[derive(Debug, Clone)]
 pub struct MarkdownSubstrate {
@@ -69,6 +69,69 @@ impl MarkdownSubstrate {
             Err(err) => Err(CoreError::Io(err)),
         }
     }
+
+    fn append_to_daily_file(
+        &self,
+        date: chrono::NaiveDate,
+        trimmed: &str,
+        mode: CaptureMode,
+        hhmm: &str,
+        timestamp: &str,
+    ) -> Result<CaptureRecord, CoreError> {
+        let note_text = format_daily_block(trimmed, mode, hhmm);
+        let filepath = self.paths.daily_file_for(date);
+        let lock_path = self.paths.lock_file();
+
+        with_notebook_lock(&lock_path, || -> Result<CaptureRecord, CoreError> {
+            let (existing_lines, mut byte_len, sidecar_matched) = if filepath.exists() {
+                read_line_count_and_len(&filepath)?
+            } else {
+                let header = format!("# {}\n\n", date.format("%Y-%m-%d"));
+                fs::write(&filepath, header.as_bytes())?;
+                (2, header.len() as u64, true)
+            };
+
+            let mut needs_leading_newline = false;
+            if !sidecar_matched && byte_len > 0 {
+                let mut f = fs::File::open(&filepath)?;
+                f.seek(SeekFrom::End(-1))?;
+                let mut last = [0u8; 1];
+                f.read_exact(&mut last)?;
+                if last[0] != b'\n' {
+                    needs_leading_newline = true;
+                }
+            }
+
+            let payload = if needs_leading_newline {
+                format!("\n{note_text}\n")
+            } else {
+                format!("{note_text}\n")
+            };
+
+            let line_start = existing_lines + 1;
+            let body_lines = note_text.lines().count().max(1) as u32;
+            let line_end = existing_lines + body_lines;
+
+            let mut file = OpenOptions::new().create(true).append(true).open(&filepath)?;
+            file.write_all(payload.as_bytes())?;
+
+            byte_len += payload.len() as u64;
+            let _ = write_line_count_and_len(&filepath, byte_len, line_end);
+
+            let docid = compute_docid(&filepath, line_start, &note_text);
+            let id = format!("{}-{}", timestamp.replace([':', '.'], ""), line_start);
+
+            Ok(CaptureRecord {
+                id,
+                docid,
+                timestamp: timestamp.to_string(),
+                filepath,
+                line_start,
+                line_end,
+                note_text,
+            })
+        })
+    }
 }
 
 impl CapturePort for MarkdownSubstrate {
@@ -80,75 +143,157 @@ impl CapturePort for MarkdownSubstrate {
                 "capture text cannot be empty".into(),
             ));
         }
-        if trimmed.lines().any(|line| line.trim() == ENTRY_DELIMITER) {
-            return Err(CoreError::InvalidInput(format!(
-                "capture text cannot contain delimiter line `{ENTRY_DELIMITER}`"
-            )));
-        }
 
         let now = Local::now();
-        let note_text = match req.mode {
-            CaptureMode::Timestamped => format!("{} {}", now.format("%H:%M"), trimmed),
-            CaptureMode::Raw => trimmed.to_string(),
-        };
         let timestamp = now.to_rfc3339();
-        let today = now.date_naive();
-        let filepath = self.paths.daily_file_for(today);
         let lock_path = self.paths.lock_file();
 
-        let record = with_notebook_lock(&lock_path, || -> Result<CaptureRecord, CoreError> {
-            let (existing_lines, mut byte_len, sidecar_matched) = if filepath.exists() {
-                read_line_count_and_len(&filepath)?
-            } else {
-                let header = format!("# {}\n", today.format("%Y-%m-%d"));
-                fs::write(&filepath, header.as_bytes())?;
-                (1, header.len() as u64, true)
-            };
-
-            let mut needs_leading_newline = false;
-            if !sidecar_matched && byte_len > 0 {
-                let mut f = fs::File::open(&filepath)?;
-                use std::io::{Read, Seek, SeekFrom};
-                f.seek(SeekFrom::End(-1))?;
-                let mut last = [0u8; 1];
-                f.read_exact(&mut last)?;
-                if last[0] != b'\n' {
-                    needs_leading_newline = true;
+        match &req.target {
+            CaptureTarget::Today => self.append_to_daily_file(
+                now.date_naive(),
+                trimmed,
+                req.mode,
+                &now.format("%H:%M").to_string(),
+                &timestamp,
+            ),
+            CaptureTarget::Date(target_date) => self.append_to_daily_file(
+                *target_date,
+                trimmed,
+                req.mode,
+                &now.format("%H:%M").to_string(),
+                &timestamp,
+            ),
+            CaptureTarget::UnderBlock { path, parent_line } => {
+                let validated = self.paths.validate_notebook_path(path)?;
+                if *parent_line == 0 {
+                    return Err(CoreError::InvalidInput(
+                        "parent_line must be 1-based".into(),
+                    ));
                 }
+                let hhmm = now.format("%H:%M").to_string();
+
+                with_notebook_lock(&lock_path, || -> Result<CaptureRecord, CoreError> {
+                    let (content, existing_lines) = self.read_file_lines(&validated)?;
+                    let parent_idx = (*parent_line as usize) - 1;
+                    if parent_idx >= existing_lines.len() {
+                        return Err(CoreError::InvalidInput(format!(
+                            "parent_line {parent_line} out of range (file has {} lines)",
+                            existing_lines.len()
+                        )));
+                    }
+
+                    let parent_indent = leading_spaces(&existing_lines[parent_idx]);
+                    let child_indent = " ".repeat(parent_indent + 2);
+
+                    let mut insert_idx = parent_idx + 1;
+                    while insert_idx < existing_lines.len() {
+                        let line = &existing_lines[insert_idx];
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        if leading_spaces(line) > parent_indent {
+                            insert_idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    let child_lines = format_nested_block(trimmed, req.mode, &hhmm, &child_indent);
+                    let line_start = (insert_idx + 1) as u32;
+                    let line_end = line_start + (child_lines.len() as u32) - 1;
+                    let note_text = child_lines.join("\n");
+
+                    let newline = if content.contains("\r\n") { "\r\n" } else { "\n" };
+                    let mut updated = Vec::with_capacity(existing_lines.len() + child_lines.len());
+                    updated.extend(existing_lines[..insert_idx].iter().cloned());
+                    updated.extend(child_lines.iter().cloned());
+                    updated.extend(existing_lines[insert_idx..].iter().cloned());
+
+                    let mut out = updated.join(newline);
+                    out.push_str(newline);
+                    atomic_write_file(&validated, out.as_bytes())?;
+                    let _ =
+                        write_line_count_and_len(&validated, out.len() as u64, updated.len() as u32);
+
+                    let docid = compute_docid(&validated, line_start, &note_text);
+                    let id = format!("{}-{}", timestamp.replace([':', '.'], ""), line_start);
+
+                    Ok(CaptureRecord {
+                        id,
+                        docid,
+                        timestamp,
+                        filepath: validated,
+                        line_start,
+                        line_end,
+                        note_text,
+                    })
+                })
             }
+            CaptureTarget::Note(path) => {
+                let validated = self.paths.validate_notebook_path(path)?;
+                let note_text = match req.mode {
+                    CaptureMode::Timestamped => {
+                        let first_prefix = format!("{} ", now.format("%H:%M"));
+                        let mut lines = trimmed.lines();
+                        let first = lines.next().unwrap_or("");
+                        let mut out = format!("{first_prefix}{first}");
+                        for rest in lines {
+                            out.push('\n');
+                            out.push_str(rest);
+                        }
+                        out
+                    }
+                    CaptureMode::Raw => trimmed.to_string(),
+                };
 
-            let entry_body = if needs_leading_newline {
-                format!("\n{ENTRY_DELIMITER}\n{note_text}\n")
-            } else {
-                format!("{ENTRY_DELIMITER}\n{note_text}\n")
-            };
+                with_notebook_lock(&lock_path, || -> Result<CaptureRecord, CoreError> {
+                    if !validated.exists() {
+                        return Err(CoreError::NotFound(format!(
+                            "note not found: {}",
+                            validated.display()
+                        )));
+                    }
+                    let content = fs::read_to_string(&validated)?;
+                    let existing_lines = content.lines().count() as u32;
+                    let needs_leading_newline = !content.is_empty() && !content.ends_with('\n');
+                    let needs_spacer = !content.trim_end().is_empty();
+                    let payload = match (needs_leading_newline, needs_spacer) {
+                        (true, true) => format!("\n\n{note_text}\n"),
+                        (true, false) => format!("\n{note_text}\n"),
+                        (false, true) => format!("\n{note_text}\n"),
+                        (false, false) => format!("{note_text}\n"),
+                    };
 
-            let line_start = existing_lines + 1;
-            let body_lines = note_text.lines().count().max(1) as u32;
-            // `line_start` is the ENTRY_DELIMITER line, followed by `body_lines` lines.
-            let line_end = line_start + body_lines;
+                    let mut file = OpenOptions::new().append(true).open(&validated)?;
+                    file.write_all(payload.as_bytes())?;
 
-            let mut file = OpenOptions::new().create(true).append(true).open(&filepath)?;
-            file.write_all(entry_body.as_bytes())?;
+                    let new_content = fs::read_to_string(&validated)?;
+                    let entries = parse_entries(&new_content, &validated);
+                    let (line_start, line_end, docid) = entries
+                        .first()
+                        .map(|e| (e.line_start, e.line_end, e.docid.clone()))
+                        .unwrap_or_else(|| {
+                            let ls = existing_lines + 1;
+                            (ls, ls, compute_docid(&validated, ls, &note_text))
+                        });
+                    let _ = write_line_count_and_len(
+                        &validated,
+                        new_content.len() as u64,
+                        new_content.lines().count() as u32,
+                    );
 
-            byte_len += entry_body.len() as u64;
-            write_line_count_and_len(&filepath, byte_len, line_end)?;
-
-            let docid = compute_docid(&filepath, line_start, &note_text);
-            let id = format!("{}-{}", timestamp.replace([':', '.'], ""), line_start);
-
-            Ok(CaptureRecord {
-                id,
-                docid,
-                timestamp,
-                filepath: filepath.clone(),
-                line_start,
-                line_end,
-                note_text,
-            })
-        })?;
-
-        Ok(record)
+                    Ok(CaptureRecord {
+                        id: format!("{}-{}", timestamp.replace([':', '.'], ""), line_start),
+                        docid,
+                        timestamp,
+                        filepath: validated,
+                        line_start,
+                        line_end,
+                        note_text,
+                    })
+                })
+            }
+        }
     }
 }
 
@@ -233,7 +378,7 @@ impl ReadPort for MarkdownSubstrate {
             return Ok(Vec::new());
         }
 
-        let mut files: Vec<PathBuf> = fs::read_dir(dir)?
+        let mut root_files: Vec<PathBuf> = fs::read_dir(dir)?
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "md"))
@@ -243,14 +388,27 @@ impl ReadPort for MarkdownSubstrate {
             })
             .collect();
 
-        files.sort_by(|a, b| match (file_date(a), file_date(b)) {
+        root_files.sort_by(|a, b| match (file_date(a), file_date(b)) {
             (Some(da), Some(db)) => db.cmp(&da),
             (Some(_), None) => Ordering::Less,
             (None, Some(_)) => Ordering::Greater,
             (None, None) => a.cmp(b),
         });
 
-        Ok(files)
+        if days.is_none() {
+            let notes_dir = self.paths.notes_dir();
+            if notes_dir.exists() {
+                let mut note_files: Vec<PathBuf> = fs::read_dir(notes_dir)?
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "md"))
+                    .collect();
+                note_files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+                root_files.extend(note_files);
+            }
+        }
+
+        Ok(root_files)
     }
 }
 
@@ -274,7 +432,7 @@ impl FindPort for MarkdownSubstrate {
                     let content = fs::read_to_string(&file)?;
                     let entries = parse_entries(&content, &file);
                     for entry in entries.into_iter().rev() {
-                        if let Some(score) = matcher.score(&entry.body) {
+                        if let Some(score) = matcher.score(&entry.title, &entry.body) {
                             hits.push(FindHit {
                                 docid: entry.docid,
                                 title: entry.title,
@@ -376,7 +534,8 @@ impl MutatePort for MarkdownSubstrate {
                         out.push_str(newline);
                     }
                     atomic_write_file(&validated, out.as_bytes())?;
-                    let _ = write_line_count_and_len(&validated, out.len() as u64, lines.len() as u32);
+                    let _ =
+                        write_line_count_and_len(&validated, out.len() as u64, lines.len() as u32);
                     receipt_opt = Some(MutationReceipt {
                         path: validated.clone(),
                         line_start: *line,
@@ -384,8 +543,7 @@ impl MutatePort for MarkdownSubstrate {
                         new_docid: None,
                     });
                     Ok(())
-                })
-                .map_err(map_lock_or_core_error)?;
+                })?;
                 Ok(receipt_opt.expect("receipt populated on Ok"))
             }
             Mutation::ReplaceEntry {
@@ -399,11 +557,6 @@ impl MutatePort for MarkdownSubstrate {
                     return Err(CoreError::InvalidInput(
                         "new_body cannot be empty".into(),
                     ));
-                }
-                if trimmed_new.lines().any(|l| l.trim() == ENTRY_DELIMITER) {
-                    return Err(CoreError::InvalidInput(format!(
-                        "new_body cannot contain `{ENTRY_DELIMITER}`"
-                    )));
                 }
 
                 let target = self
@@ -427,16 +580,22 @@ impl MutatePort for MarkdownSubstrate {
                         ));
                     }
 
+                    let replacement_text = if self.paths.is_note_file(&target.path) {
+                        trimmed_new.to_string()
+                    } else {
+                        format_daily_replacement(trimmed_new)
+                    };
+
                     let newline = if content.contains("\r\n") { "\r\n" } else { "\n" };
                     let had_trailing_newline = content.ends_with('\n');
                     let lines: Vec<&str> = content.lines().collect();
                     let start_idx = (current.line_start as usize) - 1;
                     let end_idx = current.line_end as usize;
 
-                    let new_body_lines: Vec<&str> = trimmed_new.lines().collect();
-                    let mut updated: Vec<&str> = Vec::with_capacity(lines.len() + new_body_lines.len());
+                    let new_body_lines: Vec<&str> = replacement_text.lines().collect();
+                    let mut updated: Vec<&str> =
+                        Vec::with_capacity(lines.len() + new_body_lines.len());
                     updated.extend_from_slice(&lines[..start_idx]);
-                    updated.push(ENTRY_DELIMITER);
                     updated.extend_from_slice(&new_body_lines);
                     updated.extend_from_slice(&lines[end_idx..]);
 
@@ -448,8 +607,10 @@ impl MutatePort for MarkdownSubstrate {
                     let _ =
                         write_line_count_and_len(&target.path, out.len() as u64, updated.len() as u32);
 
-                    let new_line_end = current.line_start + (new_body_lines.len() as u32);
-                    let new_docid = compute_docid(&target.path, current.line_start, trimmed_new);
+                    let new_line_end =
+                        current.line_start + (new_body_lines.len().saturating_sub(1) as u32);
+                    let new_docid =
+                        compute_docid(&target.path, current.line_start, &replacement_text);
 
                     receipt_opt = Some(MutationReceipt {
                         path: target.path.clone(),
@@ -458,8 +619,7 @@ impl MutatePort for MarkdownSubstrate {
                         new_docid: Some(new_docid),
                     });
                     Ok(())
-                })
-                .map_err(map_lock_or_core_error)?;
+                })?;
                 Ok(receipt_opt.expect("receipt populated on Ok"))
             }
             Mutation::DeleteEntry {
@@ -512,25 +672,227 @@ impl MutatePort for MarkdownSubstrate {
                         new_docid: None,
                     });
                     Ok(())
-                })
-                .map_err(map_lock_or_core_error)?;
+                })?;
+                Ok(receipt_opt.expect("receipt populated on Ok"))
+            }
+            Mutation::CreateNote {
+                title,
+                body,
+                tags,
+                aliases,
+            } => {
+                let clean_title = title.trim();
+                if clean_title.is_empty() {
+                    return Err(CoreError::InvalidInput("note title cannot be empty".into()));
+                }
+
+                let now = Local::now();
+                let base_id = now.format("%Y%m%d%H%M").to_string();
+                let slug = slugify(clean_title);
+                let created = now.to_rfc3339();
+                let notes_dir = self.paths.notes_dir();
+                let lock_path = self.paths.lock_file();
+
+                let mut receipt_opt = None;
+                with_notebook_lock(&lock_path, || -> Result<(), CoreError> {
+                    fs::create_dir_all(&notes_dir)?;
+                    let (zettel_id, note_path) = unique_note_path(&notes_dir, &base_id, &slug);
+
+                    let mut content = String::new();
+                    content.push_str("---\n");
+                    content.push_str(&format!("id: {zettel_id}\n"));
+                    content.push_str(&format!("title: {}\n", yaml_scalar(clean_title)));
+                    content.push_str(&format!("created: {created}\n"));
+                    if !aliases.is_empty() {
+                        let list: Vec<String> = aliases.iter().map(|a| yaml_scalar(a)).collect();
+                        content.push_str(&format!("aliases: [{}]\n", list.join(", ")));
+                    }
+                    if !tags.is_empty() {
+                        let list: Vec<String> = tags
+                            .iter()
+                            .map(|t| yaml_scalar(t.trim_start_matches('#')))
+                            .collect();
+                        content.push_str(&format!("tags: [{}]\n", list.join(", ")));
+                    }
+                    content.push_str("---\n\n");
+                    content.push_str(&format!("# {clean_title}\n"));
+                    let trimmed_body = body.replace("\r\n", "\n");
+                    let trimmed_body = trimmed_body.trim();
+                    if !trimmed_body.is_empty() {
+                        content.push('\n');
+                        content.push_str(trimmed_body);
+                        content.push('\n');
+                    }
+
+                    write_new_file_atomic(&note_path, content.as_bytes())?;
+                    let _ = write_line_count_and_len(
+                        &note_path,
+                        content.len() as u64,
+                        content.lines().count() as u32,
+                    );
+
+                    let parsed = parse_entries(&content, &note_path);
+                    let entry = parsed.into_iter().next();
+                    let (line_start, line_end, docid) = match entry {
+                        Some(e) => (e.line_start, e.line_end, Some(e.docid)),
+                        None => (1, 1, None),
+                    };
+
+                    receipt_opt = Some(MutationReceipt {
+                        path: note_path,
+                        line_start,
+                        line_end,
+                        new_docid: docid,
+                    });
+                    Ok(())
+                })?;
                 Ok(receipt_opt.expect("receipt populated on Ok"))
             }
         }
     }
 }
 
-// Lock helper preserving CoreError variants (Conflict/NotFound/InvalidInput).
+fn format_daily_block(trimmed: &str, mode: CaptureMode, hhmm: &str) -> String {
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let first = lines[0];
+    match mode {
+        CaptureMode::Timestamped => {
+            let clean_first = strip_bullet_prefix(first.trim_start()).unwrap_or(first);
+            let mut out = format!("- {hhmm} {clean_first}");
+            for line in &lines[1..] {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                out.push('\n');
+                let spaces = leading_spaces(line);
+                if spaces >= 2 {
+                    out.push_str(line);
+                } else if spaces == 1 && is_bullet_line(line) {
+                    out.push(' ');
+                    out.push_str(line);
+                } else if is_bullet_line(line) {
+                    out.push_str("  ");
+                    out.push_str(line);
+                } else {
+                    out.push_str("  - ");
+                    out.push_str(line.trim_start());
+                }
+            }
+            out
+        }
+        CaptureMode::Raw => {
+            let mut out = if is_bullet_line(first) || first.trim_start().starts_with('#') {
+                first.to_string()
+            } else {
+                format!("- {first}")
+            };
+            for line in &lines[1..] {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                out.push('\n');
+                let spaces = leading_spaces(line);
+                if spaces >= 2 {
+                    out.push_str(line);
+                } else if is_bullet_line(line) {
+                    out.push_str("  ");
+                    out.push_str(line.trim_start());
+                } else {
+                    out.push_str("  - ");
+                    out.push_str(line.trim_start());
+                }
+            }
+            out
+        }
+    }
+}
+
+fn format_daily_replacement(trimmed: &str) -> String {
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let first = lines[0];
+    let mut out = if is_bullet_line(first) || first.trim_start().starts_with('#') {
+        first.to_string()
+    } else {
+        format!("- {first}")
+    };
+    for line in &lines[1..] {
+        out.push('\n');
+        if leading_spaces(line) >= 2 || is_bullet_line(line) {
+            out.push_str(line);
+        } else {
+            out.push_str("  ");
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn format_nested_block(
+    trimmed: &str,
+    mode: CaptureMode,
+    hhmm: &str,
+    child_indent: &str,
+) -> Vec<String> {
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let first_raw = strip_bullet_prefix(lines[0].trim_start()).unwrap_or(lines[0].trim_start());
+    let first_line = match mode {
+        CaptureMode::Timestamped => format!("{child_indent}- {hhmm} {first_raw}"),
+        CaptureMode::Raw => format!("{child_indent}- {first_raw}"),
+    };
+    let mut out = vec![first_line];
+    for line in &lines[1..] {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let extra = leading_spaces(line);
+        if extra >= 2 {
+            out.push(format!("{child_indent}{line}"));
+        } else {
+            out.push(format!("{child_indent}  {}", line.trim_start()));
+        }
+    }
+    out
+}
+
+fn unique_note_path(notes_dir: &Path, base_id: &str, slug: &str) -> (String, PathBuf) {
+    let candidate = notes_dir.join(format!("{base_id}-{slug}.md"));
+    if !candidate.exists() {
+        return (base_id.to_string(), candidate);
+    }
+    for n in 2..1000u32 {
+        let id_n = format!("{base_id}-{n}");
+        let p = notes_dir.join(format!("{id_n}-{slug}.md"));
+        if !p.exists() {
+            return (id_n, p);
+        }
+    }
+    let millis = Local::now().timestamp_millis();
+    let id_m = format!("{base_id}-{millis}");
+    let p = notes_dir.join(format!("{id_m}-{slug}.md"));
+    (id_m, p)
+}
+
+fn yaml_scalar(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.contains(':')
+        || trimmed.contains('#')
+        || trimmed.contains('[')
+        || trimmed.contains(']')
+        || trimmed.contains('"')
+    {
+        let escaped = trimmed.replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn with_notebook_lock<F, T>(lock_path: &Path, f: F) -> Result<T, CoreError>
 where
     F: FnOnce() -> Result<T, CoreError>,
 {
     let _guard = crate::lock::FileLock::acquire(lock_path)?;
     f()
-}
-
-fn map_lock_or_core_error(err: CoreError) -> CoreError {
-    err
 }
 
 fn atomic_write_file(filepath: &Path, bytes: &[u8]) -> Result<(), CoreError> {
@@ -541,6 +903,17 @@ fn atomic_write_file(filepath: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(bytes)?;
     tmp.as_file().set_permissions(permissions)?;
+    tmp.as_file_mut().sync_all()?;
+    tmp.persist(filepath).map_err(|e| CoreError::Io(e.error))?;
+    Ok(())
+}
+
+fn write_new_file_atomic(filepath: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let parent = filepath
+        .parent()
+        .ok_or_else(|| CoreError::InvalidInput("file has no parent directory".into()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
     tmp.as_file_mut().sync_all()?;
     tmp.persist(filepath).map_err(|e| CoreError::Io(e.error))?;
     Ok(())
@@ -584,11 +957,13 @@ impl TextMatcher {
         Self::Phrase(query.to_lowercase())
     }
 
-    fn score(&self, body: &str) -> Option<f64> {
-        let lower = body.to_lowercase();
+    fn score(&self, title: &str, body: &str) -> Option<f64> {
+        let lower_title = title.to_lowercase();
+        let lower_body = body.to_lowercase();
+        let hay = format!("{lower_title}\n{lower_body}");
         match self {
             Self::Or(terms) => {
-                let matched = terms.iter().filter(|t| lower.contains(t.as_str())).count();
+                let matched = terms.iter().filter(|t| hay.contains(t.as_str())).count();
                 if matched > 0 {
                     Some(-(matched as f64))
                 } else {
@@ -596,17 +971,17 @@ impl TextMatcher {
                 }
             }
             Self::AndNot { required, excluded } => {
-                if excluded.iter().any(|t| lower.contains(t.as_str())) {
+                if excluded.iter().any(|t| hay.contains(t.as_str())) {
                     return None;
                 }
-                if required.iter().all(|t| lower.contains(t.as_str())) {
+                if required.iter().all(|t| hay.contains(t.as_str())) {
                     Some(-(required.len().max(1) as f64))
                 } else {
                     None
                 }
             }
             Self::Phrase(phrase) => {
-                if lower.contains(phrase.as_str()) {
+                if hay.contains(phrase.as_str()) {
                     Some(-1.0)
                 } else {
                     None

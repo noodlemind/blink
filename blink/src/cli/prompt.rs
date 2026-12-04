@@ -37,6 +37,10 @@ pub fn run_meet(engine: &Blink, title: &str) -> Result<(), Box<dyn std::error::E
                 eprintln!("cancelled");
                 break;
             }
+            SessionAction::Updated(msg) => {
+                ctx.persist_recovery()?;
+                eprintln!("{msg}");
+            }
             SessionAction::Message(msg) => eprintln!("{msg}"),
             SessionAction::Unknown(msg) => eprintln!("{msg}"),
         }

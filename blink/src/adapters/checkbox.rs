@@ -130,23 +130,41 @@ pub fn ensure_checkbox_ref(line: &str) -> String {
 /// Assign a fresh identity to a newly captured task, discarding a copied ID.
 pub fn create_checkbox_ref(line: &str) -> String {
     let without_ref = hide_checkbox_ref(line);
-    format!(
+    let mut parts = without_ref.splitn(2, '\n');
+    let first = parts.next().unwrap_or("");
+    let rest = parts.next();
+    let first_with_ref = format!(
         "{} {}{}",
-        without_ref.trim_end(),
+        first.trim_end(),
         PERSISTED_REF_PREFIX,
         new_ref_id(line)
-    )
+    );
+    match rest {
+        Some(tail) if !tail.is_empty() => format!("{first_with_ref}\n{tail}"),
+        _ => first_with_ref,
+    }
 }
 
 /// Remove Blink's embedded task identity from human-facing search output.
 /// The marker remains in the Markdown file and indexed body.
 pub fn hide_checkbox_ref(line: &str) -> String {
-    let trimmed = line.trim_end();
-    let Some((_, _, Some(ref_id))) = parse_checkbox_line_with_ref(trimmed) else {
-        return line.to_string();
+    let mut parts = line.splitn(2, '\n');
+    let first = parts.next().unwrap_or("");
+    let rest = parts.next();
+    let trimmed_first = first.trim_end();
+    let cleaned_first = if let Some((_, _, Some(ref_id))) = parse_checkbox_line_with_ref(trimmed_first) {
+        let suffix = format!(" {PERSISTED_REF_PREFIX}{ref_id}");
+        trimmed_first
+            .strip_suffix(&suffix)
+            .unwrap_or(trimmed_first)
+            .to_string()
+    } else {
+        first.to_string()
     };
-    let suffix = format!(" {PERSISTED_REF_PREFIX}{ref_id}");
-    trimmed.strip_suffix(&suffix).unwrap_or(trimmed).to_string()
+    match rest {
+        Some(tail) => format!("{cleaned_first}\n{tail}"),
+        None => cleaned_first,
+    }
 }
 
 fn new_ref_id(seed: &str) -> String {
@@ -184,23 +202,44 @@ pub fn compute_ref_id(path: &Path, line: u32) -> String {
     hex.chars().take(6).collect()
 }
 
-/// Normalize ambient capture text (`[ ] label` or `- [ ] label`) to `- [ ] label`.
+/// Normalize ambient capture text (`[] label`, `[ ] label`, `- [] label`, `- [ ] label`, `* [] label`, `* [ ] label`),
+/// preserving any nested child lines (e.g. a pasted URL on line 2).
 pub fn normalize_checkbox_capture(text: &str) -> Option<String> {
-    let t = text.trim();
-    if let Some(label) = t.strip_prefix("[ ]") {
-        let label = label.trim();
-        if !label.is_empty() {
-            return Some(format!("- [ ] {label}"));
-        }
+    let normalized = text.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let rest = t.strip_prefix('-')?;
-    let rest = rest.trim_start();
-    let label = rest.strip_prefix("[ ]")?.trim();
+
+    let mut lines = trimmed.lines();
+    let first = lines.next()?.trim();
+    let after_bullet = strip_bullet(first).map_or(first, str::trim_start);
+    let label = after_bullet
+        .strip_prefix("[ ]")
+        .or_else(|| after_bullet.strip_prefix("[]"))?
+        .trim();
     if label.is_empty() {
         return None;
     }
-    Some(format!("- [ ] {label}"))
+
+    let mut out = format!("- [ ] {label}");
+    for child in lines {
+        if child.trim().is_empty() {
+            continue;
+        }
+        out.push('\n');
+        let spaces = child.bytes().take_while(|b| *b == b' ').count();
+        if spaces >= 2 {
+            out.push_str(child);
+        } else if strip_bullet(child.trim_start()).is_some() {
+            out.push_str("  ");
+            out.push_str(child.trim_start());
+        } else {
+            out.push_str("  - ");
+            out.push_str(child.trim_start());
+        }
+    }
+    Some(out)
 }
 
 /// Flip an open checkbox line to done, preserving indentation and bullet style.
@@ -224,14 +263,15 @@ pub fn list_open(
     Ok((items, changed))
 }
 
-/// Complete a checkbox item by `#ref` or exact label via [`ReadPort`] + [`MutatePort`].
+/// Complete a checkbox item by `#ref` (exact or unique prefix) or label (exact, substring,
+/// or all-words) via [`ReadPort`] + [`MutatePort`].
 ///
-/// Returns `(completed_path, migrated_paths)` so callers can optionally refresh derived indices.
+/// Returns `(completed_item, migrated_paths)` so callers can optionally refresh derived indices.
 pub fn complete(
     reader: &dyn ReadPort,
     mutator: &dyn MutatePort,
     ref_or_text: &str,
-) -> Result<(PathBuf, Vec<PathBuf>), CompleteError> {
+) -> Result<(CheckboxItem, Vec<PathBuf>), CompleteError> {
     let migrated = migrate_duplicate_refs(reader, mutator)?;
     // Completion scans every file regardless of age, so an item that is too old
     // to show in the default `todo` list can still be completed.
@@ -249,7 +289,7 @@ pub fn complete(
         replacement: flipped,
     })?;
 
-    Ok((item.path, migrated))
+    Ok((item, migrated))
 }
 
 fn scan_open_checkboxes(
@@ -257,7 +297,20 @@ fn scan_open_checkboxes(
     days: u32,
     limit: u32,
 ) -> Result<Vec<CheckboxItem>, CoreError> {
-    let files = reader.list_files(Some(days))?;
+    let today = chrono::Local::now().date_naive();
+    let cutoff = if days == u32::MAX {
+        None
+    } else {
+        today.checked_sub_signed(chrono::Duration::days(days as i64))
+    };
+    let files: Vec<PathBuf> = reader
+        .list_files(None)?
+        .into_iter()
+        .filter(|path| match file_date(path) {
+            Some(date) => cutoff.is_none_or(|c| date >= c),
+            None => true,
+        })
+        .collect();
     let mut items = Vec::new();
 
     for file in files {
@@ -344,28 +397,7 @@ fn migrate_duplicate_refs(
     Ok(changed_files)
 }
 
-fn resolve_item<'a>(
-    open: &'a [CheckboxItem],
-    ref_or_text: &str,
-) -> Result<&'a CheckboxItem, CompleteError> {
-    let trimmed = ref_or_text.trim();
-
-    // A leading `#` is the only way to address an item by ref id; everything
-    // else is matched as label text (so all-hex labels like "cafe" still work).
-    if let Some(ref_key) = trimmed.strip_prefix('#') {
-        let ref_key = ref_key.trim().to_ascii_lowercase();
-        return open
-            .iter()
-            .find(|item| item.ref_id == ref_key)
-            .ok_or(CompleteError::NotFound);
-    }
-
-    let needle = trimmed.to_ascii_lowercase();
-    let matches: Vec<&CheckboxItem> = open
-        .iter()
-        .filter(|item| item.text.to_ascii_lowercase() == needle)
-        .collect();
-
+fn pick_single_match(matches: Vec<&CheckboxItem>) -> Result<&CheckboxItem, CompleteError> {
     match matches.len() {
         0 => Err(CompleteError::NotFound),
         1 => Ok(matches[0]),
@@ -373,6 +405,67 @@ fn resolve_item<'a>(
             matches.into_iter().cloned().collect(),
         )),
     }
+}
+
+fn resolve_item<'a>(
+    open: &'a [CheckboxItem],
+    ref_or_text: &str,
+) -> Result<&'a CheckboxItem, CompleteError> {
+    let trimmed = ref_or_text.trim();
+
+    // A leading `#` addresses an item by ref id (exact or unique prefix); everything
+    // else matches label text (so all-hex labels like "cafe" still work).
+    if let Some(ref_key) = trimmed.strip_prefix('#') {
+        let ref_key = ref_key.trim().to_ascii_lowercase();
+        if ref_key.is_empty() {
+            return Err(CompleteError::NotFound);
+        }
+        if let Some(exact) = open.iter().find(|item| item.ref_id == ref_key) {
+            return Ok(exact);
+        }
+        let prefix_matches: Vec<&CheckboxItem> = open
+            .iter()
+            .filter(|item| item.ref_id.starts_with(&ref_key))
+            .collect();
+        return pick_single_match(prefix_matches);
+    }
+
+    let needle = trimmed.to_ascii_lowercase();
+    if needle.is_empty() {
+        return Err(CompleteError::NotFound);
+    }
+
+    // Tier 1: exact case-insensitive label match.
+    let exact_matches: Vec<&CheckboxItem> = open
+        .iter()
+        .filter(|item| item.text.to_ascii_lowercase() == needle)
+        .collect();
+    if !exact_matches.is_empty() {
+        return pick_single_match(exact_matches);
+    }
+
+    // Tier 2: contiguous substring match.
+    let substr_matches: Vec<&CheckboxItem> = open
+        .iter()
+        .filter(|item| item.text.to_ascii_lowercase().contains(&needle))
+        .collect();
+    if !substr_matches.is_empty() {
+        return pick_single_match(substr_matches);
+    }
+
+    // Tier 3: all whitespace-separated query words match in any order.
+    let words: Vec<&str> = needle.split_whitespace().collect();
+    if words.is_empty() {
+        return Err(CompleteError::NotFound);
+    }
+    let word_matches: Vec<&CheckboxItem> = open
+        .iter()
+        .filter(|item| {
+            let lower = item.text.to_ascii_lowercase();
+            words.iter().all(|w| lower.contains(w))
+        })
+        .collect();
+    pick_single_match(word_matches)
 }
 
 #[cfg(test)]
@@ -547,14 +640,65 @@ mod tests {
     #[test]
     fn normalize_capture_shorthand() {
         assert_eq!(
+            normalize_checkbox_capture("[] buy milk"),
+            Some("- [ ] buy milk".into())
+        );
+        assert_eq!(
             normalize_checkbox_capture("[ ] buy milk"),
+            Some("- [ ] buy milk".into())
+        );
+        assert_eq!(
+            normalize_checkbox_capture("- [] buy milk"),
             Some("- [ ] buy milk".into())
         );
         assert_eq!(
             normalize_checkbox_capture("- [ ] buy milk"),
             Some("- [ ] buy milk".into())
         );
+        assert_eq!(
+            normalize_checkbox_capture("* [] buy milk"),
+            Some("- [ ] buy milk".into())
+        );
+        assert_eq!(
+            normalize_checkbox_capture("[] Review SER Plan\nhttps://confluence/page"),
+            Some("- [ ] Review SER Plan\n  - https://confluence/page".into())
+        );
+        assert!(normalize_checkbox_capture("[]").is_none());
         assert!(normalize_checkbox_capture("buy milk").is_none());
+    }
+
+    #[test]
+    fn multiline_checkbox_keeps_ref_on_line_one_and_preserves_future_tasks() {
+        let (sub, _guard) = temp_substrate();
+        let normalized =
+            normalize_checkbox_capture("[] Review SER Plan\nhttps://confluence/domain/page")
+                .unwrap();
+        let payload = create_checkbox_ref(&normalized);
+        assert!(payload.lines().next().unwrap().contains('^'));
+        assert_eq!(
+            payload.lines().nth(1),
+            Some("  - https://confluence/domain/page")
+        );
+
+        let rec = sub.capture(&CaptureRequest::raw(payload)).unwrap();
+        assert!(rec.note_text.contains("https://confluence/domain/page"));
+
+        let future = chrono::Local::now().date_naive() + chrono::Duration::days(5);
+        sub.capture(
+            &CaptureRequest::raw("- [ ] Future scheduled review")
+                .with_target(blink_core::CaptureTarget::Date(future)),
+        )
+        .unwrap();
+
+        let (open, _) = list_open(&sub, &sub, CheckboxListOptions::default()).unwrap();
+        assert_eq!(open.len(), 2);
+        assert!(open.iter().any(|i| i.text == "Review SER Plan"));
+        assert!(open.iter().any(|i| i.text == "Future scheduled review"));
+
+        complete(&sub, &sub, "Review SER Plan").unwrap();
+        let (after, _) = list_open(&sub, &sub, CheckboxListOptions::default()).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].text, "Future scheduled review");
     }
 
     #[test]
@@ -613,5 +757,40 @@ mod tests {
         let path = Path::new("/tmp/2026-06-30.md");
         assert_eq!(compute_ref_id(path, 5), compute_ref_id(path, 5));
         assert_ne!(compute_ref_id(path, 5), compute_ref_id(path, 6));
+    }
+
+    #[test]
+    fn forgiving_substring_word_prefix_and_exact_priority_completion() {
+        let (sub, _guard) = temp_substrate();
+        sub.capture(&CaptureRequest::raw("- [ ] Testing to add a new task /tomorrow ^7f63ddf820bf0744"))
+            .unwrap();
+        sub.capture(&CaptureRequest::raw("- [ ] Review the SER Data Conversion Plan"))
+            .unwrap();
+        sub.capture(&CaptureRequest::raw("- [ ] buy milk")).unwrap();
+        sub.capture(&CaptureRequest::raw("- [ ] buy milk and eggs"))
+            .unwrap();
+
+        // Exact match wins over substring ("buy milk" is also a substring of "buy milk and eggs").
+        let (done_exact, _) = complete(&sub, &sub, "buy milk").unwrap();
+        assert_eq!(done_exact.text, "buy milk");
+
+        // Substring match completes unique match.
+        let (done_substr, _) = complete(&sub, &sub, "Review the SER").unwrap();
+        assert_eq!(done_substr.text, "Review the SER Data Conversion Plan");
+
+        // Unique 4-char #ref prefix works.
+        let (done_prefix, _) = complete(&sub, &sub, "#7f63").unwrap();
+        assert!(done_prefix.text.starts_with("Testing to add"));
+
+        // Multi-word unordered match works on remaining open item.
+        sub.capture(&CaptureRequest::raw("- [ ] Deploy new analytics pipeline tomorrow"))
+            .unwrap();
+        let (done_words, _) = complete(&sub, &sub, "analytics deploy").unwrap();
+        assert!(done_words.text.contains("analytics pipeline"));
+
+        // Ambiguous substring returns CompleteError::Ambiguous.
+        sub.capture(&CaptureRequest::raw("- [ ] another milk item")).unwrap();
+        let err = complete(&sub, &sub, "milk").unwrap_err();
+        assert!(matches!(err, CompleteError::Ambiguous(items) if items.len() == 2));
     }
 }

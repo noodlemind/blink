@@ -1,7 +1,9 @@
 pub mod archive;
 pub mod checkbox;
 pub mod config;
+pub mod dates;
 pub mod fallback;
+pub mod graph;
 pub mod maintenance;
 pub mod paths;
 pub mod ripgrep;

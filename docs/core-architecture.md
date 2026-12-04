@@ -32,10 +32,10 @@ blink/                      # Adapters (checkbox, fallback, session, ripgrep, ar
 `blink-core` owns **only** four ports implemented by `MarkdownSubstrate`:
 
 1. **Capture / Append (`CapturePort::capture`)**
-   - **Input**: `CaptureRequest { text, mode: Timestamped | Raw }`.
-   - **Behavior**: Normalizes `\r\n` -> `\n`, trims outer whitespace, acquires the notebook lock, initializes today's `YYYY-MM-DD.md` (`# YYYY-MM-DD\n`) if missing, ensures a trailing newline boundary if an existing file lacks one, appends `<!-- blink:entry -->\n{note_text}\n`, and updates the size-validated `.offset` sidecar (`{byte_len}:{line_count}`). Never touches SQLite or queues.
-   - **Output**: `CaptureRecord { id, docid, timestamp, filepath, line_start, line_end, note_text }` where `line_start` is the 1-based delimiter line and `docid` matches `parse_entries`.
-   - **Errors**: `CoreError::InvalidInput` (empty/whitespace input or standalone `ENTRY_DELIMITER` in body), `CoreError::Io`.
+   - **Input**: `CaptureRequest { text, mode: Timestamped | Raw, target: Today | UnderBlock { path, parent_line } | Note(path) }`.
+   - **Behavior**: Normalizes `\r\n` -> `\n`, trims outer whitespace, acquires the notebook lock, initializes today's `YYYY-MM-DD.md` (`# YYYY-MM-DD\n\n`) if missing, formats daily notes as pure 2-space indented Markdown outliner bullets (no HTML comment delimiters) or nests children under `parent_line` for `/zoom`, and updates the size-validated `.offset` sidecar (`{byte_len}:{line_count}`). Never touches SQLite or queues.
+   - **Output**: `CaptureRecord { id, docid, timestamp, filepath, line_start, line_end, note_text }` where `docid` matches `parse_entries`.
+   - **Errors**: `CoreError::InvalidInput`, `CoreError::NotFound`, `CoreError::Io`.
 
 2. **Read / Get (`ReadPort::read`, `ReadPort::list_files`)**
    - **Inputs**:
@@ -51,30 +51,31 @@ blink/                      # Adapters (checkbox, fallback, session, ripgrep, ar
    - **Errors**: `CoreError::Io`.
 
 4. **Basic Mutation (`MutatePort::mutate`)**
-   - **Scope**: Atomic compare-and-swap (CAS), notebook-scoped edits on Markdown files only:
+   - **Scope**: Atomic compare-and-swap (CAS), notebook-scoped edits and note creation on Markdown files only:
      - `Mutation::ReplaceLine { path, line, expected, replacement }`: single-line CAS edit preserving LF/CRLF, trailing newline, and permissions.
      - `Mutation::ReplaceEntry { docid, expected_body, new_body }`: entry-body CAS edit returning `new_docid`.
      - `Mutation::DeleteEntry { docid, expected_body }`: entry CAS removal (`new_docid: None`).
-   - **Exclusions**: Checkbox parsing/`^ref` migration, meeting formatting, tag logic, and index updates are excluded and composed outside `blink-core` in adapters.
+     - `Mutation::CreateNote { title, body, tags, aliases }`: creates `notes/YYYYMMDDHHMM-<slug>.md` with YAML frontmatter atomically.
+   - **Exclusions**: Graph/backlink indexing, unlinked reference detection, checkbox parsing/`^ref` migration, meeting formatting, and tag logic are excluded and composed outside `blink-core` in adapters.
    - **Errors**: `CoreError::InvalidInput`, `CoreError::NotFound`, `CoreError::Conflict` (CAS mismatch), `CoreError::Io`.
 
 ---
 
-## 3. Markdown as Single Source of Truth & Derived Index
+## 3. Markdown as Single Source of Truth & Derived Graph/Index
 
-- `blink-index-sqlite` implements `blink_core::DerivedIndex` (`rebuild`, `refresh_file`, `is_available`, `entry_count`) and `SqliteFindAdapter` (`FindPort`) using **only** `ReadPort` + `blink_core::markdown::parse_entries`.
-- `index.sqlite` tracks `(path, mtime_ns, size_bytes)` in `indexed_files` (`SCHEMA_VERSION = 3`) so `sync()` reconciles external manual Markdown edits/additions/deletions automatically.
-- Deleting or corrupting `index.sqlite` is safe and self-healing: `rebuild()` drops/recreates the database strictly from Markdown files on disk.
-- `Blink::get()` and `Blink::recent()` always fall back to or read from Markdown directly when `sqlite-index` is disabled or unavailable.
+- Daily files (`YYYY-MM-DD.md`) use pure 2-space indented Markdown outliner bullets; permanent Zettels live at `notes/YYYYMMDDHHMM-<slug>.md` with YAML frontmatter (`id`, `title`, `created`, `aliases`, `tags`).
+- `blink-index-sqlite` implements `blink_core::DerivedIndex` (`rebuild`, `refresh_file`, `is_available`, `entry_count`) and `SqliteFindAdapter` (`FindPort`) using **only** `ReadPort` + `blink_core::markdown::{parse_entries, parse_blocks, extract_links, parse_frontmatter}`.
+- `index.sqlite` (`SCHEMA_VERSION = 4`) derives `documents_fts`, `indexed_files`, `nodes` (`zettel`, `daily`, `virtual`), and `links` (`wikilink`, `tag` with parent breadcrumb context).
+- Deleting or corrupting `index.sqlite` is safe and self-healing: `rebuild()` drops/recreates both FTS5 and the backlink graph strictly from Markdown files on disk.
 
 ---
 
-## 4. First-Class REPL & Startup Critical Path
+## 4. First-Class Open-Right Rail REPL & Startup Critical Path
 
 - `cli/app.rs` parses CLI arguments and checks TTY state before instantiating `Blink`, so `--help`, `--version`, `ext`, and REPL startup perform zero `config.json` reads before needed.
-- `cli/repl.rs` (`run_repl_with_io`) writes `› ` and flushes immediately before lazily initializing `Blink` on the first engine-requiring command.
-- Startup recovery replay (`check_recovery()`) was moved off the prompt critical path to `/recover` (and surfaced in `blink doctor`).
-- Plain text in the REPL captures directly (no SQLite `recall()` gate); `//...` escapes a leading slash; native slash commands (`/search`, `/get`, `/recent`, `/today`, `/edit`, `/delete`, `/todo`, `/done`, `/meet` inline session mode, `/reindex`, `/recover`, `/ext`, `/help`, `/quit`) run inside the session; unknown `/commands` fail tersely without capturing.
+- `cli/composer.rs` + `cli/repl.rs` render the Open-Right Rail Card (`╭─ / ▎ / ╰─`) immediately via DEC Mode 2026 + OSC 133 before lazily initializing `Blink` on the first engine-requiring command or history/autocomplete callback.
+- Recovery replay (`check_recovery()`) runs only via `/recover` (and `blink doctor`), keeping startup off disk.
+- Plain text captures immediately into the current focus (`Today`, `Zoom` nested parent, or `Node` Zettel); `Tab`/`Shift+Tab` indents/outdents nested bullets; `?` / `Ctrl+R` runs live incremental search; `[[` opens live node/Zettel completion; `/` provides Fish-style ghost completion + picker (`/open`, `/today`, `/zoom`, `/note`, `/promote`, `/link`, `/backlinks`, `/nodes`, `/search`, `/get`, `/recent`, `/edit`, `/delete`, `/undo`, `/todo`, `/done`, `/meet`, `/reindex`, `/recover`, `/ext`, `/help`, `/quit`); `Ctrl+G` hands off to `$EDITOR`; `Esc Esc` undoes the last capture back into the composer.
 
 ---
 
@@ -84,13 +85,13 @@ blink/                      # Adapters (checkbox, fallback, session, ripgrep, ar
 
 | Metric | Before (`0d49e0c`) | After (default: `sqlite-index,bench`) | After (thin: `--no-default-features`) |
 |--------|--------------------|---------------------------------------|--------------------------------------|
-| Release binary size (`target/release/blink`) | `2,482,400` bytes | `2,565,248` bytes | `819,152` bytes (-67.0%) |
+| Release binary size (`target/release/blink`) | `2,482,400` bytes | `2,846,560` bytes | `819,152` bytes (milestone 0 thin baseline) |
 | Unique normal crate count (`blink`) | `60` | `50` | `39` (`blink-core`: `22`) |
-| In-process capture (`bench`, P50 / P95) | `0.163 ms` / `0.178 ms` | `0.103 ms` / `0.173 ms` (-36.8% P50) | n/a (`bench` disabled) |
-| CLI E2E capture (`blink ++`, P50 / P95) | `4.643 ms` / `5.532 ms` | `5.082 ms` / `5.907 ms` | `4.671 ms` / `5.524 ms` |
-| Cold CLI startup (`blink help`, P50) | `4.223 ms` | `3.943 ms` (-6.6%) | — |
-| Interactive PTY startup — clean home (P50 / P95) | `10.658 ms` / `11.447 ms` | `9.714 ms` / `11.812 ms` (-8.9% P50) | `10.012 ms` / `11.689 ms` |
-| Interactive PTY startup — 5 `.buf` recovery files (P50 / P95) | `12.388 ms` / `12.999 ms` | `10.135 ms` / `12.390 ms` (-18.2% P50) | `9.248 ms` / `13.044 ms` (-25.3% P50) |
+| In-process capture (`bench`, P50 / P95) | `0.163 ms` / `0.178 ms` | `0.101 ms` / `0.134 ms` (-38.0% P50) | n/a (`bench` disabled) |
+| CLI E2E capture (`blink ++`, P50 / P95) | `4.643 ms` / `5.532 ms` | `4.406 ms` / `5.236 ms` (-5.1% P50) | — |
+| Cold CLI startup (`blink help`, P50) | `4.223 ms` | `3.460 ms` (-18.1%) | — |
+| Interactive PTY startup — clean home (P50 / P95) | `10.658 ms` / `11.447 ms` | `10.200 ms` / `10.832 ms` (-4.3% P50) | — |
+| Interactive PTY startup — 5 `.buf` recovery files (P50 / P95) | `12.388 ms` / `12.999 ms` | `9.005 ms` / `9.942 ms` (-27.3% P50) | — |
 
 External binary prototype (`blink-ext-stats`, depending only on `blink-core`):
 - Release binary size (`target/release/examples/blink-ext-stats`): `436,048` bytes
