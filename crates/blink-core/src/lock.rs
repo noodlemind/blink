@@ -10,12 +10,27 @@ pub struct FileLock {
 
 impl FileLock {
     pub fn acquire(path: &Path) -> io::Result<Self> {
-        let file = File::options()
+        let file = match File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path)?;
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                File::options()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(path)?
+            }
+            Err(err) => return Err(err),
+        };
         file.lock_exclusive()?;
         Ok(Self { file })
     }

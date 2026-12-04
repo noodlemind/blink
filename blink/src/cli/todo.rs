@@ -1,5 +1,5 @@
+use crate::adapters::checkbox::{create_checkbox_ref, normalize_checkbox_capture};
 use crate::engine::{Blink, CaptureOutcome, CheckboxListOptions};
-use crate::retrieval::checkbox::{create_checkbox_ref, normalize_checkbox_capture};
 
 use super::app::CliOptions;
 use super::output::{print_ambiguous_checkboxes, print_capture, print_checkboxes};

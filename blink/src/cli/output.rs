@@ -169,6 +169,7 @@ pub fn print_advanced_help() {
          blink flush             drain fallback queue\n  \
          blink doctor            diagnostics\n  \
          blink reindex           rebuild search index\n  \
+         blink ext <name>        run external blink-<name> binary\n  \
          blink bench             performance benchmarks\n\n\
          flags: --version --json --explain --open --no-index --days -q"
     );

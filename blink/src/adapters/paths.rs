@@ -1,16 +1,18 @@
-use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+use blink_core::paths::{resolve_blink_home, NotebookPaths};
 
 use super::config::{load_config, UserConfig};
 
 #[derive(Debug, Clone)]
-pub struct Paths {
+pub struct AppPaths {
     pub root: PathBuf,
     pub active_notebook: PathBuf,
+    notebook_paths: NotebookPaths,
     config: UserConfig,
 }
 
-impl Paths {
+impl AppPaths {
     pub fn new() -> Self {
         Self::from_home(resolve_blink_home())
     }
@@ -18,14 +20,18 @@ impl Paths {
     pub fn from_home(root: PathBuf) -> Self {
         let config_path = root.join("config.json");
         let config = load_config(&config_path);
-        let active_notebook = root
-            .join("notebooks")
-            .join(&config.active_notebook);
+        let active_notebook = root.join("notebooks").join(&config.active_notebook);
+        let notebook_paths = NotebookPaths::new(active_notebook.clone());
         Self {
             root,
             active_notebook,
+            notebook_paths,
             config,
         }
+    }
+
+    pub fn notebook_paths(&self) -> &NotebookPaths {
+        &self.notebook_paths
     }
 
     pub fn config(&self) -> &UserConfig {
@@ -56,10 +62,6 @@ impl Paths {
         self.active_notebook.join("index.sqlite")
     }
 
-    pub fn index_queue(&self) -> PathBuf {
-        self.active_notebook.join("index.queue")
-    }
-
     pub fn fallback_queue(&self) -> PathBuf {
         self.root.join("inbox.db")
     }
@@ -77,31 +79,8 @@ impl Paths {
     }
 }
 
-pub fn resolve_blink_home() -> PathBuf {
-    if let Ok(home) = env::var("BLINK_HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home);
-        }
+impl Default for AppPaths {
+    fn default() -> Self {
+        Self::new()
     }
-    if let Some(home) = dirs_home() {
-        return home.join("blink");
-    }
-    PathBuf::from("blink")
-}
-
-fn dirs_home() -> Option<PathBuf> {
-    if let Ok(home) = env::var("HOME") {
-        return Some(PathBuf::from(home));
-    }
-    if let Ok(profile) = env::var("USERPROFILE") {
-        return Some(PathBuf::from(profile));
-    }
-    None
-}
-
-pub fn sidecar_path(daily_file: &Path) -> PathBuf {
-    let name = daily_file.file_name().unwrap_or_default();
-    let mut sidecar = daily_file.to_path_buf();
-    sidecar.set_file_name(format!("{}.offset", name.to_string_lossy()));
-    sidecar
 }

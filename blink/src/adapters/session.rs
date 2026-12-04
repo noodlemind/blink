@@ -1,15 +1,15 @@
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use blink_core::{CapturePort, CaptureRequest};
 use chrono::Local;
 
-use crate::retrieval::checkbox::{
+use crate::adapters::checkbox::{
     create_checkbox_ref, ensure_checkbox_ref, normalize_checkbox_capture,
 };
-use crate::storage::paths::Paths;
 
-use super::capture;
+use super::paths::AppPaths;
 
 #[derive(Debug)]
 pub struct SessionContext {
@@ -21,7 +21,7 @@ pub struct SessionContext {
 }
 
 impl SessionContext {
-    pub fn new(paths: &Paths, title: String) -> io::Result<Self> {
+    pub fn new(paths: &AppPaths, title: String) -> io::Result<Self> {
         paths.ensure_dirs()?;
         let recovery_path = paths
             .recovery_dir()
@@ -130,16 +130,23 @@ pub fn apply_session_line(ctx: &mut SessionContext, line: &str) -> SessionAction
     }
 }
 
-pub fn save_session(paths: &Paths, ctx: &SessionContext) -> io::Result<()> {
+pub fn save_session(capturer: &dyn CapturePort, ctx: &SessionContext) -> io::Result<()> {
     let start_str = ctx.start.format("%H:%M").to_string();
     let end_str = Local::now().format("%H:%M").to_string();
     let header = format!("### 📝 {} ({start_str}-{end_str})", ctx.title);
     let body = ctx.buffer.join("\n");
-    capture::capture_raw(paths, &format!("{header}\n{body}"))?;
+    let text = if body.is_empty() {
+        header
+    } else {
+        format!("{header}\n{body}")
+    };
+    capturer
+        .capture(&CaptureRequest::raw(text))
+        .map_err(|err| io::Error::other(err.to_string()))?;
     Ok(())
 }
 
-pub fn list_recovery_files(paths: &Paths) -> io::Result<Vec<PathBuf>> {
+pub fn list_recovery_files(paths: &AppPaths) -> io::Result<Vec<PathBuf>> {
     let dir = paths.recovery_dir();
     if !dir.exists() {
         return Ok(vec![]);
@@ -153,25 +160,29 @@ pub fn list_recovery_files(paths: &Paths) -> io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-pub fn recover_session(paths: &Paths, buf_path: &PathBuf, title: &str) -> io::Result<()> {
+pub fn recover_session(
+    capturer: &dyn CapturePort,
+    buf_path: &Path,
+    title: &str,
+) -> io::Result<()> {
     let content = fs::read_to_string(buf_path)?;
     let ctx = SessionContext {
         title: title.to_string(),
         start: Local::now(),
         buffer: content.lines().map(String::from).collect(),
         cancelled: false,
-        recovery_path: buf_path.clone(),
+        recovery_path: buf_path.to_path_buf(),
     };
-    save_session(paths, &ctx)?;
+    save_session(capturer, &ctx)?;
     ctx.clear_recovery()?;
     Ok(())
 }
 
-pub fn recover_all(paths: &Paths) -> io::Result<u32> {
+pub fn recover_all(paths: &AppPaths, capturer: &dyn CapturePort) -> io::Result<u32> {
     let files = list_recovery_files(paths)?;
     let count = files.len() as u32;
     for file in files {
-        recover_session(paths, &file, "Recovered session")?;
+        recover_session(capturer, &file, "Recovered session")?;
     }
     Ok(count)
 }
@@ -179,12 +190,12 @@ pub fn recover_all(paths: &Paths) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::retrieval::checkbox::parse_checkbox_line;
+    use crate::adapters::checkbox::parse_checkbox_line;
 
     #[test]
     fn session_todos_receive_permanent_refs() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::from_home(dir.path().to_path_buf());
+        let paths = AppPaths::from_home(dir.path().to_path_buf());
         let mut ctx = SessionContext::new(&paths, "test".into()).unwrap();
 
         assert_eq!(

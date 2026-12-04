@@ -1,19 +1,22 @@
 use std::env;
 
+#[cfg(feature = "bench")]
 use crate::bench;
+use crate::adapters::checkbox::{create_checkbox_ref, normalize_checkbox_capture};
 use crate::engine::{Blink, CaptureOutcome, RecallOptions};
 
 use super::block::{capture_from_editor, capture_from_stdin};
+use super::ext::run_external;
 use super::io::is_stdin_tty;
 use super::open::open_top_result;
 use super::output::{
     print_advanced_help, print_capture, print_count_action, print_doctor, print_help,
     print_matches, print_version,
 };
-use super::prompt::{run_meet, run_prompt};
+use super::prompt::run_meet;
+use super::repl::run_prompt_lazy;
 use super::route::{resolve_route, RouteAction, TodoAction};
 use super::todo::{run_done, run_list};
-use crate::retrieval::checkbox::{create_checkbox_ref, normalize_checkbox_capture};
 
 pub struct CliOptions {
     pub open: bool,
@@ -26,13 +29,31 @@ pub struct CliOptions {
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = Blink::new();
     let args: Vec<String> = env::args().skip(1).collect();
     let (filtered, opts) = parse_args(args);
     let stdin_tty = is_stdin_tty();
     let action = resolve_route(&filtered, stdin_tty);
 
-    dispatch(&engine, action, &opts, stdin_tty)
+    match action {
+        RouteAction::Help => {
+            print_help();
+            Ok(())
+        }
+        RouteAction::AdvancedHelp => {
+            print_advanced_help();
+            Ok(())
+        }
+        RouteAction::Version => {
+            print_version();
+            Ok(())
+        }
+        RouteAction::Prompt => run_prompt_lazy(Blink::new),
+        RouteAction::Ext { name, args } => run_external(&name, &args),
+        other => {
+            let engine = Blink::new();
+            dispatch(&engine, other, &opts, stdin_tty)
+        }
+    }
 }
 
 fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
@@ -78,19 +99,11 @@ fn dispatch(
     stdin_tty: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match action {
-        RouteAction::Help => {
-            print_help();
-            Ok(())
-        }
-        RouteAction::AdvancedHelp => {
-            print_advanced_help();
-            Ok(())
-        }
-        RouteAction::Version => {
-            print_version();
-            Ok(())
-        }
-        RouteAction::Prompt => run_prompt(engine),
+        RouteAction::Help
+        | RouteAction::AdvancedHelp
+        | RouteAction::Version
+        | RouteAction::Prompt
+        | RouteAction::Ext { .. } => unreachable!("handled before engine initialization"),
         RouteAction::PipeBlock => {
             if capture_from_stdin(engine)? {
                 print_capture(opts.quiet, opts.json, None);
@@ -194,12 +207,20 @@ fn dispatch(
             Ok(())
         }
         RouteAction::Bench => {
-            let report = bench::run(engine, opts.json)?;
-            if opts.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+            #[cfg(feature = "bench")]
+            {
+                let report = bench::run(engine, opts.json)?;
+                if opts.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                bench::run_quality(engine, opts.json)?;
+                Ok(())
             }
-            bench::run_quality(engine, opts.json)?;
-            Ok(())
+            #[cfg(not(feature = "bench"))]
+            {
+                let _ = opts;
+                Err("bench feature is disabled in this build".into())
+            }
         }
     }
 }

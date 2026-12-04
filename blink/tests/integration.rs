@@ -106,3 +106,9 @@ fn get_returns_indexed_body_without_context() {
     assert!(result.body.contains("indexed body test"));
     assert!(!result.body.contains("<!-- blink:entry -->"));
 }
+
+#[test]
+fn external_extension_reports_missing_binary_clearly() {
+    let err = blink::cli::ext::run_external("nonexistent_ext_xyz", &[]).unwrap_err();
+    assert!(err.to_string().contains("not found"));
+}

@@ -10,15 +10,18 @@ readme = "../README.md"
 name = "blink"
 path = "src/main.rs"
 
+[features]
+default = ["sqlite-index", "bench"]
+sqlite-index = ["dep:blink-index-sqlite"]
+bench = []
+
 [dependencies]
+blink-core = { path = "../crates/blink-core" }
+blink-index-sqlite = { path = "../crates/blink-index-sqlite", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-clap = { version = "=4.5.28", features = ["derive"] }
-fs2 = "0.4"
-rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 # Used by both the editor-capture flow (src/cli/block.rs) and tests, so it is a
 # normal dependency and is automatically available to the test target too.
 tempfile = "=3.14.0"
-thiserror = "2"

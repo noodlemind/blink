@@ -1,38 +1,42 @@
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
 
+use blink_core::{CapturePort, CaptureRequest};
 use serde::{Deserialize, Serialize};
 
-use crate::capture::append::{append_entry, append_raw};
-use crate::storage::paths::Paths;
+use super::paths::AppPaths;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FallbackEntry {
     pub id: String,
     pub ts: String,
     pub text: String,
-    /// When true, replay verbatim via `append_raw` (preserves checkbox lines)
+    /// When true, replay verbatim via `CaptureRequest::raw` (preserves checkbox lines)
     /// instead of prefixing a timestamp. Defaults to false for legacy entries.
     #[serde(default)]
     pub raw: bool,
 }
 
 /// Spool a note for later replay as a normal timestamped entry.
-pub fn enqueue_fallback(paths: &Paths, text: &str) -> std::io::Result<()> {
+pub fn enqueue_fallback(paths: &AppPaths, text: &str) -> io::Result<()> {
     enqueue_fallback_inner(paths, text, false)
 }
 
 /// Spool a note for later replay verbatim (no timestamp prefix), so markdown
 /// checkboxes survive a failed write and a subsequent `flush`.
-pub fn enqueue_fallback_raw(paths: &Paths, text: &str) -> std::io::Result<()> {
+pub fn enqueue_fallback_raw(paths: &AppPaths, text: &str) -> io::Result<()> {
     enqueue_fallback_inner(paths, text, true)
 }
 
-fn enqueue_fallback_inner(paths: &Paths, text: &str, raw: bool) -> std::io::Result<()> {
+fn enqueue_fallback_inner(paths: &AppPaths, text: &str, raw: bool) -> io::Result<()> {
+    if let Some(parent) = paths.fallback_queue().parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let now = chrono::Local::now();
     let entry = FallbackEntry {
-        id: format!("{}-{}", chrono::Local::now().timestamp_millis(), rand_suffix()),
-        ts: chrono::Local::now().to_rfc3339(),
+        id: format!("{}-{}", now.timestamp_millis(), rand_suffix()),
+        ts: now.to_rfc3339(),
         text: text.to_string(),
         raw,
     };
@@ -45,7 +49,7 @@ fn enqueue_fallback_inner(paths: &Paths, text: &str, raw: bool) -> std::io::Resu
     Ok(())
 }
 
-pub fn flush_fallback(paths: &Paths) -> std::io::Result<u32> {
+pub fn flush_fallback(paths: &AppPaths, capturer: &dyn CapturePort) -> io::Result<u32> {
     let queue_path = paths.fallback_queue();
     if !queue_path.exists() {
         return Ok(0);
@@ -58,11 +62,14 @@ pub fn flush_fallback(paths: &Paths) -> std::io::Result<u32> {
             continue;
         }
         if let Ok(entry) = serde_json::from_str::<FallbackEntry>(line) {
-            if entry.raw {
-                append_raw(paths, &entry.text)?;
+            let req = if entry.raw {
+                CaptureRequest::raw(entry.text)
             } else {
-                append_entry(paths, &entry.text)?;
-            }
+                CaptureRequest::timestamped(entry.text)
+            };
+            capturer
+                .capture(&req)
+                .map_err(|err| io::Error::other(err.to_string()))?;
             count += 1;
         }
     }
@@ -79,7 +86,7 @@ fn rand_suffix() -> String {
     format!("{nanos:x}")
 }
 
-pub fn read_fallback_lines(path: &PathBuf) -> std::io::Result<Vec<FallbackEntry>> {
+pub fn read_fallback_lines(path: &Path) -> io::Result<Vec<FallbackEntry>> {
     if !path.exists() {
         return Ok(vec![]);
     }
@@ -101,17 +108,18 @@ pub fn read_fallback_lines(path: &PathBuf) -> std::io::Result<Vec<FallbackEntry>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::retrieval::checkbox::parse_checkbox_line;
-    use crate::storage::paths::Paths;
+    use crate::adapters::checkbox::parse_checkbox_line;
+    use blink_core::MarkdownSubstrate;
 
-    fn temp_paths() -> (Paths, tempfile::TempDir) {
+    fn temp_substrate() -> (AppPaths, MarkdownSubstrate, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::from_home(dir.path().to_path_buf());
+        let paths = AppPaths::from_home(dir.path().to_path_buf());
         paths.ensure_dirs().unwrap();
-        (paths, dir)
+        let substrate = MarkdownSubstrate::new(paths.notebook_paths().clone());
+        (paths, substrate, dir)
     }
 
-    fn notebook_contains_open(paths: &Paths, label: &str) -> bool {
+    fn notebook_contains_open(paths: &AppPaths, label: &str) -> bool {
         fs::read_dir(&paths.active_notebook)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -126,10 +134,10 @@ mod tests {
 
     #[test]
     fn raw_fallback_replays_without_time_prefix() {
-        let (paths, _guard) = temp_paths();
+        let (paths, sub, _guard) = temp_substrate();
         enqueue_fallback_raw(&paths, "- [ ] buy milk").unwrap();
 
-        let n = flush_fallback(&paths).unwrap();
+        let n = flush_fallback(&paths, &sub).unwrap();
         assert_eq!(n, 1);
 
         // A spooled checkbox must replay as a real open checkbox, not "HH:MM - [ ] ...".
@@ -138,10 +146,10 @@ mod tests {
 
     #[test]
     fn plain_fallback_replays_as_timestamped_note() {
-        let (paths, _guard) = temp_paths();
+        let (paths, sub, _guard) = temp_substrate();
         enqueue_fallback(&paths, "- [ ] buy milk").unwrap();
 
-        flush_fallback(&paths).unwrap();
+        flush_fallback(&paths, &sub).unwrap();
 
         // Plain entries keep their "HH:MM " prefix, so they are not open checkboxes.
         assert!(!notebook_contains_open(&paths, "buy milk"));

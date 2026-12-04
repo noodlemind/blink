@@ -1,12 +1,17 @@
 use std::fs;
 
-use chrono::{NaiveDate, Utc};
+use blink_core::markdown::file_date;
+use blink_core::paths::sidecar_path;
+use chrono::Utc;
 
-use super::paths::{sidecar_path, Paths};
+use super::paths::AppPaths;
 
 /// Move daily markdown files older than `days` into `notebooks/<name>/archive/`.
-pub fn rotate_daily_files(paths: &Paths, days: u32) -> std::io::Result<u32> {
+pub fn rotate_daily_files(paths: &AppPaths, days: u32) -> std::io::Result<u32> {
     let notebook = &paths.active_notebook;
+    if !notebook.exists() {
+        return Ok(0);
+    }
     let archive_dir = notebook.join("archive");
     fs::create_dir_all(&archive_dir)?;
 
@@ -25,8 +30,7 @@ pub fn rotate_daily_files(paths: &Paths, days: u32) -> std::io::Result<u32> {
         if !name.ends_with(".md") {
             continue;
         }
-        let date_str = name.trim_end_matches(".md");
-        let Ok(date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
+        let Some(date) = file_date(&path) else {
             continue;
         };
         if date >= cutoff {

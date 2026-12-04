@@ -1,75 +1,15 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead};
 
-use crate::engine::session;
-use crate::engine::{apply_session_line, Blink, RecallOptions, SessionAction};
-use crate::retrieval::checkbox::{create_checkbox_ref, normalize_checkbox_capture};
+use crate::adapters::session;
+use crate::engine::{apply_session_line, Blink, SessionAction};
 
-use super::output::{print_capture, print_matches};
+use super::output::print_capture;
+use super::repl;
 
+#[allow(dead_code)]
 pub fn run_prompt(engine: &Blink) -> Result<(), Box<dyn std::error::Error>> {
-    check_recovery(engine)?;
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    writeln!(stdout, "\u{203a}")?;
-    stdout.flush()?;
-
-    for line in stdin.lock().lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            write!(stdout, "\u{203a} ")?;
-            stdout.flush()?;
-            continue;
-        }
-
-        if trimmed == "/quit" || trimmed == "/q" {
-            break;
-        }
-
-        if trimmed == "/help" {
-            writeln!(stdout, "/search <q> · capture text · /quit")?;
-            write!(stdout, "\u{203a} ")?;
-            stdout.flush()?;
-            continue;
-        }
-
-        if let Some(query) = trimmed.strip_prefix("/search ") {
-            let results = engine.recall(
-                query,
-                RecallOptions {
-                    limit: 10,
-                    ..Default::default()
-                },
-            )?;
-            print_matches(&results, false, false);
-            write!(stdout, "\u{203a} ")?;
-            stdout.flush()?;
-            continue;
-        }
-
-        if let Some(normalized) = normalize_checkbox_capture(trimmed) {
-            engine.capture_raw(&create_checkbox_ref(&normalized))?;
-            print_capture(false, false, None);
-        } else {
-            let results = engine.recall(
-                trimmed,
-                RecallOptions {
-                    limit: 3,
-                    ..Default::default()
-                },
-            )?;
-            if !results.is_empty() {
-                print_matches(&results, false, false);
-            } else {
-                engine.capture(trimmed)?;
-                print_capture(false, false, None);
-            }
-        }
-
-        write!(stdout, "\u{203a} ")?;
-        stdout.flush()?;
-    }
-    Ok(())
+    let cloned = engine.clone();
+    repl::run_prompt_lazy(move || cloned)
 }
 
 pub fn run_meet(engine: &Blink, title: &str) -> Result<(), Box<dyn std::error::Error>> {

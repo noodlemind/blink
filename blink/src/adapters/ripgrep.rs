@@ -1,17 +1,17 @@
-use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::Command;
 
-use crate::retrieval::checkbox::hide_checkbox_ref;
-use crate::retrieval::search::SearchResult;
-use crate::storage::paths::Paths;
+use blink_core::{FindPort, FindQuery};
+
+use crate::adapters::checkbox::hide_checkbox_ref;
+use crate::engine::types::SearchResult;
 
 pub fn search(
-    paths: &Paths,
+    notebook: &Path,
+    finder: &dyn FindPort,
     query: &str,
     limit: u32,
 ) -> Result<Vec<SearchResult>, Box<dyn std::error::Error>> {
-    let notebook = &paths.active_notebook;
     let output = Command::new("rg")
         .arg("--line-number")
         .arg("--no-heading")
@@ -34,8 +34,22 @@ pub fn search(
             Ok(results)
         }
         _ => {
-            // fallback: simple grep through md files
-            grep_fallback(notebook, query, limit)
+            let hits = finder.find(&FindQuery::text(query, limit))?;
+            Ok(hits
+                .into_iter()
+                .map(|hit| {
+                    let first = hide_checkbox_ref(hit.body.lines().next().unwrap_or(&hit.title));
+                    SearchResult {
+                        display: first,
+                        docid: hit.docid,
+                        path: hit.path.to_string_lossy().to_string(),
+                        line_start: hit.line_start,
+                        line_end: hit.line_end,
+                        score: hit.score,
+                        body: hit.body,
+                    }
+                })
+                .collect())
         }
     }
 }
@@ -55,42 +69,6 @@ fn parse_rg_line(line: &str) -> Option<SearchResult> {
         score: 0.0,
         body: String::new(),
     })
-}
-
-fn grep_fallback(
-    notebook: &PathBuf,
-    query: &str,
-    limit: u32,
-) -> Result<Vec<SearchResult>, Box<dyn std::error::Error>> {
-    let q = query.to_lowercase();
-    let mut results = Vec::new();
-    let mut files: Vec<PathBuf> = fs::read_dir(notebook)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "md"))
-        .collect();
-    files.sort();
-
-    'outer: for file in files {
-        let content = fs::read_to_string(&file)?;
-        for (i, line) in content.lines().enumerate() {
-            if line.to_lowercase().contains(&q) {
-                results.push(SearchResult {
-                    display: hide_checkbox_ref(line),
-                    docid: String::new(),
-                    path: file.to_string_lossy().to_string(),
-                    line_start: (i + 1) as u32,
-                    line_end: (i + 1) as u32,
-                    score: 0.0,
-                    body: String::new(),
-                });
-                if results.len() >= limit as usize {
-                    break 'outer;
-                }
-            }
-        }
-    }
-    Ok(results)
 }
 
 #[cfg(test)]
