@@ -23,7 +23,9 @@ pub fn run_add(
             print_capture(opts.quiet, opts.json, Some(&note));
             Ok(())
         }
-        CaptureOutcome::Spooled { error } => Err(error.into()),
+        CaptureOutcome::Spooled { error } => {
+            Err(super::app::format_store_write_error(&error, &engine.paths().root).into())
+        }
     }
 }
 

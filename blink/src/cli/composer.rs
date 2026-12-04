@@ -132,6 +132,12 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         takes_args: false,
     },
     SlashSpec {
+        name: "/home",
+        usage: "[path|reset]",
+        description: "show or set notes home directory",
+        takes_args: false,
+    },
+    SlashSpec {
         name: "/help",
         usage: "",
         description: "show commands & shortcuts",

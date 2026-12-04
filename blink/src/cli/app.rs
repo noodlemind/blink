@@ -1,4 +1,11 @@
 use std::env;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use blink_core::paths::{
+    clear_configured_home, expand_tilde, read_configured_home, resolve_blink_home_info,
+    write_configured_home, HomeSource,
+};
 
 #[cfg(feature = "bench")]
 use crate::bench;
@@ -14,8 +21,8 @@ use super::output::{
     print_matches, print_version,
 };
 use super::prompt::run_meet;
-use super::repl::run_prompt_lazy;
-use super::route::{resolve_route, RouteAction, TodoAction};
+use super::repl::run_prompt_lazy_with_home;
+use super::route::{resolve_route, HomeAction, RouteAction, TodoAction};
 use super::todo::{run_done, run_list};
 
 pub struct CliOptions {
@@ -26,6 +33,7 @@ pub struct CliOptions {
     pub no_index: bool,
     pub quiet: bool,
     pub days: Option<u32>,
+    pub home: Option<PathBuf>,
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -47,11 +55,113 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             print_version();
             Ok(())
         }
-        RouteAction::Prompt => run_prompt_lazy(Blink::new),
+        RouteAction::Home(home_action) => run_home_command(home_action, &opts),
+        RouteAction::Prompt => {
+            let home_override = opts.home.clone();
+            let resolved_home = resolve_blink_home_info(home_override.as_deref()).0;
+            run_prompt_lazy_with_home(home_override, move || Blink::with_home(resolved_home))
+        }
         RouteAction::Ext { name, args } => run_external(&name, &args),
         other => {
-            let engine = Blink::new();
+            let (resolved_home, _) = resolve_blink_home_info(opts.home.as_deref());
+            let engine = Blink::with_home(resolved_home);
             dispatch(&engine, other, &opts, stdin_tty)
+        }
+    }
+}
+
+pub(crate) fn format_store_write_error(err: &io::Error, home: &Path) -> String {
+    match err.kind() {
+        io::ErrorKind::PermissionDenied
+        | io::ErrorKind::NotFound
+        | io::ErrorKind::ReadOnlyFilesystem => format!(
+            "cannot write to blink home ({}): {err}\n\
+             hint: set a writable folder with `blink home <writable-path>` or `export BLINK_HOME=\"<writable-path>\"`",
+            home.display()
+        ),
+        _ => format!("{} ({})", err, home.display()),
+    }
+}
+
+fn run_home_command(
+    action: HomeAction,
+    opts: &CliOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        HomeAction::Show => {
+            let (path, source) = resolve_blink_home_info(opts.home.as_deref());
+            let configured = read_configured_home();
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "home": path,
+                        "source": source.as_str(),
+                        "configured": configured,
+                    }))?
+                );
+            } else {
+                println!("{} ({})", path.display(), source.as_str());
+                if source == HomeSource::EnvVar {
+                    if let Some(cfg) = configured {
+                        println!(
+                            "  note: saved config ({}) is currently overridden by BLINK_HOME",
+                            cfg.display()
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        HomeAction::Set(raw) => {
+            let written = write_configured_home(&raw).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("cannot set blink home to `{}`: {err}", expand_tilde(&raw).display()),
+                )
+            })?;
+            let (effective, source) = resolve_blink_home_info(opts.home.as_deref());
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "home": written,
+                        "effective": effective,
+                        "source": source.as_str(),
+                    }))?
+                );
+            } else {
+                println!("\u{2713} blink home set to {}", written.display());
+                if source != HomeSource::SavedConfig {
+                    println!(
+                        "  note: current effective home is {} (from {})",
+                        effective.display(),
+                        source.as_str()
+                    );
+                }
+            }
+            Ok(())
+        }
+        HomeAction::Reset => {
+            clear_configured_home()?;
+            let (path, source) = resolve_blink_home_info(opts.home.as_deref());
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "home": path,
+                        "source": source.as_str(),
+                        "reset": true,
+                    }))?
+                );
+            } else {
+                println!(
+                    "\u{2713} reset blink home; now using {} ({})",
+                    path.display(),
+                    source.as_str()
+                );
+            }
+            Ok(())
         }
     }
 }
@@ -65,11 +175,18 @@ fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
         no_index: false,
         quiet: false,
         days: None,
+        home: None,
     };
 
     let mut filtered = Vec::new();
     let mut iter = args.into_iter().peekable();
     while let Some(a) = iter.next() {
+        if let Some(raw_home) = a.strip_prefix("--home=") {
+            if !raw_home.trim().is_empty() {
+                opts.home = Some(expand_tilde(raw_home));
+            }
+            continue;
+        }
         match a.as_str() {
             "--open" => opts.open = true,
             "--explain" => opts.explain = true,
@@ -82,6 +199,12 @@ fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                 // leave it in place so it can still be routed (e.g. a query word).
                 if let Some(n) = iter.peek().and_then(|v| v.parse::<u32>().ok()) {
                     opts.days = Some(n);
+                    iter.next();
+                }
+            }
+            "--home" => {
+                if let Some(next_val) = iter.peek().filter(|v| !v.trim().is_empty()) {
+                    opts.home = Some(expand_tilde(next_val));
                     iter.next();
                 }
             }
@@ -102,10 +225,13 @@ fn dispatch(
         RouteAction::Help
         | RouteAction::AdvancedHelp
         | RouteAction::Version
+        | RouteAction::Home(_)
         | RouteAction::Prompt
         | RouteAction::Ext { .. } => unreachable!("handled before engine initialization"),
         RouteAction::PipeBlock => {
-            if capture_from_stdin(engine)? {
+            if capture_from_stdin(engine)
+                .map_err(|err| format_store_write_error(&err, &engine.paths().root))?
+            {
                 print_capture(opts.quiet, opts.json, None);
             }
             Ok(())
@@ -125,7 +251,9 @@ fn dispatch(
                     print_capture(opts.quiet, opts.json, Some(&note));
                     Ok(())
                 }
-                CaptureOutcome::Spooled { error } => Err(error.into()),
+                CaptureOutcome::Spooled { error } => {
+                    Err(format_store_write_error(&error, &engine.paths().root).into())
+                }
             }
         }
         RouteAction::Recall(query) => {
@@ -142,7 +270,9 @@ fn dispatch(
                 },
             )?;
             if results.is_empty() && !stdin_tty && !opts.json {
-                let note = engine.capture(&query)?;
+                let note = engine
+                    .capture(&query)
+                    .map_err(|err| format_store_write_error(&err, &engine.paths().root))?;
                 print_capture(opts.quiet, opts.json, Some(&note));
             } else {
                 print_matches(&results, opts.json, opts.verbose || opts.explain);
@@ -350,5 +480,27 @@ mod tests {
         let (rest, opts) = parse_args(vec!["--days".into(), "kubernetes".into()]);
         assert_eq!(opts.days, None);
         assert_eq!(rest, vec!["kubernetes".to_string()]);
+    }
+
+    #[test]
+    fn parses_home_flag_forms_and_formats_write_error_hints() {
+        let (rest1, opts1) = parse_args(vec![
+            "--home".into(),
+            "/tmp/custom-blink".into(),
+            "++".into(),
+            "hello".into(),
+        ]);
+        assert_eq!(opts1.home, Some(PathBuf::from("/tmp/custom-blink")));
+        assert_eq!(rest1, vec!["++".to_string(), "hello".to_string()]);
+
+        let (rest2, opts2) = parse_args(vec!["--home=/tmp/eq-blink".into(), "todo".into()]);
+        assert_eq!(opts2.home, Some(PathBuf::from("/tmp/eq-blink")));
+        assert_eq!(rest2, vec!["todo".to_string()]);
+
+        let err = io::Error::new(io::ErrorKind::PermissionDenied, "permission denied");
+        let msg = format_store_write_error(&err, Path::new("/restricted/blink"));
+        assert!(msg.contains("/restricted/blink"));
+        assert!(msg.contains("blink home <writable-path>"));
+        assert!(msg.contains("BLINK_HOME"));
     }
 }
