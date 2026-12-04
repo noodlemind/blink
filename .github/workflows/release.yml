@@ -4,9 +4,15 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      publish_tag:
+        description: 'Existing release tag (e.g. v0.5.0) to publish to npm from GitHub Release assets'
+        required: false
+        type: string
 
 jobs:
   release-please:
+    if: ${{ inputs.publish_tag == '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -23,7 +29,7 @@ jobs:
 
   build:
     needs: release-please
-    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    if: ${{ inputs.publish_tag == '' && needs.release-please.outputs.release_created == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -83,23 +89,32 @@ jobs:
 
   publish:
     needs: [release-please, build]
-    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    if: ${{ always() && (inputs.publish_tag != '' || (needs.release-please.outputs.release_created == 'true' && needs.build.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
+    env:
+      RELEASE_TAG: ${{ inputs.publish_tag || needs.release-please.outputs.tag_name }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ inputs.publish_tag || needs.release-please.outputs.tag_name }}
       - uses: actions/download-artifact@v4
+        if: ${{ inputs.publish_tag == '' }}
         with:
           path: artifacts
           merge-multiple: true
       - name: Attach binaries to the GitHub release
+        if: ${{ inputs.publish_tag == '' }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ needs.release-please.outputs.tag_name }}" artifacts/** --clobber
+        run: gh release upload "$RELEASE_TAG" artifacts/** --clobber
+      - name: Download binaries from existing GitHub release
+        if: ${{ inputs.publish_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$RELEASE_TAG" -D artifacts -p 'blink-*'
       - name: Assemble binaries/ from build artifacts
         shell: bash
         run: |
@@ -110,8 +125,7 @@ jobs:
           chmod +x binaries/darwin-arm64/blink binaries/darwin-x64/blink binaries/linux-x64/blink
       - name: Verify package.json and Cargo versions match tag
         run: |
-          TAG="${{ needs.release-please.outputs.tag_name }}"
-          TAG="${TAG#v}"
+          TAG="${RELEASE_TAG#v}"
           PKG=$(node -p "require('./package.json').version")
           ROOT_CARGO=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
           CARGO=$(grep -m1 '^version' blink/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
@@ -121,10 +135,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
       - name: Ensure npm supports trusted publishing
         run: npm install -g npm@latest
-      - name: Publish @clype/blink to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish @clype/blink to npm via OIDC trusted publishing
         run: npm publish --access public
