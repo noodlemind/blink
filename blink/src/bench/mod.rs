@@ -1,11 +1,9 @@
-use std::process::Command;
 use std::time::Instant;
+use std::process::Command;
 
 use serde::Serialize;
 
 use crate::engine::{Blink, RecallOptions};
-use crate::index::reindex::flush_queue_to_store;
-use crate::index::store::Store;
 
 const FIXTURE_CORPUS: &str = include_str!("../../../bench/fixture/corpus.txt");
 
@@ -25,7 +23,7 @@ pub fn run(engine: &Blink, json: bool) -> Result<BenchReport, Box<dyn std::error
     for i in 0..5 {
         let _ = engine.capture(&format!("warmup {i}"))?;
     }
-    let _ = flush_queue_to_store(paths)?;
+    let _ = engine.reindex()?;
 
     let mut capture_times = Vec::new();
     for i in 0..100 {
@@ -33,10 +31,15 @@ pub fn run(engine: &Blink, json: bool) -> Result<BenchReport, Box<dyn std::error
         engine.capture(&format!("bench note {i}"))?;
         capture_times.push(start.elapsed().as_secs_f64() * 1000.0);
     }
-    let _ = flush_queue_to_store(paths)?;
+    let _ = engine.reindex()?;
 
-    let store = Store::open(&paths.index_db())?;
-    let _ = store.search_fts("bench", 5, None, None)?;
+    let _ = engine.recall(
+        "bench",
+        RecallOptions {
+            limit: 5,
+            ..Default::default()
+        },
+    )?;
 
     let mut recall_times = Vec::new();
     for _ in 0..50 {
@@ -105,7 +108,6 @@ fn seed_quality_fixture(engine: &Blink) -> Result<(), Box<dyn std::error::Error>
         }
         engine.capture(trimmed)?;
     }
-    flush_queue_to_store(engine.paths())?;
     engine.reindex()?;
     Ok(())
 }

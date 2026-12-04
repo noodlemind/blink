@@ -14,6 +14,12 @@ pub fn print_doctor(report: &DoctorReport) {
         "  fallback queue: {} pending",
         report.fallback_pending
     );
+    if report.recovery_pending > 0 {
+        println!(
+            "  recovery buffers: {} pending (run `/recover` in REPL)",
+            report.recovery_pending
+        );
+    }
 
     if report.suggest_reindex {
         println!("  suggestion: run `blink reindex`");

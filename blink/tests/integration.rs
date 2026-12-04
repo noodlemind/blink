@@ -106,3 +106,181 @@ fn get_returns_indexed_body_without_context() {
     assert!(result.body.contains("indexed body test"));
     assert!(!result.body.contains("<!-- blink:entry -->"));
 }
+
+#[test]
+fn zettel_create_promote_and_link_unlinked_roundtrip() {
+    let (engine, _guard) = temp_engine();
+    let rec = engine
+        .capture("Fleeting thought on Zettelkasten\n  - atomic notes compound over time")
+        .unwrap();
+    engine.capture("Unlinked mention of Atomic Notes here").unwrap();
+
+    let promoted = engine
+        .promote_block(&rec.docid, Some("Atomic Notes"))
+        .unwrap();
+    assert!(promoted.note_path.exists());
+
+    let view = engine.open_node("Atomic Notes").unwrap();
+    assert_eq!(view.linked.len(), 1);
+    assert_eq!(view.unlinked.len(), 1);
+
+    engine
+        .link_unlinked(&view.unlinked[0], &view.node.title)
+        .unwrap();
+    let after = engine.open_node("Atomic Notes").unwrap();
+    assert_eq!(after.linked.len(), 2);
+    assert!(after.unlinked.is_empty());
+}
+
+#[test]
+fn external_extension_reports_missing_binary_clearly() {
+    let err = blink::cli::ext::run_external("nonexistent_ext_xyz", &[]).unwrap_err();
+    assert!(err.to_string().contains("not found"));
+}
+
+#[test]
+fn hash_tag_recall_excludes_untagged_prose_and_unifies_nodes() {
+    let (engine, _guard) = temp_engine();
+    engine
+        .capture("Just Testing the local script without a tag")
+        .unwrap();
+    engine.capture("Tracked item under #Testing").unwrap();
+    engine
+        .capture("Linked page reference [[Testing]]")
+        .unwrap();
+
+    let nodes = engine.list_nodes("Testing", 10).unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].title, "Testing");
+
+    let tag_hits = engine.recall("#Testing", RecallOptions::default()).unwrap();
+    assert_eq!(tag_hits.len(), 2);
+    assert!(tag_hits.iter().all(|h| !h.body.contains("local script")));
+    assert!(tag_hits.iter().all(|h| !h.display.starts_with("- ")));
+
+    let view = engine.open_node("Testing").unwrap();
+    assert_eq!(view.linked.len(), 2);
+    assert_eq!(view.unlinked.len(), 1);
+    assert!(view.unlinked[0].line_text.contains("local script"));
+}
+
+#[test]
+fn mentions_urls_and_future_day_scheduling_work_end_to_end() {
+    let (engine, _guard) = temp_engine();
+    let today = chrono::Local::now().date_naive();
+    let tomorrow = today + chrono::Duration::days(1);
+
+    let norm_cb = blink::adapters::checkbox::normalize_checkbox_capture(
+        "[] Review SER Data Conversion Plan with @Sarah [[tomorrow]]\nhttps://confluence/domain/page/entity",
+    )
+    .unwrap();
+    let cb_payload = blink::adapters::checkbox::create_checkbox_ref(&norm_cb);
+    engine.capture_raw(&cb_payload).unwrap();
+
+    engine
+        .capture("Just Sarah chatting untagged without an at sign")
+        .unwrap();
+    engine
+        .capture_for_date(tomorrow, "Standup reminder for tomorrow")
+        .unwrap();
+
+    // Open tasks include multiline [] task
+    let open = engine
+        .list_open_checkboxes(CheckboxListOptions::default())
+        .unwrap();
+    assert_eq!(open.len(), 1);
+    assert!(open[0].text.contains("Review SER Data Conversion Plan"));
+
+    // @Sarah resolves via unified graph and recall("@Sarah") excludes untagged prose
+    let mention_hits = engine.recall("@Sarah", RecallOptions::default()).unwrap();
+    assert_eq!(mention_hits.len(), 1);
+    assert!(mention_hits[0].body.contains("@Sarah"));
+    let sarah_view = engine.open_node("@Sarah").unwrap();
+    assert_eq!(sarah_view.linked.len(), 1);
+    assert_eq!(sarah_view.unlinked.len(), 1);
+
+    // URL lookup via list_links & FTS5 search on URL
+    let links = engine.list_links("confluence", 10).unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].url, "https://confluence/domain/page/entity");
+    assert!(links[0].context.contains("Review SER Data Conversion Plan"));
+    let fts_url = engine
+        .recall("https://confluence/domain/page/entity", RecallOptions::default())
+        .unwrap();
+    assert_eq!(fts_url.len(), 1);
+
+    // open_day(tomorrow) shows both future daily entry AND expanded [[tomorrow]] scheduled backlink
+    let day_view = engine.open_day(tomorrow).unwrap();
+    assert_eq!(day_view.entries.len(), 1);
+    assert!(day_view.entries[0].body.contains("Standup reminder"));
+    assert_eq!(day_view.scheduled.len(), 1);
+    assert!(day_view.scheduled[0]
+        .line_text
+        .contains("Review SER Data Conversion Plan"));
+
+    // recent() does NOT get crowded by future-dated notes
+    let recent = engine.recent(10, 7).unwrap();
+    assert!(recent
+        .iter()
+        .all(|r| !r.body.contains("Standup reminder for tomorrow")));
+
+    // Partial prefix search (e.g. /search mich) matches @Michael & stemmed queries match
+    engine.capture("Follow up with @Michael on rollout").unwrap();
+    engine.capture("Testing tasks in progress").unwrap();
+    let mich_hits = engine.recall("mich", RecallOptions::default()).unwrap();
+    assert_eq!(mich_hits.len(), 1);
+    assert!(mich_hits[0].body.contains("@Michael"));
+    let stem_hits = engine.recall("testing", RecallOptions::default()).unwrap();
+    assert_eq!(stem_hits.len(), 1);
+    assert!(stem_hits[0].body.contains("Testing tasks"));
+
+    // Two distinct Michaels with full names (@[Michael Simpson] and @[Michael Chen])
+    engine
+        .capture("Sync with @[Michael Simpson] on database cutover")
+        .unwrap();
+    engine
+        .capture("Review with @[Michael Chen] on UI polish")
+        .unwrap();
+
+    let michaels = engine.list_nodes("Michael", 10).unwrap();
+    assert!(michaels.iter().any(|n| n.title == "Michael Simpson"));
+    assert!(michaels.iter().any(|n| n.title == "Michael Chen"));
+
+    let simpson_hits = engine.recall("simpson", RecallOptions::default()).unwrap();
+    assert_eq!(simpson_hits.len(), 1);
+    assert!(simpson_hits[0].body.contains("Michael Simpson"));
+
+    let exact_mention_hits = engine
+        .recall("@[Michael Simpson]", RecallOptions::default())
+        .unwrap();
+    assert_eq!(exact_mention_hits.len(), 1);
+    assert!(exact_mention_hits[0].body.contains("database cutover"));
+
+    let simpson_view = engine.open_node("@[Michael Simpson]").unwrap();
+    assert_eq!(simpson_view.linked.len(), 1);
+    assert!(simpson_view.linked[0].line_text.contains("database cutover"));
+}
+
+#[test]
+fn no_index_capture_recall_and_recent_never_create_sqlite_db() {
+    let (engine, _guard) = temp_engine();
+    assert!(!engine.paths().index_db().exists());
+
+    engine.capture("solo noindex token").unwrap();
+    let hits = engine
+        .recall(
+            "noindex",
+            RecallOptions {
+                limit: 10,
+                explain: false,
+                no_index: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+
+    let recent = engine.recent_no_index(10, 7).unwrap();
+    assert_eq!(recent.len(), 1);
+    assert!(recent[0].body.contains("solo noindex token"));
+    assert!(!engine.paths().index_db().exists());
+}

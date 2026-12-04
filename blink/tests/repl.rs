@@ -1,0 +1,733 @@
+use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use blink::cli::repl::run_repl_with_io;
+use blink::engine::{Blink, CheckboxListOptions, RecallOptions};
+
+#[test]
+fn prompt_appears_without_initializing_engine_on_quit_or_eof() {
+    let called = AtomicBool::new(false);
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(b"/quit\n"), &mut out, || {
+        called.store(true, Ordering::SeqCst);
+        Blink::new()
+    })
+    .unwrap();
+    assert!(!called.load(Ordering::SeqCst));
+    assert_eq!(String::from_utf8(out).unwrap(), "\u{203a} ");
+
+    let called_eof = AtomicBool::new(false);
+    let mut out_eof = Vec::new();
+    run_repl_with_io(Cursor::new(b""), &mut out_eof, || {
+        called_eof.store(true, Ordering::SeqCst);
+        Blink::new()
+    })
+    .unwrap();
+    assert!(!called_eof.load(Ordering::SeqCst));
+    assert_eq!(String::from_utf8(out_eof).unwrap(), "\u{203a} ");
+}
+
+#[test]
+fn plain_text_captures_immediately_and_double_slash_escapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let input = b"kubernetes migration\nkubernetes follow up\n//literal slash note\n/quit\n";
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(&input[..]), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    assert!(text_out.starts_with("\u{203a} \u{2713} #"));
+
+    let eng = Blink::with_home(root);
+    let hits = eng
+        .recall("kubernetes", RecallOptions::default())
+        .unwrap();
+    assert_eq!(hits.len(), 2);
+
+    let slash_hits = eng
+        .recall("literal", RecallOptions::default())
+        .unwrap();
+    assert_eq!(slash_hits.len(), 1);
+    assert!(slash_hits[0].body.contains("/literal slash note"));
+}
+
+#[test]
+fn unknown_slash_command_does_not_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let input = b"/bogus command\n/quit\n";
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(&input[..]), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    assert!(text_out.contains("unknown command"));
+
+    let eng = Blink::with_home(root);
+    let hits = eng.recall("bogus", RecallOptions::default()).unwrap();
+    assert!(hits.is_empty());
+}
+
+#[test]
+fn repl_slash_commands_search_get_edit_delete_todo_meet_reindex_recover() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let recovery_dir = root.join("state").join("recovery");
+    std::fs::create_dir_all(&recovery_dir).unwrap();
+    std::fs::write(recovery_dir.join("12345.buf"), "recovered point alpha\n").unwrap();
+
+    let input = concat!(
+        "/help\n",
+        "alpha planning note\n",
+        "/search alpha\n",
+        "/get 1\n",
+        "/edit 1 updated alpha note\n",
+        "/recent\n",
+        "/today\n",
+        "/todo ship release\n",
+        "/todo\n",
+        "/done ship release\n",
+        "/meet Sprint Sync\n",
+        "agreed on rollout\n",
+        "/todo write docs\n",
+        "/end\n",
+        "/meet Discard Me\n",
+        "should vanish\n",
+        "/cancel\n",
+        "/recover\n",
+        "/reindex\n",
+        "/search updated\n",
+        "/delete 1\n",
+        "/search updated\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    assert!(text_out.contains("[1] #"));
+    assert!(text_out.contains("updated #"));
+    assert!(text_out.contains("ship release"));
+    assert!(text_out.contains("session: Sprint Sync"));
+    assert!(text_out.contains("\u{1f4dd} \u{203a} "));
+    assert!(text_out.contains("cancelled"));
+    assert!(text_out.contains("recovered 1 sessions"));
+    assert!(text_out.contains("reindexed "));
+    assert!(text_out.contains("deleted"));
+    assert!(text_out.contains("no matches"));
+
+    let eng = Blink::with_home(root);
+    let sprint_hits = eng.recall("rollout", RecallOptions::default()).unwrap();
+    assert_eq!(sprint_hits.len(), 1);
+    let recovered_hits = eng.recall("recovered", RecallOptions::default()).unwrap();
+    assert_eq!(recovered_hits.len(), 1);
+    let discarded = eng.recall("vanish", RecallOptions::default()).unwrap();
+    assert!(discarded.is_empty());
+}
+
+#[test]
+fn repl_roam_zoom_node_unlinked_promote_and_undo_workflows() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let input = concat!(
+        "Fleeting idea about [[Graph Thinking]]\n",
+        "/search Graph Thinking\n",
+        "/zoom 1\n",
+        "nested insight under parent\n",
+        "/today\n",
+        "Plain text mention of Graph Thinking without brackets\n",
+        "/open Graph Thinking\n",
+        "/link u1\n",
+        "/note Permanent Zettel\n",
+        "Atomic body line appended directly to note\n",
+        "/today\n",
+        "Temporary mistake\n",
+        "/undo\n",
+        "Promote candidate\n",
+        "/search Promote candidate\n",
+        "/promote 1 Promoted Zettel\n",
+        "/nodes\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    assert!(text_out.contains("zoom: Fleeting idea"));
+    assert!(text_out.contains("Linked References (1)"));
+    assert!(text_out.contains("Unlinked References (1)"));
+    assert!(text_out.contains("linked in"));
+    assert!(text_out.contains("undone #"));
+    assert!(text_out.contains("promoted #"));
+    assert!(text_out.contains("[[Permanent Zettel]]"));
+    assert!(text_out.contains("[[Promoted Zettel]]"));
+
+    let eng = Blink::with_home(root);
+    assert!(eng.recall("Temporary mistake", RecallOptions::default()).unwrap().is_empty());
+    let view = eng.open_node("Graph Thinking").unwrap();
+    assert_eq!(view.linked.len(), 2);
+    assert!(view.unlinked.is_empty());
+}
+
+#[test]
+fn omnibar_recalls_existing_captures_new_and_strips_plus_plus() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let input = concat!(
+        "hello from local install\n",
+        "local install\n",
+        "++ local install note forced\n",
+        "/search forced\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    // 1. "hello from local install" captured.
+    // 2. "local install" recalled the existing note instead of capturing a duplicate.
+    // 3. "++ local install note forced" forced capture and stripped "++".
+    assert!(text_out.contains("[1] #"));
+    assert!(text_out.contains("hello from local install"));
+    assert!(text_out.contains("local install note forced"));
+    assert!(!text_out.contains("++ local install note forced"));
+
+    let eng = Blink::with_home(root);
+    let hits = eng.recall("local install", RecallOptions::default()).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().all(|h| !h.body.contains("++")));
+}
+
+#[test]
+fn page_connect_meet_feedback_and_tag_omnibar_work_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let input = concat!(
+        "Hello World!\n",
+        "Just Testing untagged prose\n",
+        "/today\n",
+        "/meet Sprint Notes\n",
+        "Discussed API rollout\n",
+        "/link Hello World\n",
+        "/tag #ops\n",
+        "/end\n",
+        "/page Hello World\n",
+        "/connect u1\n",
+        "/today\n",
+        "[[Hello World]]\n",
+        "/today\n",
+        "#ops\n",
+        "/today\n",
+        "#brandnewtag\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    assert!(!text_out.contains("tip: /get 1"));
+    assert!(text_out.contains("Discussed API rollout [[Hello World]]"));
+    assert!(text_out.contains("Discussed API rollout [[Hello World]] #ops"));
+    assert!(text_out.contains("Linked References (1)"));
+    assert!(text_out.contains("linked in"));
+    assert!(text_out.contains("Linked References (2)"));
+    for line in text_out.lines().filter(|l| l.starts_with('[')) {
+        assert!(!line.contains("] #") || !line.contains(" - "), "unexpected stray dash in: {line}");
+    }
+
+    let eng = Blink::with_home(root);
+    let brand_new = eng.recall("#brandnewtag", RecallOptions::default()).unwrap();
+    assert_eq!(brand_new.len(), 1);
+    assert!(brand_new[0].body.contains("#brandnewtag"));
+}
+
+#[test]
+fn brackets_links_future_day_and_mentions_work_in_repl() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let input = concat!(
+        "[] Testing\n",
+        "Review SER Plan with @Sarah [[tomorrow]]\n",
+        "Check https://confluence/domain/page/entity\n",
+        "/todo\n",
+        "/links confluence\n",
+        "/day tomorrow\n",
+        "Future scheduled discussion item\n",
+        "/day tomorrow\n",
+        "/today\n",
+        "@Sarah\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    assert!(text_out.contains("Testing"));
+    assert!(text_out.contains("https://confluence/domain/page/entity"));
+    assert!(text_out.contains("Future scheduled discussion item"));
+    assert!(text_out.contains("Scheduled (1)"));
+    assert!(text_out.contains("Review SER Plan with @Sarah"));
+    assert!(text_out.contains("Linked References (1)"));
+
+    let eng = Blink::with_home(root);
+    let open = eng
+        .list_open_checkboxes(blink::engine::CheckboxListOptions::default())
+        .unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].text, "Testing");
+}
+
+#[test]
+fn bare_mention_capture_then_partial_search_with_and_without_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let input = concat!(
+        "@Michael\n",
+        "/search mich\n",
+        "/search @mich\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    let match_lines: Vec<&str> = text_out
+        .lines()
+        .filter(|l| l.contains("[1] #") && l.contains("@Michael"))
+        .collect();
+    assert_eq!(match_lines.len(), 2, "output was:\n{text_out}");
+}
+
+#[test]
+fn multiword_bracketed_mentions_disambiguate_two_michaels_in_repl() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let input = concat!(
+        "Met @[Michael Simpson] about ETL\n",
+        "Met @[Michael Chen] about Ghostty\n",
+        "/search simpson\n",
+        "/search @[Michael Chen]\n",
+        "/page Michael Simpson\n",
+        "/today\n",
+        "@[Michael Chen]\n",
+        "/today\n",
+        "@[Brand New Person]\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    assert!(text_out.contains("Michael Simpson"));
+    assert!(text_out.contains("Michael Chen"));
+    assert!(text_out.contains("Linked References (1)"));
+
+    let eng = Blink::with_home(root);
+    let nodes = eng.list_nodes("Michael", 10).unwrap();
+    assert_eq!(nodes.len(), 2);
+    let new_person = eng.open_node("Brand New Person").unwrap();
+    assert_eq!(new_person.linked.len(), 1);
+}
+
+#[test]
+fn inline_slash_day_and_wikilink_date_tasks_all_schedule_to_tomorrow() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let input = concat!(
+        "[ ] Testing to add a new task /tomorrow\n",
+        "[ ] Another item to future date /day tomorrow\n",
+        "[ ] What happens with [[tomorrow]]\n",
+        "/day tomorrow\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    assert!(text_out.contains("Scheduled (3)"), "output was:\n{text_out}");
+
+    let eng = Blink::with_home(root);
+    let open = eng
+        .list_open_checkboxes(blink::engine::CheckboxListOptions::default())
+        .unwrap();
+    assert_eq!(open.len(), 3);
+}
+
+#[test]
+fn todoist_natural_dates_on_tasks_schedule_without_brackets_or_slashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let input = concat!(
+        "[] Review SER plan tomorrow\n",
+        "/todo Send report in 3 days\n",
+        "/day tomorrow\n",
+        "/day +3d\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    assert!(
+        text_out.contains("Review SER plan [[") && text_out.contains("Scheduled (1)"),
+        "output was:\n{text_out}"
+    );
+
+    let eng = Blink::with_home(root);
+    let tomorrow = chrono::Local::now().date_naive() + chrono::Duration::days(1);
+    let in_3d = chrono::Local::now().date_naive() + chrono::Duration::days(3);
+    assert_eq!(eng.open_day(tomorrow).unwrap().scheduled.len(), 1);
+    assert_eq!(eng.open_day(in_3d).unwrap().scheduled.len(), 1);
+}
+
+#[test]
+fn edit_and_usage_errors_never_claim_unknown_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let input = concat!(
+        "Follow up with @Michael\n",
+        "/page michael\n",
+        "/edit\n",
+        "/edit michael\n",
+        "/edit #b2dbb1\n",
+        "/search\n",
+        "/bogus\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    let unknown_lines: Vec<&str> = text_out
+        .lines()
+        .filter(|l| l.contains("unknown command"))
+        .collect();
+    assert_eq!(unknown_lines.len(), 1, "output was:\n{text_out}");
+    assert!(unknown_lines[0].contains("/bogus"));
+    assert!(text_out.contains("interactive editor requires a terminal"));
+    assert!(text_out.contains("usage: /edit <#id|n> <new text>"));
+    assert!(text_out.contains("usage: /search <query>"));
+}
+
+#[test]
+fn numbered_todo_substring_and_multi_index_done_reduce_friction() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let input = concat!(
+        "[] Testing first item\n",
+        "[] Second item alpha\n",
+        "[] Third item beta\n",
+        "[] Fourth item gamma\n",
+        "/todo\n",
+        "/done 2,4\n",
+        "/done Testing\n",
+        "/done\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    assert!(text_out.contains("[1] [ ] Testing first item"), "output:\n{text_out}");
+    assert!(text_out.contains("[4] [ ] Fourth item gamma"), "output:\n{text_out}");
+    assert!(text_out.contains("\u{2713} Second item alpha"), "output:\n{text_out}");
+    assert!(text_out.contains("\u{2713} Fourth item gamma"), "output:\n{text_out}");
+    assert!(text_out.contains("\u{2713} Testing first item"), "output:\n{text_out}");
+    assert!(text_out.contains("run /done 1 or /done <text>"), "output:\n{text_out}");
+    assert!(!text_out.contains("unknown command"), "output:\n{text_out}");
+
+    // Complete remaining open item via index 1 populated by bare `/done`,
+    // then test ambiguous `/done` printing numbered choices + `/done 1` completion.
+    let input2 = concat!(
+        "/done\n",
+        "/done 1\n",
+        "[] Check invoice A\n",
+        "[] Check invoice B\n",
+        "/done invoice\n",
+        "/done 1\n",
+        "/quit\n"
+    );
+    let mut out2 = Vec::new();
+    run_repl_with_io(Cursor::new(input2.as_bytes()), &mut out2, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+    let text_out2 = String::from_utf8(out2).unwrap();
+    assert!(text_out2.contains("\u{2713} Third item beta"), "output:\n{text_out2}");
+    assert!(text_out2.contains("ambiguous \u{00b7} run /done 1"), "output:\n{text_out2}");
+    assert!(text_out2.contains("\u{2713} Check invoice A"), "output:\n{text_out2}");
+
+    let eng = Blink::with_home(root);
+    let open = eng
+        .list_open_checkboxes(blink::engine::CheckboxListOptions::default())
+        .unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].text, "Check invoice B");
+}
+
+#[test]
+fn zoomed_children_persist_and_render_in_today_zoom_search_and_survive_parent_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let input = concat!(
+        "Follow up on Approval @Michael\n",
+        "/today\n",
+        "/zoom 1\n",
+        "Adding more items under zoomed node\n",
+        "Second zoomed child\n",
+        "/today\n",
+        "/zoom 1\n",
+        "/today\n",
+        "/search zoomed\n",
+        "/today\n",
+        "/edit 1 Follow up on Approval for New Tools @Michael\n",
+        "/today\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    // Both children appear in /today, when re-entering /zoom 1, in /search zoomed, and after editing parent #1.
+    assert!(
+        text_out.contains("Adding more items under zoomed node"),
+        "output:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("Second zoomed child"),
+        "output:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("Follow up on Approval for New Tools @Michael"),
+        "output:\n{text_out}"
+    );
+    let child_occurrences = text_out.matches("Adding more items under zoomed node").count();
+    assert!(
+        child_occurrences >= 4,
+        "expected child in /today, /zoom 1, /search, and final /today (got {child_occurrences}):\n{text_out}"
+    );
+}
+
+#[test]
+fn immediate_capture_assigns_next_index_and_supports_bare_zoom() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let input = concat!(
+        "Item one\n",
+        "/today\n",
+        "Looks like I found a bug\n",
+        "/zoom 2\n",
+        "Nested details under bug\n",
+        "/today\n",
+        "Brand new parent\n",
+        "/zoom\n",
+        "Child via bare zoom\n",
+        "/today\n",
+        "/edit 2 Updated bug title\n",
+        "/zoom 2\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    assert!(
+        text_out.contains("zoom: ") && text_out.contains("Looks like I found a bug"),
+        "output:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("Nested details under bug"),
+        "output:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("Child via bare zoom"),
+        "output:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("zoom: ") && text_out.contains("Updated bug title"),
+        "output:\n{text_out}"
+    );
+}
+
+#[test]
+fn qol_six_features_rollover_defer_recurrence_template_alias_nav_and_undo_redo() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    // Seed a prior-day task to verify rollover age badges, /defer, /undo, and /redo.
+    let engine = Blink::with_home(root.clone());
+    let yesterday = chrono::Local::now().date_naive() - chrono::Duration::days(1);
+    engine
+        .capture_raw_for_date(yesterday, "- [ ] Overdue yesterday task ^a1b2c3d4e5f60001")
+        .unwrap();
+
+    let input = concat!(
+        // Feature #1 & #2: rollover age badge + /defer + /undo + /redo
+        "/todo\n",
+        "/defer 1 tomorrow\n",
+        "/undo\n",
+        "/redo\n",
+        // Feature #3 & #2: recurring task completion spawns next occurrence + /undo + /redo
+        "[] Standup every Monday at 9am\n",
+        "/done Standup\n",
+        "/undo\n",
+        "/redo\n",
+        // Feature #4: markdown template create, list, use
+        "/template new standup\n",
+        "/template\n",
+        "/template standup\n",
+        // Feature #6: page aliases + backlink resolution
+        "/page SER Data Conversion Plan\n",
+        "/alias SER\n",
+        "/today\n",
+        "[[SER]] review\n",
+        "/page ser\n",
+        // Feature #5: /back and /forward navigation jump stack
+        "/today\n",
+        "/zoom 1\n",
+        "/back\n",
+        "/forward\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    let today = chrono::Local::now().date_naive();
+    let tomorrow = today + chrono::Duration::days(1);
+
+    assert!(
+        text_out.contains("(yesterday)") && text_out.contains("Overdue yesterday task"),
+        "expected rollover badge in /todo:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("deferred") && text_out.contains(&format!("→ {tomorrow}")),
+        "expected /defer confirmation:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("↻ next:"),
+        "expected recurring spawn output:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("undone") && text_out.contains("redone"),
+        "expected /undo and /redo output:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("created template") && text_out.contains("standup.md"),
+        "expected /template create & list:\n{text_out}"
+    );
+    assert!(
+        text_out.contains(&format!("standup ({})", today.format("%Y-%m-%d")))
+            && !text_out.contains("{{cursor}}"),
+        "expected /template standup expansion:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("alias \"SER\" → [[SER Data Conversion Plan]]")
+            && text_out.contains("aka: SER")
+            && text_out.contains("Linked References (1)"),
+        "expected alias + backlink resolution:\n{text_out}"
+    );
+    assert!(
+        !text_out.contains("at oldest view")
+            && !text_out.contains("at newest view")
+            && !text_out.contains("error:"),
+        "expected /back and /forward navigation without errors:\n{text_out}"
+    );
+    assert!(
+        text_out.matches("zoom:").count() >= 2,
+        "expected /forward to return to zoomed view:\n{text_out}"
+    );
+
+    // Verify persistent markdown state after /redo of recurring completion and /defer.
+    let reloaded = Blink::with_home(root);
+    let open_todos = reloaded
+        .list_open_checkboxes(CheckboxListOptions::default())
+        .unwrap();
+    assert!(
+        open_todos
+            .iter()
+            .any(|item| item.text.contains("Overdue yesterday task")
+                && item.text.contains(&format!("[[{}]]", tomorrow.format("%Y-%m-%d")))),
+        "expected deferred date in open todos: {open_todos:#?}"
+    );
+    assert!(
+        open_todos.iter().any(|item| item.text.contains("Standup")),
+        "expected spawned recurring next occurrence after /redo: {open_todos:#?}"
+    );
+}

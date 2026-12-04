@@ -1,0 +1,2917 @@
+use std::env;
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+use crate::adapters::dates::{self, DetectedDate, DetectedRecurrence};
+use crate::adapters::graph::{NodeKind, NodeSummary};
+
+const MAX_MENU_ITEMS: usize = 6;
+const MAX_LIVE_MATCHES: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlashSpec {
+    pub name: &'static str,
+    pub usage: &'static str,
+    pub description: &'static str,
+    pub takes_args: bool,
+}
+
+pub const SLASH_COMMANDS: &[SlashSpec] = &[
+    SlashSpec {
+        name: "/page",
+        usage: "[name]",
+        description: "list pages or open page & backlinks",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/today",
+        usage: "",
+        description: "show & focus today's daily note",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/day",
+        usage: "<date>",
+        description: "open or create date (tomorrow, Dec 10, +3d)",
+        takes_args: true,
+    },
+    SlashSpec {
+        name: "/recent",
+        usage: "[days]",
+        description: "recent entries (default 7d)",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/search",
+        usage: "<query>",
+        description: "find blocks & notes",
+        takes_args: true,
+    },
+    SlashSpec {
+        name: "/links",
+        usage: "[query]",
+        description: "list saved URLs & web links",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/zoom",
+        usage: "[#id|n]",
+        description: "zoom into last or selected block to nest children",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/promote",
+        usage: "<#id|n> [title]",
+        description: "turn daily block into zettel",
+        takes_args: true,
+    },
+    SlashSpec {
+        name: "/todo",
+        usage: "[text]",
+        description: "list or add a task",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/done",
+        usage: "[n|text|#ref]",
+        description: "complete a task (live picker)",
+        takes_args: true,
+    },
+    SlashSpec {
+        name: "/defer",
+        usage: "<#ref|n> <date>",
+        description: "reschedule an open task",
+        takes_args: true,
+    },
+    SlashSpec {
+        name: "/template",
+        usage: "[name|new <name>]",
+        description: "insert or create markdown snippet",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/alias",
+        usage: "<name>",
+        description: "add alias/acronym to current page",
+        takes_args: true,
+    },
+    SlashSpec {
+        name: "/back",
+        usage: "",
+        description: "navigate to previous view",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/meet",
+        usage: "[title]",
+        description: "start meeting session",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/edit",
+        usage: "[page|#id [text]]",
+        description: "edit page/day in $EDITOR or replace entry",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/rm",
+        usage: "<#id|n>",
+        description: "delete an entry",
+        takes_args: true,
+    },
+    SlashSpec {
+        name: "/undo",
+        usage: "",
+        description: "undo last capture or task action",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/redo",
+        usage: "",
+        description: "redo last undone action",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/help",
+        usage: "",
+        description: "show commands & shortcuts",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/quit",
+        usage: "",
+        description: "exit blink",
+        takes_args: false,
+    },
+];
+
+pub const MEET_SLASH_COMMANDS: &[SlashSpec] = &[
+    SlashSpec {
+        name: "/end",
+        usage: "",
+        description: "save meeting session",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/cancel",
+        usage: "",
+        description: "discard meeting session",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/todo",
+        usage: "[text]",
+        description: "add or mark line as task",
+        takes_args: true,
+    },
+    SlashSpec {
+        name: "/tag",
+        usage: "<name>",
+        description: "append #tag to previous line",
+        takes_args: true,
+    },
+    SlashSpec {
+        name: "/link",
+        usage: "<page>",
+        description: "append [[link]] to previous line",
+        takes_args: true,
+    },
+    SlashSpec {
+        name: "/help",
+        usage: "",
+        description: "show meeting commands",
+        takes_args: false,
+    },
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComposerMode {
+    Today {
+        date: String,
+    },
+    Day {
+        iso_date: String,
+        label: String,
+    },
+    Zoom {
+        date_label: String,
+        path: PathBuf,
+        parent_line: u32,
+        parent_preview: String,
+    },
+    Node {
+        title: String,
+        path: Option<PathBuf>,
+        backlinks: usize,
+        unlinked: usize,
+    },
+    Meeting {
+        title: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchItemKind {
+    Node,
+    Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchPopupItem {
+    pub kind: SearchItemKind,
+    pub docid: String,
+    pub title: String,
+    pub label: String,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkPickerKind {
+    Wikilink,
+    Tag,
+    Mention,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoSuggestion {
+    pub ref_id: String,
+    pub text: String,
+    pub date_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WikiSuggestion {
+    pub title: String,
+    pub kind: Option<NodeKind>,
+    pub backlink_count: u32,
+    pub is_create: bool,
+    pub custom_meta: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyEvent {
+    Char(char),
+    Enter,
+    Newline,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    WordLeft,
+    WordRight,
+    AltLeft,
+    AltRight,
+    Tab,
+    BackTab,
+    Esc,
+    CtrlA,
+    CtrlC,
+    CtrlD,
+    CtrlE,
+    CtrlG,
+    CtrlK,
+    CtrlL,
+    CtrlR,
+    CtrlS,
+    CtrlU,
+    CtrlW,
+    Paste(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComposerOutcome {
+    Continue,
+    Submit(String),
+    ForceCapture(String),
+    OpenSearchHit(SearchPopupItem),
+    EditSearchHit(SearchPopupItem),
+    OpenEditor(String),
+    UndoLast,
+    NavBack,
+    NavForward,
+    RedrawFull,
+    Exit,
+}
+
+#[derive(Debug, Clone)]
+pub struct ComposerState {
+    pub buffer: String,
+    pub cursor: usize,
+    pub mode: ComposerMode,
+    pub selected_idx: usize,
+    pub selected_match: Option<usize>,
+    pub menu_dismissed: bool,
+    pub notice: Option<String>,
+    pub live_matches: Vec<SearchPopupItem>,
+    pub done_items: Vec<TodoSuggestion>,
+    pub wiki_items: Vec<WikiSuggestion>,
+    pub picker_kind: Option<LinkPickerKind>,
+    pub task_date: Option<DetectedDate>,
+    pub task_recurrence: Option<DetectedRecurrence>,
+    task_date_dismissed: bool,
+    pasted_literal: bool,
+    history: Vec<String>,
+    history_loaded: bool,
+    history_pos: Option<usize>,
+    draft_backup: String,
+    esc_empty_armed: bool,
+}
+
+pub trait ComposerCallbacks {
+    fn load_history(&mut self) -> Vec<String>;
+    fn live_search(&mut self, query: &str) -> Vec<SearchPopupItem>;
+    fn suggest_nodes(&mut self, query: &str) -> Vec<NodeSummary>;
+    fn suggest_open_todos(&mut self, _query: &str) -> Vec<TodoSuggestion> {
+        Vec::new()
+    }
+}
+
+impl ComposerState {
+    pub fn new(today_label: String) -> Self {
+        Self {
+            buffer: String::new(),
+            cursor: 0,
+            mode: ComposerMode::Today { date: today_label },
+            selected_idx: 0,
+            selected_match: None,
+            menu_dismissed: false,
+            notice: None,
+            live_matches: Vec::new(),
+            done_items: Vec::new(),
+            wiki_items: Vec::new(),
+            picker_kind: None,
+            task_date: None,
+            task_recurrence: None,
+            task_date_dismissed: false,
+            pasted_literal: false,
+            history: Vec::new(),
+            history_loaded: false,
+            history_pos: None,
+            draft_backup: String::new(),
+            esc_empty_armed: false,
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: ComposerMode) {
+        self.mode = mode;
+        self.menu_dismissed = false;
+        self.selected_idx = 0;
+        self.selected_match = None;
+        self.done_items.clear();
+        self.task_date = None;
+        self.task_recurrence = None;
+        self.task_date_dismissed = false;
+        self.pasted_literal = false;
+        self.notice = None;
+        self.esc_empty_armed = false;
+    }
+
+    pub fn set_draft(&mut self, text: String) {
+        self.set_draft_with_cursor(text, None);
+    }
+
+    pub fn set_draft_with_cursor(&mut self, text: String, cursor_pos: Option<usize>) {
+        self.buffer = text;
+        let len = self.buffer.len();
+        let requested = cursor_pos.unwrap_or(len).min(len);
+        self.cursor = if self.buffer.is_char_boundary(requested) {
+            requested
+        } else {
+            len
+        };
+        self.menu_dismissed = false;
+        self.selected_idx = 0;
+        self.selected_match = None;
+        self.done_items.clear();
+        self.task_date = None;
+        self.task_recurrence = None;
+        self.task_date_dismissed = false;
+        self.pasted_literal = false;
+        self.esc_empty_armed = false;
+    }
+
+    /// Populate and open the live `/done ` task completion picker. Returns `false` if no open items exist.
+    pub fn open_done_picker<C: ComposerCallbacks>(&mut self, cb: &mut C) -> bool {
+        let items = cb.suggest_open_todos("");
+        if items.is_empty() {
+            return false;
+        }
+        self.buffer = "/done ".to_string();
+        self.cursor = self.buffer.len();
+        self.menu_dismissed = false;
+        self.selected_idx = 0;
+        self.selected_match = None;
+        self.live_matches.clear();
+        self.wiki_items.clear();
+        self.picker_kind = None;
+        self.task_date = None;
+        self.task_date_dismissed = false;
+        self.notice = None;
+        self.esc_empty_armed = false;
+        self.done_items = items;
+        true
+    }
+
+    pub fn active_done_query(&self) -> Option<String> {
+        if self.menu_dismissed
+            || matches!(self.mode, ComposerMode::Meeting { .. })
+            || self.buffer.contains('\n')
+        {
+            return None;
+        }
+        let arg = self
+            .buffer
+            .strip_prefix("/done ")
+            .or_else(|| self.buffer.strip_prefix("/todo done "))?;
+        let trimmed = arg.trim();
+        if trimmed.starts_with('#') {
+            return None;
+        }
+        let tokens: Vec<&str> = trimmed
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !tokens.is_empty() && tokens.iter().all(|t| t.parse::<usize>().is_ok_and(|n| n >= 1)) {
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
+
+    pub fn push_history(&mut self, entry: &str) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.history.last().is_some_and(|last| last == trimmed) {
+            return;
+        }
+        self.history.push(trimmed.to_string());
+    }
+
+    pub fn active_catalog(&self) -> &'static [SlashSpec] {
+        match self.mode {
+            ComposerMode::Meeting { .. } => MEET_SLASH_COMMANDS,
+            _ => SLASH_COMMANDS,
+        }
+    }
+
+    pub fn is_explicit_search(&self) -> bool {
+        !matches!(self.mode, ComposerMode::Meeting { .. })
+            && !self.buffer.contains('\n')
+            && self.buffer.starts_with('?')
+    }
+
+    pub fn is_omnibar_lookup_eligible(&self) -> bool {
+        if self.menu_dismissed
+            || !matches!(self.mode, ComposerMode::Today { .. })
+            || self.buffer.contains('\n')
+        {
+            return false;
+        }
+        let trimmed = self.buffer.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 160
+            || trimmed.starts_with('/')
+            || trimmed.starts_with("++")
+            || is_task_prefix(trimmed)
+            || self.active_wikilink_query().is_some()
+            || self.active_tag_query().is_some()
+            || self.active_mention_query().is_some()
+        {
+            return false;
+        }
+        true
+    }
+
+    pub fn active_wikilink_query(&self) -> Option<(usize, String)> {
+        if self.menu_dismissed {
+            return None;
+        }
+        let line_start = self.current_line_start();
+        let before = &self.buffer[line_start..self.cursor];
+        let open_rel = before.rfind("[[")?;
+        if open_rel > 0 && matches!(before.as_bytes()[open_rel - 1], b'@' | b'#') {
+            return None;
+        }
+        let after_open = &before[open_rel + 2..];
+        if after_open.contains("]]") {
+            return None;
+        }
+        Some((line_start + open_rel, after_open.to_string()))
+    }
+
+    pub fn active_tag_query(&self) -> Option<(usize, String)> {
+        if self.menu_dismissed || self.active_wikilink_query().is_some() {
+            return None;
+        }
+        if self.buffer.starts_with('/') && !self.buffer.starts_with("//") {
+            let allowed = self.buffer.starts_with("/capture ")
+                || self.buffer.starts_with("/c ")
+                || self.buffer.starts_with("/todo ")
+                || self.buffer.starts_with("/tag ");
+            if !allowed {
+                return None;
+            }
+        }
+        self.active_sigil_query('#', |b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/')
+        })
+    }
+
+    pub fn active_mention_query(&self) -> Option<(usize, String)> {
+        if self.menu_dismissed
+            || self.active_wikilink_query().is_some()
+            || self.active_tag_query().is_some()
+        {
+            return None;
+        }
+        if self.buffer.starts_with('/') && !self.buffer.starts_with("//") {
+            let allowed = self.buffer.starts_with("/capture ")
+                || self.buffer.starts_with("/c ")
+                || self.buffer.starts_with("/todo ");
+            if !allowed {
+                return None;
+            }
+        }
+        self.active_sigil_query('@', |b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+        })
+    }
+
+    fn active_sigil_query(
+        &self,
+        sigil: char,
+        allowed_byte: fn(u8) -> bool,
+    ) -> Option<(usize, String)> {
+        let line_start = self.current_line_start();
+        let before = &self.buffer[line_start..self.cursor];
+        let sig_rel = before.rfind(sigil)?;
+        let boundary_ok = sig_rel == 0
+            || matches!(
+                before.as_bytes()[sig_rel - 1],
+                b' ' | b'\t' | b'(' | b'[' | b',' | b':'
+            );
+        if !boundary_ok {
+            return None;
+        }
+        let after = &before[sig_rel + 1..];
+        if let Some(bracketed) = after.strip_prefix('[') {
+            let query = bracketed.strip_prefix('[').unwrap_or(bracketed);
+            if query.contains(']') {
+                return None;
+            }
+            return Some((line_start + sig_rel, query.to_string()));
+        }
+        let first = after.as_bytes().first().copied()?;
+        if !first.is_ascii_alphabetic() {
+            return None;
+        }
+        if !after.bytes().all(allowed_byte) {
+            return None;
+        }
+        Some((line_start + sig_rel, after.to_string()))
+    }
+
+    pub fn filtered_commands(&self) -> Vec<&'static SlashSpec> {
+        if self.menu_dismissed
+            || self.buffer.contains('\n')
+            || self.buffer.starts_with("//")
+            || !self.buffer.starts_with('/')
+            || self.buffer.chars().any(char::is_whitespace)
+        {
+            return Vec::new();
+        }
+
+        let needle = self.buffer.to_ascii_lowercase();
+        let catalog = self.active_catalog();
+
+        let mut prefix_matches: Vec<&'static SlashSpec> = catalog
+            .iter()
+            .filter(|spec| spec.name.starts_with(&needle))
+            .collect();
+
+        if prefix_matches.is_empty() && needle.len() > 1 {
+            let query = &needle[1..];
+            prefix_matches = catalog
+                .iter()
+                .filter(|spec| spec.name[1..].contains(query) || spec.description.contains(query))
+                .collect();
+        }
+
+        prefix_matches
+    }
+
+    /// Fish-style inline ghost suffix for slash commands when cursor is at the end of the buffer.
+    pub fn slash_ghost_suffix(&self) -> Option<&'static str> {
+        if self.cursor != self.buffer.len() || self.buffer.len() < 2 {
+            return None;
+        }
+        let cmds = self.filtered_commands();
+        let first = cmds.first()?;
+        first.name.strip_prefix(&self.buffer)
+    }
+
+    pub fn apply_key<C: ComposerCallbacks>(&mut self, key: KeyEvent, cb: &mut C) -> ComposerOutcome {
+        self.notice = None;
+        if key != KeyEvent::Esc {
+            self.esc_empty_armed = false;
+        }
+
+        let explicit_search = self.is_explicit_search();
+        let done_open = !explicit_search && !self.menu_dismissed && !self.done_items.is_empty();
+        let picker_open = !explicit_search
+            && !done_open
+            && !self.menu_dismissed
+            && self.picker_kind.is_some()
+            && !self.wiki_items.is_empty();
+        let slash_matches = if !explicit_search && !done_open && !picker_open {
+            self.filtered_commands()
+        } else {
+            Vec::new()
+        };
+        let slash_open = !slash_matches.is_empty();
+        let matches_visible = !done_open
+            && !picker_open
+            && !slash_open
+            && !self.live_matches.is_empty()
+            && !self.menu_dismissed;
+
+        match key {
+            KeyEvent::CtrlC => {
+                if self.buffer.is_empty() {
+                    return ComposerOutcome::Exit;
+                }
+                self.clear_buffer();
+                self.notice = Some("cleared · ctrl+c again or ctrl+d to exit".into());
+                ComposerOutcome::Continue
+            }
+            KeyEvent::CtrlD => {
+                if self.buffer.is_empty() {
+                    return ComposerOutcome::Exit;
+                }
+                self.delete_char_at_cursor();
+                self.after_edit(cb);
+                ComposerOutcome::Continue
+            }
+            KeyEvent::CtrlS => {
+                if self.buffer.trim().is_empty() {
+                    return ComposerOutcome::Continue;
+                }
+                self.apply_detected_task_date_to_buffer();
+                let text = self
+                    .buffer
+                    .trim()
+                    .strip_prefix("++")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| self.buffer.clone());
+                self.clear_buffer();
+                if text.trim().is_empty() {
+                    ComposerOutcome::Continue
+                } else {
+                    ComposerOutcome::ForceCapture(text)
+                }
+            }
+            KeyEvent::CtrlG => {
+                let draft = std::mem::take(&mut self.buffer);
+                self.clear_buffer();
+                ComposerOutcome::OpenEditor(draft)
+            }
+            KeyEvent::CtrlL => ComposerOutcome::RedrawFull,
+            KeyEvent::CtrlR => {
+                if self.buffer.is_empty() && !matches!(self.mode, ComposerMode::Meeting { .. }) {
+                    self.buffer.push('?');
+                    self.cursor = 1;
+                    self.after_edit(cb);
+                }
+                ComposerOutcome::Continue
+            }
+            KeyEvent::CtrlE => {
+                if matches_visible {
+                    if let Some(idx) = self.selected_match {
+                        let chosen = self.live_matches[idx.min(self.live_matches.len() - 1)].clone();
+                        if chosen.kind == SearchItemKind::Block {
+                            self.clear_buffer();
+                            return ComposerOutcome::EditSearchHit(chosen);
+                        }
+                    }
+                }
+                self.cursor = self.current_line_end();
+                ComposerOutcome::Continue
+            }
+            KeyEvent::Esc => {
+                if explicit_search {
+                    self.clear_buffer();
+                    return ComposerOutcome::Continue;
+                }
+                if picker_open || slash_open || done_open || matches_visible {
+                    self.menu_dismissed = true;
+                    self.selected_match = None;
+                    return ComposerOutcome::Continue;
+                }
+                if self.task_recurrence.is_some() {
+                    self.task_date_dismissed = true;
+                    self.task_recurrence = None;
+                    self.notice = Some("kept recurrence literal \u{00b7} press enter to save".into());
+                    return ComposerOutcome::Continue;
+                }
+                if self.task_date.is_some() {
+                    self.task_date_dismissed = true;
+                    self.task_date = None;
+                    self.notice = Some("kept date literal \u{00b7} press enter to save".into());
+                    return ComposerOutcome::Continue;
+                }
+                if !self.buffer.is_empty() {
+                    self.clear_buffer();
+                    return ComposerOutcome::Continue;
+                }
+                if self.esc_empty_armed {
+                    self.esc_empty_armed = false;
+                    return ComposerOutcome::UndoLast;
+                }
+                self.esc_empty_armed = true;
+                self.notice = Some("press esc again to undo last capture".into());
+                ComposerOutcome::Continue
+            }
+            KeyEvent::Tab => {
+                if done_open {
+                    let chosen =
+                        &self.done_items[self.selected_idx.min(self.done_items.len() - 1)];
+                    let short: String = chosen.ref_id.chars().take(6).collect();
+                    self.buffer = format!("/done #{short}");
+                    self.cursor = self.buffer.len();
+                    self.done_items.clear();
+                    self.menu_dismissed = true;
+                    return ComposerOutcome::Continue;
+                }
+                if picker_open {
+                    let chosen =
+                        self.wiki_items[self.selected_idx.min(self.wiki_items.len() - 1)].clone();
+                    match self.picker_kind {
+                        Some(LinkPickerKind::Tag) => self.insert_tag(&chosen.title),
+                        Some(LinkPickerKind::Mention) => self.insert_mention(
+                            &chosen.title,
+                            chosen.kind == Some(NodeKind::Daily),
+                        ),
+                        _ => self.insert_wikilink(&chosen.title),
+                    }
+                    self.after_edit(cb);
+                    return ComposerOutcome::Continue;
+                }
+                if slash_open {
+                    let chosen = slash_matches[self.selected_idx.min(slash_matches.len() - 1)];
+                    self.complete_command(chosen);
+                    self.after_edit(cb);
+                    return ComposerOutcome::Continue;
+                }
+                if self.buffer.contains('\n') {
+                    let line_start = self.current_line_start();
+                    self.buffer.insert_str(line_start, "  ");
+                    self.cursor += 2;
+                    self.after_edit(cb);
+                }
+                ComposerOutcome::Continue
+            }
+            KeyEvent::BackTab => {
+                if done_open {
+                    let len = self.done_items.len();
+                    self.selected_idx = if self.selected_idx == 0 {
+                        len - 1
+                    } else {
+                        self.selected_idx - 1
+                    };
+                    return ComposerOutcome::Continue;
+                }
+                if picker_open {
+                    let len = self.wiki_items.len();
+                    self.selected_idx = if self.selected_idx == 0 {
+                        len - 1
+                    } else {
+                        self.selected_idx - 1
+                    };
+                    return ComposerOutcome::Continue;
+                }
+                if slash_open {
+                    let len = slash_matches.len();
+                    self.selected_idx = if self.selected_idx == 0 {
+                        len - 1
+                    } else {
+                        self.selected_idx - 1
+                    };
+                    return ComposerOutcome::Continue;
+                }
+                if self.buffer.contains('\n') {
+                    let line_start = self.current_line_start();
+                    if self.buffer[line_start..].starts_with("  ") {
+                        self.buffer.drain(line_start..line_start + 2);
+                        self.cursor = self.cursor.saturating_sub(2).max(line_start);
+                        self.after_edit(cb);
+                    }
+                }
+                ComposerOutcome::Continue
+            }
+            KeyEvent::Up => {
+                if done_open {
+                    let len = self.done_items.len();
+                    self.selected_idx = if self.selected_idx == 0 {
+                        len - 1
+                    } else {
+                        self.selected_idx - 1
+                    };
+                    return ComposerOutcome::Continue;
+                }
+                if picker_open {
+                    let len = self.wiki_items.len();
+                    self.selected_idx = if self.selected_idx == 0 {
+                        len - 1
+                    } else {
+                        self.selected_idx - 1
+                    };
+                    return ComposerOutcome::Continue;
+                }
+                if slash_open {
+                    let len = slash_matches.len();
+                    self.selected_idx = if self.selected_idx == 0 {
+                        len - 1
+                    } else {
+                        self.selected_idx - 1
+                    };
+                    return ComposerOutcome::Continue;
+                }
+                if matches_visible {
+                    match self.selected_match {
+                        Some(0) => {
+                            self.selected_match = if explicit_search {
+                                Some(self.live_matches.len() - 1)
+                            } else {
+                                None
+                            };
+                            return ComposerOutcome::Continue;
+                        }
+                        Some(i) => {
+                            self.selected_match = Some(i - 1);
+                            return ComposerOutcome::Continue;
+                        }
+                        None => {}
+                    }
+                }
+                if self.cursor_on_first_line() {
+                    self.history_up(cb);
+                    self.refresh_popups(cb);
+                } else {
+                    self.move_line_vertical(-1);
+                }
+                ComposerOutcome::Continue
+            }
+            KeyEvent::Down => {
+                if done_open {
+                    self.selected_idx = (self.selected_idx + 1) % self.done_items.len();
+                    return ComposerOutcome::Continue;
+                }
+                if picker_open {
+                    self.selected_idx = (self.selected_idx + 1) % self.wiki_items.len();
+                    return ComposerOutcome::Continue;
+                }
+                if slash_open {
+                    self.selected_idx = (self.selected_idx + 1) % slash_matches.len();
+                    return ComposerOutcome::Continue;
+                }
+                if matches_visible {
+                    let next = match self.selected_match {
+                        None => 0,
+                        Some(i) => (i + 1) % self.live_matches.len(),
+                    };
+                    self.selected_match = Some(next);
+                    return ComposerOutcome::Continue;
+                }
+                if self.cursor_on_last_line() {
+                    self.history_down();
+                    self.refresh_popups(cb);
+                } else {
+                    self.move_line_vertical(1);
+                }
+                ComposerOutcome::Continue
+            }
+            KeyEvent::Enter => {
+                if self.cursor == self.buffer.len() && self.buffer.ends_with('\\') {
+                    self.buffer.pop();
+                    self.cursor = self.buffer.len();
+                    self.insert_newline_smart();
+                    self.after_edit(cb);
+                    return ComposerOutcome::Continue;
+                }
+
+                if matches_visible {
+                    if let Some(idx) = self.selected_match {
+                        let chosen = self.live_matches[idx.min(self.live_matches.len() - 1)].clone();
+                        self.clear_buffer();
+                        return ComposerOutcome::OpenSearchHit(chosen);
+                    }
+                }
+
+                if explicit_search {
+                    let q = self.buffer[1..].trim().to_string();
+                    self.clear_buffer();
+                    if q.is_empty() {
+                        return ComposerOutcome::Continue;
+                    }
+                    return ComposerOutcome::Submit(format!("/search {q}"));
+                }
+
+                if done_open {
+                    let chosen =
+                        self.done_items[self.selected_idx.min(self.done_items.len() - 1)].clone();
+                    self.clear_buffer();
+                    return ComposerOutcome::Submit(format!("/done #{}", chosen.ref_id));
+                }
+
+                if picker_open {
+                    let chosen =
+                        self.wiki_items[self.selected_idx.min(self.wiki_items.len() - 1)].clone();
+                    match self.picker_kind {
+                        Some(LinkPickerKind::Tag) => self.insert_tag(&chosen.title),
+                        Some(LinkPickerKind::Mention) => self.insert_mention(
+                            &chosen.title,
+                            chosen.kind == Some(NodeKind::Daily),
+                        ),
+                        _ => self.insert_wikilink(&chosen.title),
+                    }
+                    self.after_edit(cb);
+                    return ComposerOutcome::Continue;
+                }
+
+                if slash_open {
+                    let chosen = slash_matches[self.selected_idx.min(slash_matches.len() - 1)];
+                    let exact = self.buffer.eq_ignore_ascii_case(chosen.name);
+                    if !exact && chosen.takes_args {
+                        self.complete_command(chosen);
+                        self.after_edit(cb);
+                        return ComposerOutcome::Continue;
+                    }
+                    let submitted = chosen.name.to_string();
+                    self.clear_buffer();
+                    return ComposerOutcome::Submit(submitted);
+                }
+
+                self.apply_detected_task_date_to_buffer();
+                let submitted = std::mem::take(&mut self.buffer);
+                self.clear_buffer();
+                ComposerOutcome::Submit(submitted)
+            }
+            KeyEvent::Newline => {
+                self.insert_newline_smart();
+                self.after_edit(cb);
+                ComposerOutcome::Continue
+            }
+            KeyEvent::Paste(text) => {
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                self.pasted_literal = normalized.contains('\n')
+                    || normalized.contains("```")
+                    || normalized.trim_start().starts_with('/');
+                self.insert_str(&normalized);
+                self.after_edit(cb);
+                if self.pasted_literal {
+                    self.menu_dismissed = true;
+                    self.selected_match = None;
+                    self.task_date = None;
+                    self.task_recurrence = None;
+                    self.task_date_dismissed = true;
+                }
+                ComposerOutcome::Continue
+            }
+            KeyEvent::Char(ch) => {
+                let mut tmp = [0u8; 4];
+                let s = ch.encode_utf8(&mut tmp);
+                self.insert_str(s);
+                self.after_edit(cb);
+                ComposerOutcome::Continue
+            }
+            KeyEvent::Backspace => {
+                self.backspace();
+                self.after_edit(cb);
+                ComposerOutcome::Continue
+            }
+            KeyEvent::Delete => {
+                self.delete_char_at_cursor();
+                self.after_edit(cb);
+                ComposerOutcome::Continue
+            }
+            KeyEvent::Left => {
+                if self.cursor > 0 {
+                    self.cursor = prev_char_boundary(&self.buffer, self.cursor);
+                }
+                ComposerOutcome::Continue
+            }
+            KeyEvent::Right => {
+                if let Some(ghost) = self.slash_ghost_suffix() {
+                    self.insert_str(ghost);
+                    self.after_edit(cb);
+                } else if self.cursor < self.buffer.len() {
+                    self.cursor = next_char_boundary(&self.buffer, self.cursor);
+                }
+                ComposerOutcome::Continue
+            }
+            KeyEvent::Home | KeyEvent::CtrlA => {
+                self.cursor = self.current_line_start();
+                ComposerOutcome::Continue
+            }
+            KeyEvent::End => {
+                self.cursor = self.current_line_end();
+                ComposerOutcome::Continue
+            }
+            KeyEvent::WordLeft => {
+                self.cursor = self.prev_word_boundary();
+                ComposerOutcome::Continue
+            }
+            KeyEvent::WordRight => {
+                self.cursor = self.next_word_boundary();
+                ComposerOutcome::Continue
+            }
+            KeyEvent::AltLeft => {
+                if self.buffer.is_empty() {
+                    return ComposerOutcome::NavBack;
+                }
+                self.cursor = self.prev_word_boundary();
+                ComposerOutcome::Continue
+            }
+            KeyEvent::AltRight => {
+                if self.buffer.is_empty() {
+                    return ComposerOutcome::NavForward;
+                }
+                self.cursor = self.next_word_boundary();
+                ComposerOutcome::Continue
+            }
+            KeyEvent::CtrlW => {
+                let start = self.prev_word_boundary();
+                if start < self.cursor {
+                    self.buffer.drain(start..self.cursor);
+                    self.cursor = start;
+                    self.after_edit(cb);
+                }
+                ComposerOutcome::Continue
+            }
+            KeyEvent::CtrlU => {
+                let start = self.current_line_start();
+                if start < self.cursor {
+                    self.buffer.drain(start..self.cursor);
+                    self.cursor = start;
+                    self.after_edit(cb);
+                }
+                ComposerOutcome::Continue
+            }
+            KeyEvent::CtrlK => {
+                let end = self.current_line_end();
+                if self.cursor < end {
+                    self.buffer.drain(self.cursor..end);
+                    self.after_edit(cb);
+                }
+                ComposerOutcome::Continue
+            }
+        }
+    }
+
+    fn insert_newline_smart(&mut self) {
+        let cur_start = self.current_line_start();
+        let cur_line = &self.buffer[cur_start..self.cursor];
+        let indent_spaces = cur_line.bytes().take_while(|b| *b == b' ').count();
+        let next_line = if !cur_line.trim().is_empty() && cur_start == 0 {
+            "\n  - ".to_string()
+        } else if cur_line.trim_start().starts_with("- ") {
+            format!("\n{}- ", " ".repeat(indent_spaces))
+        } else {
+            "\n".to_string()
+        };
+        self.insert_str(&next_line);
+    }
+
+    fn insert_wikilink(&mut self, title: &str) {
+        if let Some((bracket_start, _)) = self.active_wikilink_query() {
+            let replacement = format!("[[{title}]]");
+            self.buffer
+                .replace_range(bracket_start..self.cursor, &replacement);
+            self.cursor = bracket_start + replacement.len();
+            self.wiki_items.clear();
+            self.picker_kind = None;
+            self.menu_dismissed = false;
+            self.selected_idx = 0;
+        }
+    }
+
+    fn insert_tag(&mut self, title: &str) {
+        if let Some((hash_start, _)) = self.active_tag_query() {
+            let replacement = if title.chars().any(char::is_whitespace) {
+                format!("#[{title}] ")
+            } else {
+                format!("#{title} ")
+            };
+            self.buffer
+                .replace_range(hash_start..self.cursor, &replacement);
+            self.cursor = hash_start + replacement.len();
+            self.wiki_items.clear();
+            self.picker_kind = None;
+            self.menu_dismissed = false;
+            self.selected_idx = 0;
+        }
+    }
+
+    fn insert_mention(&mut self, title: &str, is_daily: bool) {
+        if let Some((at_start, _)) = self.active_mention_query() {
+            let replacement = if is_daily {
+                format!("[[{title}]] ")
+            } else if title.chars().any(char::is_whitespace) {
+                format!("@[{title}] ")
+            } else {
+                format!("@{title} ")
+            };
+            self.buffer
+                .replace_range(at_start..self.cursor, &replacement);
+            self.cursor = at_start + replacement.len();
+            self.wiki_items.clear();
+            self.picker_kind = None;
+            self.menu_dismissed = false;
+            self.selected_idx = 0;
+        }
+    }
+
+    fn after_edit<C: ComposerCallbacks>(&mut self, cb: &mut C) {
+        self.history_pos = None;
+        self.refresh_popups(cb);
+    }
+
+    fn refresh_popups<C: ComposerCallbacks>(&mut self, cb: &mut C) {
+        self.menu_dismissed = false;
+        self.selected_idx = 0;
+
+        if self.is_explicit_search() {
+            let q = self.buffer[1..].trim();
+            self.live_matches = if q.is_empty() {
+                Vec::new()
+            } else {
+                cb.live_search(q)
+                    .into_iter()
+                    .take(MAX_LIVE_MATCHES)
+                    .collect()
+            };
+            self.selected_match = if self.live_matches.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
+            self.wiki_items.clear();
+            self.picker_kind = None;
+            return;
+        }
+
+        if let Some(query) = self.active_done_query() {
+            self.live_matches.clear();
+            self.selected_match = None;
+            self.wiki_items.clear();
+            self.picker_kind = None;
+            self.task_date = None;
+            self.done_items = cb.suggest_open_todos(&query);
+            return;
+        }
+        self.done_items.clear();
+
+        if let Some((_, query)) = self.active_wikilink_query() {
+            self.live_matches.clear();
+            self.selected_match = None;
+            self.picker_kind = Some(LinkPickerKind::Wikilink);
+            let mut items = build_picker_suggestions(cb.suggest_nodes(&query), &query);
+            let today = chrono::Local::now().date_naive();
+            if let Some((iso, hint)) = crate::adapters::dates::suggest_date_for_query(&query, today)
+            {
+                if !items.iter().any(|i| i.title == iso && !i.is_create) {
+                    items.insert(
+                        0,
+                        WikiSuggestion {
+                            title: iso,
+                            kind: Some(NodeKind::Daily),
+                            backlink_count: 0,
+                            is_create: false,
+                            custom_meta: Some(hint),
+                        },
+                    );
+                }
+                items.truncate(MAX_MENU_ITEMS);
+            }
+            self.wiki_items = items;
+            return;
+        }
+
+        if let Some((_, query)) = self.active_tag_query() {
+            self.live_matches.clear();
+            self.selected_match = None;
+            self.picker_kind = Some(LinkPickerKind::Tag);
+            self.wiki_items = build_picker_suggestions(cb.suggest_nodes(&query), &query);
+            return;
+        }
+
+        if let Some((_, query)) = self.active_mention_query() {
+            self.live_matches.clear();
+            self.selected_match = None;
+            self.picker_kind = Some(LinkPickerKind::Mention);
+            let mut items = build_picker_suggestions(cb.suggest_nodes(&query), &query);
+            let today = chrono::Local::now().date_naive();
+            if let Some((iso, hint)) = crate::adapters::dates::suggest_date_for_query(&query, today)
+            {
+                if !items.iter().any(|i| i.title == iso && !i.is_create) {
+                    items.insert(
+                        0,
+                        WikiSuggestion {
+                            title: iso,
+                            kind: Some(NodeKind::Daily),
+                            backlink_count: 0,
+                            is_create: false,
+                            custom_meta: Some(hint),
+                        },
+                    );
+                }
+                items.truncate(MAX_MENU_ITEMS);
+            }
+            self.wiki_items = items;
+            return;
+        }
+
+        self.wiki_items.clear();
+        self.picker_kind = None;
+
+        if !self.is_explicit_search()
+            && self.picker_kind.is_none()
+            && !matches!(self.mode, ComposerMode::Meeting { .. })
+            && !self.pasted_literal
+            && is_task_buffer(&self.buffer)
+        {
+            let first_line = self.buffer.split('\n').next().unwrap_or("");
+            let today = chrono::Local::now().date_naive();
+            if let Some(rec) = dates::detect_recurrence(first_line, today) {
+                self.task_date = None;
+                if !self.task_date_dismissed {
+                    self.task_recurrence = Some(rec);
+                }
+            } else {
+                self.task_recurrence = None;
+                let detected = dates::detect_task_date(first_line, today);
+                if detected.is_none() {
+                    self.task_date_dismissed = false;
+                    self.task_date = None;
+                } else if !self.task_date_dismissed {
+                    self.task_date = detected;
+                }
+            }
+        } else {
+            self.task_date = None;
+            self.task_recurrence = None;
+        }
+
+        if self.is_omnibar_lookup_eligible() {
+            let q = self.buffer.trim();
+            self.live_matches = cb
+                .live_search(q)
+                .into_iter()
+                .take(MAX_LIVE_MATCHES)
+                .collect();
+            self.selected_match = None;
+        } else {
+            self.live_matches.clear();
+            self.selected_match = None;
+        }
+    }
+
+    fn apply_detected_task_date_to_buffer(&mut self) {
+        if self.task_date_dismissed || self.pasted_literal {
+            self.task_date = None;
+            self.task_recurrence = None;
+            return;
+        }
+        if self.task_recurrence.take().is_some() {
+            let today = chrono::Local::now().date_naive();
+            let updated = dates::apply_detected_task_recurrence(&self.buffer, today);
+            if updated != self.buffer {
+                self.buffer = updated;
+                self.cursor = self.buffer.len();
+            }
+            return;
+        }
+        if let Some(d) = self.task_date.take() {
+            let line1_end = self.buffer.find('\n').unwrap_or(self.buffer.len());
+            if d.end <= line1_end {
+                self.buffer
+                    .replace_range(d.start..d.end, &format!("[[{}]]", d.iso));
+                self.cursor = self.buffer.len();
+            }
+        }
+    }
+
+    fn complete_command(&mut self, spec: &SlashSpec) {
+        self.buffer = if spec.takes_args {
+            format!("{} ", spec.name)
+        } else {
+            spec.name.to_string()
+        };
+        self.cursor = self.buffer.len();
+        self.menu_dismissed = false;
+        self.selected_idx = 0;
+        self.history_pos = None;
+    }
+
+    fn clear_buffer(&mut self) {
+        self.buffer.clear();
+        self.cursor = 0;
+        self.menu_dismissed = false;
+        self.selected_idx = 0;
+        self.selected_match = None;
+        self.history_pos = None;
+        self.live_matches.clear();
+        self.done_items.clear();
+        self.wiki_items.clear();
+        self.picker_kind = None;
+        self.task_date = None;
+        self.task_recurrence = None;
+        self.task_date_dismissed = false;
+        self.pasted_literal = false;
+    }
+
+    fn insert_str(&mut self, s: &str) {
+        self.buffer.insert_str(self.cursor, s);
+        self.cursor += s.len();
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = prev_char_boundary(&self.buffer, self.cursor);
+        self.buffer.drain(prev..self.cursor);
+        self.cursor = prev;
+        if self.buffer.is_empty() {
+            self.pasted_literal = false;
+        }
+    }
+
+    fn delete_char_at_cursor(&mut self) {
+        if self.cursor >= self.buffer.len() {
+            return;
+        }
+        let next = next_char_boundary(&self.buffer, self.cursor);
+        self.buffer.drain(self.cursor..next);
+        if self.buffer.is_empty() {
+            self.pasted_literal = false;
+        }
+    }
+
+    fn current_line_start(&self) -> usize {
+        self.buffer[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |idx| idx + 1)
+    }
+
+    fn current_line_end(&self) -> usize {
+        self.buffer[self.cursor..]
+            .find('\n')
+            .map_or(self.buffer.len(), |rel| self.cursor + rel)
+    }
+
+    fn cursor_on_first_line(&self) -> bool {
+        !self.buffer[..self.cursor].contains('\n')
+    }
+
+    fn cursor_on_last_line(&self) -> bool {
+        !self.buffer[self.cursor..].contains('\n')
+    }
+
+    fn move_line_vertical(&mut self, delta: isize) {
+        let lines: Vec<&str> = self.buffer.split('\n').collect();
+        let before = &self.buffer[..self.cursor];
+        let cur_line_idx = before.matches('\n').count();
+        let line_start = self.current_line_start();
+        let col_chars = self.buffer[line_start..self.cursor].chars().count();
+
+        let target_idx = cur_line_idx as isize + delta;
+        if target_idx < 0 || (target_idx as usize) >= lines.len() {
+            return;
+        }
+        let target_idx = target_idx as usize;
+
+        let mut byte_offset = 0usize;
+        for line in &lines[..target_idx] {
+            byte_offset += line.len() + 1;
+        }
+        let target_line = lines[target_idx];
+        let char_advance = target_line
+            .char_indices()
+            .nth(col_chars)
+            .map_or(target_line.len(), |(idx, _)| idx);
+        self.cursor = byte_offset + char_advance;
+    }
+
+    fn prev_word_boundary(&self) -> usize {
+        let mut idx = self.cursor;
+        while idx > 0 {
+            let prev = prev_char_boundary(&self.buffer, idx);
+            let ch = self.buffer[prev..idx].chars().next().unwrap();
+            if ch.is_whitespace() {
+                idx = prev;
+            } else {
+                break;
+            }
+        }
+        while idx > 0 {
+            let prev = prev_char_boundary(&self.buffer, idx);
+            let ch = self.buffer[prev..idx].chars().next().unwrap();
+            if ch.is_whitespace() {
+                break;
+            }
+            idx = prev;
+        }
+        idx
+    }
+
+    fn next_word_boundary(&self) -> usize {
+        let mut idx = self.cursor;
+        while idx < self.buffer.len() {
+            let next = next_char_boundary(&self.buffer, idx);
+            let ch = self.buffer[idx..next].chars().next().unwrap();
+            if ch.is_whitespace() {
+                idx = next;
+            } else {
+                break;
+            }
+        }
+        while idx < self.buffer.len() {
+            let next = next_char_boundary(&self.buffer, idx);
+            let ch = self.buffer[idx..next].chars().next().unwrap();
+            if ch.is_whitespace() {
+                break;
+            }
+            idx = next;
+        }
+        idx
+    }
+
+    fn history_up<C: ComposerCallbacks>(&mut self, cb: &mut C) {
+        if !self.history_loaded {
+            self.history = cb.load_history();
+            self.history_loaded = true;
+        }
+        if self.history.is_empty() {
+            return;
+        }
+        let next_pos = match self.history_pos {
+            None => {
+                self.draft_backup = self.buffer.clone();
+                self.history.len() - 1
+            }
+            Some(0) => 0,
+            Some(pos) => pos - 1,
+        };
+        self.history_pos = Some(next_pos);
+        self.buffer = self.history[next_pos].clone();
+        self.cursor = self.buffer.len();
+    }
+
+    fn history_down(&mut self) {
+        let Some(pos) = self.history_pos else {
+            return;
+        };
+        if pos + 1 < self.history.len() {
+            let next_pos = pos + 1;
+            self.history_pos = Some(next_pos);
+            self.buffer = self.history[next_pos].clone();
+        } else {
+            self.history_pos = None;
+            self.buffer = std::mem::take(&mut self.draft_backup);
+        }
+        self.cursor = self.buffer.len();
+    }
+}
+
+pub struct FrameRenderer {
+    use_color: bool,
+    emit_osc133: bool,
+    first_render: bool,
+    rendered_rows: usize,
+    cursor_row_from_top: usize,
+}
+
+impl Default for FrameRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameRenderer {
+    pub fn new() -> Self {
+        Self {
+            use_color: env::var_os("NO_COLOR").is_none(),
+            emit_osc133: true,
+            first_render: true,
+            rendered_rows: 0,
+            cursor_row_from_top: 0,
+        }
+    }
+
+    pub fn with_color(use_color: bool) -> Self {
+        Self {
+            use_color,
+            emit_osc133: false,
+            first_render: false,
+            rendered_rows: 0,
+            cursor_row_from_top: 0,
+        }
+    }
+
+    pub fn clear<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        if self.rendered_rows == 0 {
+            return Ok(());
+        }
+        if self.cursor_row_from_top > 0 {
+            write!(writer, "\x1b[{}A", self.cursor_row_from_top)?;
+        }
+        write!(writer, "\r\x1b[J")?;
+        writer.flush()?;
+        self.rendered_rows = 0;
+        self.cursor_row_from_top = 0;
+        Ok(())
+    }
+
+    pub fn render<W: Write>(
+        &mut self,
+        writer: &mut W,
+        state: &ComposerState,
+        cols: usize,
+    ) -> io::Result<()> {
+        let width = cols.max(32);
+        let mut frame = String::with_capacity(768);
+        frame.push_str("\x1b[?2026h");
+
+        if self.rendered_rows > 0 {
+            if self.cursor_row_from_top > 0 {
+                frame.push_str(&format!("\x1b[{}A", self.cursor_row_from_top));
+            }
+            frame.push_str("\r\x1b[J");
+        } else {
+            if self.first_render {
+                frame.push('\n');
+                self.first_render = false;
+            }
+            if self.emit_osc133 {
+                frame.push_str("\x1b]133;A\x07");
+            }
+        }
+
+        let (dim, bold, cyan, green, yellow, rev, reset) = if self.use_color {
+            (
+                "\x1b[2m",
+                "\x1b[1m",
+                "\x1b[36m",
+                "\x1b[32m",
+                "\x1b[33m",
+                "\x1b[7m",
+                "\x1b[0m",
+            )
+        } else {
+            ("", "", "", "", "", "", "")
+        };
+
+        let explicit_search = state.is_explicit_search();
+        let trimmed = state.buffer.trim_start();
+        let is_task = !explicit_search && is_task_prefix(trimmed);
+        let is_force_capture = !explicit_search && trimmed.starts_with("++");
+        let is_cmd = !explicit_search && trimmed.starts_with('/') && !trimmed.starts_with("//");
+        let done_open = !explicit_search && !state.menu_dismissed && !state.done_items.is_empty();
+        let picker_open = !explicit_search
+            && !done_open
+            && !state.menu_dismissed
+            && state.picker_kind.is_some()
+            && !state.wiki_items.is_empty();
+        let slash_open =
+            !explicit_search && !done_open && !picker_open && !state.filtered_commands().is_empty();
+        let matches_visible = !done_open
+            && !picker_open
+            && !slash_open
+            && !state.live_matches.is_empty()
+            && !state.menu_dismissed;
+
+        let glyph_color = if is_task || is_force_capture {
+            green
+        } else if matches!(
+            state.mode,
+            ComposerMode::Zoom { .. } | ComposerMode::Meeting { .. }
+        ) {
+            yellow
+        } else {
+            cyan
+        };
+
+        let rule: String = "\u{2500}".repeat(width);
+        // Row 0: top hairline
+        frame.push_str(dim);
+        frame.push_str(&rule);
+        frame.push_str(reset);
+        frame.push('\n');
+
+        let (prompt_glyph, prompt_cols) = if explicit_search {
+            ("  ? ", 4usize)
+        } else if matches!(state.mode, ComposerMode::Meeting { .. }) {
+            ("  \u{1f4dd} \u{203a} ", 7usize)
+        } else {
+            ("  \u{203a} ", 4usize)
+        };
+        let cont_spaces = " ".repeat(prompt_cols);
+
+        let right_tag = if let Some(r) = &state.task_recurrence {
+            format!("task \u{00b7} {}", r.short_label)
+        } else if let Some(d) = &state.task_date {
+            format!("task \u{00b7} {}", d.short_label)
+        } else if done_open {
+            "done".to_string()
+        } else if is_task {
+            "task".to_string()
+        } else if is_force_capture {
+            "capture".to_string()
+        } else if is_cmd {
+            "cmd".to_string()
+        } else if matches_visible {
+            let n = state.live_matches.len();
+            if n == 1 {
+                "1 match".to_string()
+            } else {
+                format!("{n} matches")
+            }
+        } else {
+            match &state.mode {
+                ComposerMode::Zoom { .. } => "zoom".to_string(),
+                ComposerMode::Node { .. } => "node".to_string(),
+                ComposerMode::Meeting { .. } => "meet".to_string(),
+                ComposerMode::Day { .. } => "day".to_string(),
+                ComposerMode::Today { .. } => String::new(),
+            }
+        };
+
+        let lines: Vec<&str> = if state.buffer.is_empty() {
+            vec![""]
+        } else {
+            state.buffer.split('\n').collect()
+        };
+
+        let mut total_rows = 1usize; // top hairline
+        let mut target_cursor_row = 1usize;
+        let mut target_cursor_col = prompt_cols;
+        let mut offset = 0usize;
+
+        for (idx, line) in lines.iter().enumerate() {
+            if idx == 0 {
+                frame.push_str(bold);
+                frame.push_str(glyph_color);
+                frame.push_str(prompt_glyph);
+                frame.push_str(reset);
+            } else {
+                frame.push_str(&cont_spaces);
+            }
+
+            let visible_text = if idx == 0 && explicit_search {
+                line.strip_prefix('?').unwrap_or(line)
+            } else {
+                line
+            };
+            if idx == 0 && !explicit_search {
+                let highlight_span = state
+                    .task_recurrence
+                    .as_ref()
+                    .map(|r| (r.start, r.end))
+                    .or_else(|| state.task_date.as_ref().map(|d| (d.start, d.end)));
+                if let Some((h_start, h_end)) = highlight_span {
+                    if h_end <= visible_text.len() && self.use_color {
+                        frame.push_str(&visible_text[..h_start]);
+                        frame.push_str(cyan);
+                        frame.push_str("\x1b[4m");
+                        frame.push_str(&visible_text[h_start..h_end]);
+                        frame.push_str(reset);
+                        frame.push_str(&visible_text[h_end..]);
+                    } else {
+                        frame.push_str(visible_text);
+                    }
+                } else {
+                    frame.push_str(visible_text);
+                }
+            } else {
+                frame.push_str(visible_text);
+            }
+
+            let mut ghost_len = 0usize;
+            if idx == 0 && !explicit_search {
+                if let Some(ghost) = state.slash_ghost_suffix() {
+                    ghost_len = ghost.chars().count();
+                    frame.push_str(dim);
+                    frame.push_str(ghost);
+                    frame.push_str(reset);
+                }
+            }
+
+            let line_start_offset = offset;
+            let line_end_offset = offset + line.len();
+            if state.cursor >= line_start_offset && state.cursor <= line_end_offset {
+                let raw_rel = &state.buffer[line_start_offset..state.cursor];
+                let rel_chars = if idx == 0 && explicit_search {
+                    raw_rel.strip_prefix('?').unwrap_or(raw_rel).chars().count()
+                } else {
+                    raw_rel.chars().count()
+                };
+                let abs_col = prompt_cols + rel_chars;
+                target_cursor_row = total_rows + (abs_col / width);
+                target_cursor_col = abs_col % width;
+            }
+
+            let used_cols = prompt_cols + visible_text.chars().count() + ghost_len;
+            if idx == 0 && !right_tag.is_empty() && used_cols + right_tag.len() + 3 <= width {
+                let pad = width - used_cols - right_tag.len() - 2;
+                frame.push_str(&" ".repeat(pad));
+                frame.push_str(dim);
+                frame.push_str(&right_tag);
+                frame.push_str(reset);
+            }
+
+            let visual_rows = if used_cols == 0 {
+                1
+            } else {
+                ((used_cols - 1) / width) + 1
+            };
+            total_rows += visual_rows;
+            frame.push('\n');
+
+            offset = line_end_offset + 1;
+        }
+
+        // Bottom hairline
+        frame.push_str(dim);
+        frame.push_str(&rule);
+        frame.push_str(reset);
+        total_rows += 1;
+
+        // Quiet 1-line status bar beneath bottom hairline
+        let (left_status, right_hint) = if let Some(notice) = &state.notice {
+            (notice.clone(), String::new())
+        } else if done_open {
+            (
+                "\u{2191}\u{2193} select \u{00b7} \u{21b5} complete \u{00b7} esc cancel".into(),
+                format!("{} open", state.done_items.len()),
+            )
+        } else if picker_open {
+            let hint = match state.picker_kind {
+                Some(LinkPickerKind::Tag) => "#tag".into(),
+                Some(LinkPickerKind::Mention) => "@person".into(),
+                _ => "[[page]]".into(),
+            };
+            (
+                "\u{2191}\u{2193} select \u{00b7} \u{21b5}/tab insert \u{00b7} esc dismiss".into(),
+                hint,
+            )
+        } else if matches_visible {
+            if explicit_search {
+                (
+                    "\u{2191}\u{2193} select \u{00b7} \u{21b5} open \u{00b7} ^e edit".into(),
+                    "esc back".into(),
+                )
+            } else {
+                (
+                    "\u{21b5} recall \u{00b7} \u{2191}\u{2193} open \u{00b7} ++ capture".into(),
+                    "^s save".into(),
+                )
+            }
+        } else if let Some(r) = &state.task_recurrence {
+            (
+                format!(
+                    "\u{21bb} {} \u{00b7} next {} \u{00b7} esc keep literal",
+                    r.canonical_phrase,
+                    r.first_date.format("%b %-d")
+                ),
+                "shift+\u{21b5} nest".into(),
+            )
+        } else if let Some(d) = &state.task_date {
+            (
+                format!(
+                    "scheduled {} ({}) \u{00b7} esc keep literal",
+                    d.full_label, d.iso
+                ),
+                "shift+\u{21b5} nest".into(),
+            )
+        } else {
+            match &state.mode {
+                ComposerMode::Today { date } if state.buffer.is_empty() => {
+                    (format!("today \u{00b7} {date}"), "/ commands".into())
+                }
+                ComposerMode::Today { date } => (
+                    format!("today \u{00b7} {date}"),
+                    "shift+\u{21b5} nest \u{00b7} ^c clear".into(),
+                ),
+                ComposerMode::Zoom {
+                    date_label,
+                    parent_preview,
+                    ..
+                } => {
+                    let short: String = parent_preview.chars().take(width.saturating_sub(44)).collect();
+                    (
+                        format!("zoom \u{00b7} {date_label} \u{203a} {short}"),
+                        "auto-saved \u{00b7} /today exit".into(),
+                    )
+                }
+                ComposerMode::Node {
+                    title,
+                    backlinks,
+                    unlinked,
+                    ..
+                } => (
+                    format!("[[{title}]] \u{00b7} {backlinks} backlinks \u{00b7} {unlinked} unlinked"),
+                    "/edit \u{00b7} /today".into(),
+                ),
+                ComposerMode::Day { iso_date, label } => (
+                    format!("day \u{00b7} {label} ({iso_date})"),
+                    "/edit \u{00b7} /today".into(),
+                ),
+                ComposerMode::Meeting { title } => (
+                    format!("meeting \u{00b7} {title}"),
+                    "/end save \u{00b7} /cancel".into(),
+                ),
+            }
+        };
+
+        frame.push('\n');
+        let right_cols = right_hint.chars().count();
+        let max_left = width.saturating_sub(right_cols + 6);
+        let clipped_left: String = left_status.chars().take(max_left).collect();
+        frame.push_str("  ");
+        frame.push_str(dim);
+        frame.push_str(&clipped_left);
+        if !right_hint.is_empty() && 2 + clipped_left.chars().count() + right_cols + 4 <= width {
+            let pad = width - 2 - clipped_left.chars().count() - right_cols - 2;
+            frame.push_str(&" ".repeat(pad));
+            frame.push_str(&right_hint);
+        }
+        frame.push_str(reset);
+        total_rows += 1;
+
+        // Live match / autocomplete rows below status bar (when active)
+        if done_open {
+            let (selected, window_start, window_end) =
+                menu_window(state.done_items.len(), state.selected_idx);
+            for (i, item) in state.done_items[window_start..window_end].iter().enumerate() {
+                let is_sel = (window_start + i) == selected;
+                frame.push('\n');
+                let row_text = if item.date_label.is_empty() {
+                    format!("  [ ] {}", item.text)
+                } else {
+                    format!("  [ ] {}   {}", item.text, item.date_label)
+                };
+                append_menu_row(&mut frame, &row_text, width, is_sel, dim, cyan, rev, reset);
+                total_rows += 1;
+            }
+        } else if picker_open {
+            let total_matches = state.wiki_items.len();
+            let selected = state.selected_idx.min(total_matches - 1);
+            let window_start = if selected >= MAX_MENU_ITEMS {
+                selected - MAX_MENU_ITEMS + 1
+            } else {
+                0
+            };
+            let window_end = (window_start + MAX_MENU_ITEMS).min(total_matches);
+            for (i, item) in state.wiki_items[window_start..window_end].iter().enumerate() {
+                let is_sel = (window_start + i) == selected;
+                frame.push('\n');
+                let meta = if let Some(custom) = &item.custom_meta {
+                    custom.clone()
+                } else if item.is_create {
+                    match state.picker_kind {
+                        Some(LinkPickerKind::Mention) => "new person".to_string(),
+                        _ => "new page".to_string(),
+                    }
+                } else {
+                    let kind_label = match item.kind {
+                        Some(NodeKind::Zettel) => "zettel",
+                        Some(NodeKind::Daily) => "daily",
+                        _ => "page",
+                    };
+                    format!("{kind_label} \u{00b7} {} backlinks", item.backlink_count)
+                };
+                let prefix = if item.is_create { "+ " } else { "" };
+                let token = match state.picker_kind {
+                    Some(LinkPickerKind::Tag) => {
+                        if item.title.chars().any(char::is_whitespace) {
+                            format!("#[{}]", item.title)
+                        } else {
+                            format!("#{}", item.title)
+                        }
+                    }
+                    Some(LinkPickerKind::Mention) => {
+                        if item.kind == Some(NodeKind::Daily) {
+                            format!("[[{}]]", item.title)
+                        } else if item.title.chars().any(char::is_whitespace) {
+                            format!("@[{}]", item.title)
+                        } else {
+                            format!("@{}", item.title)
+                        }
+                    }
+                    _ => format!("[[{}]]", item.title),
+                };
+                let row_text = format!("  {prefix}{token}   {meta}");
+                append_menu_row(&mut frame, &row_text, width, is_sel, dim, cyan, rev, reset);
+                total_rows += 1;
+            }
+        } else if slash_open {
+            let menu = state.filtered_commands();
+            let total_matches = menu.len();
+            let selected = state.selected_idx.min(total_matches - 1);
+            let window_start = if selected >= MAX_MENU_ITEMS {
+                selected - MAX_MENU_ITEMS + 1
+            } else {
+                0
+            };
+            let window_end = (window_start + MAX_MENU_ITEMS).min(total_matches);
+            for (i, spec) in menu[window_start..window_end].iter().enumerate() {
+                let is_sel = (window_start + i) == selected;
+                frame.push('\n');
+                let left = if spec.usage.is_empty() {
+                    spec.name.to_string()
+                } else {
+                    format!("{} {}", spec.name, spec.usage)
+                };
+                let row_text = format!("  {:<22} {}", left, spec.description);
+                append_menu_row(&mut frame, &row_text, width, is_sel, dim, cyan, rev, reset);
+                total_rows += 1;
+            }
+        } else if matches_visible {
+            for (i, item) in state.live_matches.iter().enumerate() {
+                let is_sel = state.selected_match == Some(i);
+                frame.push('\n');
+                let icon = match item.kind {
+                    SearchItemKind::Node => "\u{25c6}",
+                    SearchItemKind::Block => "\u{2022}",
+                };
+                let row_text = if item.kind == SearchItemKind::Node {
+                    format!("  {icon} [[{}]]   {}", item.title, item.label)
+                } else {
+                    format!("  {icon} {}  {}", item.label, item.preview)
+                };
+                append_menu_row(&mut frame, &row_text, width, is_sel, dim, cyan, rev, reset);
+                total_rows += 1;
+            }
+        }
+
+        let last_row = total_rows - 1;
+        let rows_up = last_row.saturating_sub(target_cursor_row);
+        if rows_up > 0 {
+            frame.push_str(&format!("\x1b[{rows_up}A"));
+        }
+        frame.push('\r');
+        if target_cursor_col > 0 {
+            frame.push_str(&format!("\x1b[{target_cursor_col}C"));
+        }
+        frame.push_str("\x1b[?2026l");
+
+        writer.write_all(frame.as_bytes())?;
+        writer.flush()?;
+
+        self.rendered_rows = total_rows;
+        self.cursor_row_from_top = target_cursor_row;
+        Ok(())
+    }
+}
+
+fn menu_window(total_matches: usize, selected_idx: usize) -> (usize, usize, usize) {
+    let selected = selected_idx.min(total_matches.saturating_sub(1));
+    let window_start = if selected >= MAX_MENU_ITEMS {
+        selected - MAX_MENU_ITEMS + 1
+    } else {
+        0
+    };
+    let window_end = (window_start + MAX_MENU_ITEMS).min(total_matches);
+    (selected, window_start, window_end)
+}
+
+fn is_task_buffer(buffer: &str) -> bool {
+    let trimmed = buffer.trim_start();
+    is_task_prefix(trimmed) || trimmed.starts_with("/todo ")
+}
+
+fn is_task_prefix(trimmed: &str) -> bool {
+    let after_bullet = trimmed
+        .strip_prefix('-')
+        .or_else(|| trimmed.strip_prefix('*'))
+        .map_or(trimmed, str::trim_start);
+    let Some(rest) = after_bullet
+        .strip_prefix("[ ]")
+        .or_else(|| after_bullet.strip_prefix("[]"))
+    else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(char::is_whitespace)
+}
+
+fn build_picker_suggestions(matches: Vec<NodeSummary>, query: &str) -> Vec<WikiSuggestion> {
+    let q_lower = query.trim().to_ascii_lowercase();
+    let exact_match_exists = !q_lower.is_empty()
+        && matches.iter().any(|n| {
+            n.title.to_ascii_lowercase() == q_lower
+                || n.aliases.iter().any(|a| a.to_ascii_lowercase() == q_lower)
+        });
+    let mut items: Vec<WikiSuggestion> = matches
+        .into_iter()
+        .take(MAX_MENU_ITEMS)
+        .map(|n| {
+            let matched_alias =
+                if !q_lower.is_empty() && !n.title.to_ascii_lowercase().contains(&q_lower) {
+                    n.aliases
+                        .iter()
+                        .find(|a| a.to_ascii_lowercase().contains(&q_lower))
+                        .cloned()
+                } else {
+                    None
+                };
+            let custom_meta = matched_alias
+                .map(|alias| format!("aka {alias} \u{00b7} {} backlinks", n.backlink_count));
+            WikiSuggestion {
+                title: n.title,
+                kind: Some(n.kind),
+                backlink_count: n.backlink_count,
+                is_create: false,
+                custom_meta,
+            }
+        })
+        .collect();
+    let trimmed = query.trim();
+    if !trimmed.is_empty() && !exact_match_exists {
+        items.push(WikiSuggestion {
+            title: trimmed.to_string(),
+            kind: None,
+            backlink_count: 0,
+            is_create: true,
+            custom_meta: None,
+        });
+    }
+    items
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_menu_row(
+    frame: &mut String,
+    row_text: &str,
+    width: usize,
+    is_sel: bool,
+    dim: &str,
+    cyan: &str,
+    rev: &str,
+    reset: &str,
+) {
+    let clipped: String = row_text.chars().take(width).collect();
+    if is_sel {
+        let rest: String = clipped.chars().skip(1).collect();
+        frame.push_str(&format!("{rev}{cyan}\u{25b8}{reset}{rev}{rest}{reset}"));
+    } else {
+        frame.push_str(dim);
+        frame.push_str(&clipped);
+        frame.push_str(reset);
+    }
+}
+
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.saturating_sub(1);
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx + 1;
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i.min(s.len())
+}
+
+#[cfg(unix)]
+pub mod unix_tty {
+    use std::io::{self, Write};
+    use std::mem::MaybeUninit;
+
+    use super::KeyEvent;
+
+    pub struct RawTerminal {
+        orig: libc::termios,
+        active: bool,
+    }
+
+    impl RawTerminal {
+        pub fn enter() -> io::Result<Self> {
+            let mut orig = MaybeUninit::<libc::termios>::uninit();
+            if unsafe { libc::tcgetattr(libc::STDIN_FILENO, orig.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let orig = unsafe { orig.assume_init() };
+            let mut term = Self { orig, active: false };
+            term.apply_raw()?;
+            Ok(term)
+        }
+
+        pub fn suspend(&mut self) {
+            if !self.active {
+                return;
+            }
+            let _ = io::stdout().write_all(b"\x1b[?2004l\x1b[?25h");
+            let _ = io::stdout().flush();
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
+            }
+            self.active = false;
+        }
+
+        pub fn resume(&mut self) -> io::Result<()> {
+            if self.active {
+                return Ok(());
+            }
+            self.apply_raw()
+        }
+
+        fn apply_raw(&mut self) -> io::Result<()> {
+            let mut raw = self.orig;
+            raw.c_iflag &= !(libc::IXON | libc::ICRNL | libc::INLCR);
+            raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
+            raw.c_cc[libc::VMIN] = 1;
+            raw.c_cc[libc::VTIME] = 0;
+
+            if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _ = io::stdout().write_all(b"\x1b[?2004h");
+            let _ = io::stdout().flush();
+            self.active = true;
+            Ok(())
+        }
+    }
+
+    impl Drop for RawTerminal {
+        fn drop(&mut self) {
+            self.suspend();
+        }
+    }
+
+    pub fn term_width() -> usize {
+        let mut ws = MaybeUninit::<libc::winsize>::zeroed();
+        let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, ws.as_mut_ptr()) };
+        if rc == 0 {
+            let ws = unsafe { ws.assume_init() };
+            if ws.ws_col > 0 {
+                return ws.ws_col as usize;
+            }
+        }
+        80
+    }
+
+    pub fn read_key_event() -> io::Result<Option<KeyEvent>> {
+        let Some(first) = read_byte_blocking()? else {
+            return Ok(None);
+        };
+
+        match first {
+            b'\r' | b'\n' => Ok(Some(KeyEvent::Enter)),
+            0x01 => Ok(Some(KeyEvent::CtrlA)),
+            0x03 => Ok(Some(KeyEvent::CtrlC)),
+            0x04 => Ok(Some(KeyEvent::CtrlD)),
+            0x05 => Ok(Some(KeyEvent::CtrlE)),
+            0x07 => Ok(Some(KeyEvent::CtrlG)),
+            0x08 | 0x7f => Ok(Some(KeyEvent::Backspace)),
+            0x09 => Ok(Some(KeyEvent::Tab)),
+            0x0b => Ok(Some(KeyEvent::CtrlK)),
+            0x0c => Ok(Some(KeyEvent::CtrlL)),
+            0x12 => Ok(Some(KeyEvent::CtrlR)),
+            0x13 => Ok(Some(KeyEvent::CtrlS)),
+            0x15 => Ok(Some(KeyEvent::CtrlU)),
+            0x17 => Ok(Some(KeyEvent::CtrlW)),
+            0x1b => decode_escape(),
+            b if b < 0x20 => read_key_event(),
+            b => decode_utf8_char(b).map(|c| Some(KeyEvent::Char(c))),
+        }
+    }
+
+    fn decode_escape() -> io::Result<Option<KeyEvent>> {
+        let Some(next) = read_byte_timeout(25)? else {
+            return Ok(Some(KeyEvent::Esc));
+        };
+
+        match next {
+            b'\r' | b'\n' => Ok(Some(KeyEvent::Newline)),
+            0x7f | 0x08 => Ok(Some(KeyEvent::CtrlW)),
+            b'b' => Ok(Some(KeyEvent::WordLeft)),
+            b'f' => Ok(Some(KeyEvent::WordRight)),
+            b'O' => {
+                let Some(ch) = read_byte_timeout(25)? else {
+                    return Ok(Some(KeyEvent::Esc));
+                };
+                Ok(Some(match ch {
+                    b'H' => KeyEvent::Home,
+                    b'F' => KeyEvent::End,
+                    b'A' => KeyEvent::Up,
+                    b'B' => KeyEvent::Down,
+                    b'C' => KeyEvent::Right,
+                    b'D' => KeyEvent::Left,
+                    _ => KeyEvent::Esc,
+                }))
+            }
+            b'[' => decode_csi(),
+            _ => Ok(Some(KeyEvent::Esc)),
+        }
+    }
+
+    fn decode_csi() -> io::Result<Option<KeyEvent>> {
+        let mut seq = Vec::with_capacity(16);
+        while seq.len() < 32 {
+            let Some(b) = read_byte_timeout(25)? else {
+                break;
+            };
+            seq.push(b);
+            if (0x40..=0x7e).contains(&b) {
+                break;
+            }
+        }
+
+        if seq == b"200~" {
+            return read_bracketed_paste();
+        }
+
+        let s = String::from_utf8_lossy(&seq);
+        let ev = match s.as_ref() {
+            "A" => KeyEvent::Up,
+            "B" => KeyEvent::Down,
+            "C" => KeyEvent::Right,
+            "D" => KeyEvent::Left,
+            "H" | "1~" => KeyEvent::Home,
+            "F" | "4~" => KeyEvent::End,
+            "3~" => KeyEvent::Delete,
+            "Z" => KeyEvent::BackTab,
+            "1;3D" => KeyEvent::AltLeft,
+            "1;3C" => KeyEvent::AltRight,
+            "1;5D" | "1;9D" => KeyEvent::WordLeft,
+            "1;5C" | "1;9C" => KeyEvent::WordRight,
+            "13;2u" | "13;3u" | "27;2;13~" | "27;3;13~" => KeyEvent::Newline,
+            _ => return read_key_event(),
+        };
+        Ok(Some(ev))
+    }
+
+    fn read_bracketed_paste() -> io::Result<Option<KeyEvent>> {
+        let mut bytes = Vec::new();
+        let end_marker = b"\x1b[201~";
+        while let Some(b) = read_byte_timeout(250)? {
+            bytes.push(b);
+            if bytes.ends_with(end_marker) {
+                bytes.truncate(bytes.len() - end_marker.len());
+                break;
+            }
+            if bytes.len() > 1024 * 1024 {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(Some(KeyEvent::Paste(text)))
+    }
+
+    fn decode_utf8_char(first: u8) -> io::Result<char> {
+        let expected_len = if first & 0b1000_0000 == 0 {
+            1
+        } else if first & 0b1110_0000 == 0b1100_0000 {
+            2
+        } else if first & 0b1111_0000 == 0b1110_0000 {
+            3
+        } else if first & 0b1111_1000 == 0b1111_0000 {
+            4
+        } else {
+            return Ok(char::REPLACEMENT_CHARACTER);
+        };
+
+        let mut buf = [first, 0, 0, 0];
+        for slot in &mut buf[1..expected_len] {
+            let Some(b) = read_byte_timeout(25)? else {
+                return Ok(char::REPLACEMENT_CHARACTER);
+            };
+            *slot = b;
+        }
+        Ok(std::str::from_utf8(&buf[..expected_len])
+            .ok()
+            .and_then(|s| s.chars().next())
+            .unwrap_or(char::REPLACEMENT_CHARACTER))
+    }
+
+    fn read_byte_blocking() -> io::Result<Option<u8>> {
+        let mut b = [0u8; 1];
+        loop {
+            let n = unsafe { libc::read(libc::STDIN_FILENO, b.as_mut_ptr().cast(), 1) };
+            if n == 1 {
+                return Ok(Some(b[0]));
+            }
+            if n == 0 {
+                return Ok(None);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    pub fn has_pending_input() -> bool {
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        rc > 0 && (pfd.revents & libc::POLLIN) != 0
+    }
+
+    fn read_byte_timeout(timeout_ms: i32) -> io::Result<Option<u8>> {
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return Ok(None);
+            }
+            return read_byte_blocking();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockCb {
+        history_loaded: bool,
+        history: Vec<String>,
+        nodes: Vec<NodeSummary>,
+        search_hits: Vec<SearchPopupItem>,
+        todos: Vec<TodoSuggestion>,
+    }
+
+    impl Default for MockCb {
+        fn default() -> Self {
+            Self {
+                history_loaded: false,
+                history: vec!["old one".into(), "old two".into()],
+                nodes: vec![NodeSummary {
+                    norm_key: "thin core".into(),
+                    zettel_id: Some("202612032318".into()),
+                    title: "Thin Core".into(),
+                    kind: NodeKind::Zettel,
+                    path: None,
+                    aliases: vec![],
+                    backlink_count: 3,
+                }],
+                search_hits: vec![SearchPopupItem {
+                    kind: SearchItemKind::Node,
+                    docid: String::new(),
+                    title: "Thin Core".into(),
+                    label: "zettel · 3 backlinks".into(),
+                    preview: String::new(),
+                }],
+                todos: vec![
+                    TodoSuggestion {
+                        ref_id: "7f63ddf820bf0744".into(),
+                        text: "Testing task one".into(),
+                        date_label: "2026-12-04".into(),
+                    },
+                    TodoSuggestion {
+                        ref_id: "f8e252debf8b4301".into(),
+                        text: "Another testing task".into(),
+                        date_label: "2026-12-05".into(),
+                    },
+                ],
+            }
+        }
+    }
+
+    impl ComposerCallbacks for MockCb {
+        fn load_history(&mut self) -> Vec<String> {
+            self.history_loaded = true;
+            self.history.clone()
+        }
+
+        fn live_search(&mut self, query: &str) -> Vec<SearchPopupItem> {
+            if query.contains("thin") || query == "t" {
+                self.search_hits.clone()
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn suggest_nodes(&mut self, query: &str) -> Vec<NodeSummary> {
+            let q = query.to_ascii_lowercase();
+            self.nodes
+                .iter()
+                .filter(|n| n.title.to_ascii_lowercase().contains(&q))
+                .cloned()
+                .collect()
+        }
+
+        fn suggest_open_todos(&mut self, query: &str) -> Vec<TodoSuggestion> {
+            let q = query.trim().to_ascii_lowercase();
+            let words: Vec<&str> = q.split_whitespace().collect();
+            self.todos
+                .iter()
+                .filter(|t| {
+                    let lower = t.text.to_ascii_lowercase();
+                    words.iter().all(|w| lower.contains(w))
+                })
+                .cloned()
+                .collect()
+        }
+    }
+
+    #[test]
+    fn typing_cursor_movement_and_editing() {
+        let mut state = ComposerState::new("Dec 3".into());
+        let mut cb = MockCb::default();
+        for ch in "hello world".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.buffer, "hello world");
+
+        state.apply_key(KeyEvent::WordLeft, &mut cb);
+        state.apply_key(KeyEvent::Backspace, &mut cb);
+        state.apply_key(KeyEvent::Char('-'), &mut cb);
+        assert_eq!(state.buffer, "hello-world");
+
+        state.apply_key(KeyEvent::CtrlA, &mut cb);
+        state.apply_key(KeyEvent::CtrlK, &mut cb);
+        assert_eq!(state.buffer, "");
+    }
+
+    #[test]
+    fn omnibar_live_matches_submit_or_open_and_ctrl_s_forces_capture() {
+        let mut state = ComposerState::new("Dec 3".into());
+        let mut cb = MockCb::default();
+        for ch in "thin".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.live_matches.len(), 1);
+        assert_eq!(state.selected_match, None);
+
+        // Pressing Enter without arrowing down submits "thin" for natural recall-or-capture.
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit("thin".into())
+        );
+
+        // Typing "thin" and pressing Down then Enter opens the selected hit directly.
+        for ch in "thin".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        state.apply_key(KeyEvent::Down, &mut cb);
+        assert_eq!(state.selected_match, Some(0));
+        assert!(matches!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::OpenSearchHit(_)
+        ));
+
+        // Typing "thin" and pressing Ctrl+S forces capture even when matches exist.
+        for ch in "thin".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(
+            state.apply_key(KeyEvent::CtrlS, &mut cb),
+            ComposerOutcome::ForceCapture("thin".into())
+        );
+    }
+
+    #[test]
+    fn multiline_smart_nesting_tab_indent_and_paste() {
+        let mut state = ComposerState::new("Dec 3".into());
+        let mut cb = MockCb::default();
+        for ch in "parent\\".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        state.apply_key(KeyEvent::Enter, &mut cb);
+        assert_eq!(state.buffer, "parent\n  - ");
+
+        for ch in "child".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        state.apply_key(KeyEvent::Tab, &mut cb);
+        assert_eq!(state.buffer, "parent\n    - child");
+        state.apply_key(KeyEvent::BackTab, &mut cb);
+        assert_eq!(state.buffer, "parent\n  - child");
+
+        state.apply_key(KeyEvent::Paste("!".into()), &mut cb);
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit("parent\n  - child!".into())
+        );
+    }
+
+    #[test]
+    fn wikilink_picker_completes_and_slash_ghost_accepts_on_right() {
+        let mut state = ComposerState::new("Dec 3".into());
+        let mut cb = MockCb::default();
+        for ch in "See [[Thi".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert!(!state.wiki_items.is_empty());
+        assert_eq!(state.wiki_items[0].title, "Thin Core");
+
+        state.apply_key(KeyEvent::Tab, &mut cb);
+        assert_eq!(state.buffer, "See [[Thin Core]]");
+        assert!(state.wiki_items.is_empty());
+
+        state.clear_buffer();
+        for ch in "/re".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.slash_ghost_suffix(), Some("cent"));
+        state.apply_key(KeyEvent::Right, &mut cb);
+        assert_eq!(state.buffer, "/recent");
+    }
+
+    #[test]
+    fn tag_picker_completes_tags_without_omnibar_and_skips_docid_commands() {
+        let mut state = ComposerState::new("Dec 3".into());
+        let mut cb = MockCb::default();
+
+        for ch in "Testing #Thi".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.picker_kind, Some(LinkPickerKind::Tag));
+        assert!(state.live_matches.is_empty());
+        assert_eq!(state.wiki_items[0].title, "Thin Core");
+
+        state.apply_key(KeyEvent::Tab, &mut cb);
+        assert_eq!(state.buffer, "Testing #[Thin Core] ");
+        assert_eq!(state.picker_kind, None);
+
+        state.clear_buffer();
+        for ch in "Tag #Tes".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.picker_kind, Some(LinkPickerKind::Tag));
+        assert!(state.live_matches.is_empty());
+        assert!(state.wiki_items.iter().any(|i| i.is_create && i.title == "Tes"));
+        state.apply_key(KeyEvent::Enter, &mut cb);
+        assert_eq!(state.buffer, "Tag #Tes ");
+
+        state.clear_buffer();
+        for ch in "/edit #abc123".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.active_tag_query(), None);
+        assert_eq!(state.picker_kind, None);
+    }
+
+    #[test]
+    fn empty_brackets_task_mention_picker_and_date_suggestions() {
+        let mut state = ComposerState::new("Dec 4".into());
+        let mut cb = MockCb::default();
+
+        for ch in "[] Testing".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert!(!state.is_omnibar_lookup_eligible());
+        assert!(state.live_matches.is_empty());
+
+        let mut renderer = FrameRenderer::with_color(false);
+        let mut frame_out = Vec::new();
+        renderer.render(&mut frame_out, &state, 72).unwrap();
+        let frame_str = String::from_utf8(frame_out).unwrap();
+        assert!(frame_str.contains("task"));
+
+        // Emails do not trigger mention picker, @name does.
+        state.clear_buffer();
+        for ch in "mail alice@example".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.active_mention_query(), None);
+
+        state.clear_buffer();
+        for ch in "Ping @Thi".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.picker_kind, Some(LinkPickerKind::Mention));
+        state.apply_key(KeyEvent::Tab, &mut cb);
+        assert_eq!(state.buffer, "Ping @[Thin Core] ");
+
+        state.clear_buffer();
+        for ch in "Meet @[Michael Simpson".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.picker_kind, Some(LinkPickerKind::Mention));
+        assert!(state
+            .wiki_items
+            .iter()
+            .any(|i| i.is_create && i.title == "Michael Simpson"));
+        state.apply_key(KeyEvent::Enter, &mut cb);
+        assert_eq!(state.buffer, "Meet @[Michael Simpson] ");
+
+        state.clear_buffer();
+        for ch in "Meet @[Michael Chen]".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.active_mention_query(), None);
+
+        state.clear_buffer();
+        for ch in "Remind @tom".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.picker_kind, Some(LinkPickerKind::Mention));
+        assert_eq!(state.wiki_items[0].kind, Some(NodeKind::Daily));
+        state.apply_key(KeyEvent::Tab, &mut cb);
+        let tomorrow_iso_at = (chrono::Local::now().date_naive() + chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        assert_eq!(state.buffer, format!("Remind [[{tomorrow_iso_at}]] "));
+
+        state.clear_buffer();
+        for ch in "Review @Sar".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        state.apply_key(KeyEvent::Enter, &mut cb);
+        assert_eq!(state.buffer, "Review @Sar ");
+
+        // [[tom suggests tomorrow ISO date
+        state.clear_buffer();
+        for ch in "Due [[tom".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.picker_kind, Some(LinkPickerKind::Wikilink));
+        let tomorrow_iso = (chrono::Local::now().date_naive() + chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        assert_eq!(state.wiki_items[0].title, tomorrow_iso);
+    }
+
+    #[test]
+    fn todoist_live_task_date_highlights_and_esc_keeps_literal() {
+        let mut state = ComposerState::new("Dec 4".into());
+        let mut cb = MockCb::default();
+
+        for ch in "[] Review SER plan tomorrow".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert!(state.task_date.is_some());
+
+        let mut renderer = FrameRenderer::with_color(false);
+        let mut out = Vec::new();
+        renderer.render(&mut out, &state, 80).unwrap();
+        let frame = String::from_utf8(out).unwrap();
+        assert!(frame.contains("task \u{00b7}"));
+        assert!(frame.contains("scheduled "));
+
+        let tomorrow_iso = (chrono::Local::now().date_naive() + chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit(format!("[] Review SER plan [[{tomorrow_iso}]]"))
+        );
+
+        // Esc keeps date literal for this task without clearing the draft.
+        for ch in "[] Keep tomorrow literal".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert!(state.task_date.is_some());
+        assert_eq!(
+            state.apply_key(KeyEvent::Esc, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert!(state.task_date.is_none());
+        assert_eq!(state.buffer, "[] Keep tomorrow literal");
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit("[] Keep tomorrow literal".into())
+        );
+    }
+
+    #[test]
+    fn long_paste_skips_omnibar_lookup_and_preserves_full_text() {
+        let mut state = ComposerState::new("Dec 4".into());
+        let mut cb = MockCb::default();
+        let long_line = format!("LONGTOKEN {}", "B".repeat(1800));
+        state.apply_key(KeyEvent::Paste(long_line.clone()), &mut cb);
+        assert!(!state.is_omnibar_lookup_eligible());
+        assert!(state.live_matches.is_empty());
+        assert_eq!(state.buffer.len(), long_line.len());
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit(long_line)
+        );
+    }
+
+    #[test]
+    fn history_is_lazy_and_double_esc_triggers_undo() {
+        let mut state = ComposerState::new("Dec 3".into());
+        let mut cb = MockCb::default();
+        for ch in "draft".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert!(!cb.history_loaded);
+
+        state.apply_key(KeyEvent::Up, &mut cb);
+        assert!(cb.history_loaded);
+        assert_eq!(state.buffer, "old two");
+        state.apply_key(KeyEvent::Down, &mut cb);
+        assert_eq!(state.buffer, "draft");
+
+        state.apply_key(KeyEvent::Esc, &mut cb);
+        assert_eq!(
+            state.apply_key(KeyEvent::Esc, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert_eq!(
+            state.apply_key(KeyEvent::Esc, &mut cb),
+            ComposerOutcome::UndoLast
+        );
+    }
+
+    #[test]
+    fn renderer_outputs_studio_hairlines_and_respects_no_color() {
+        let mut state = ComposerState::new("Dec 3".into());
+        let mut renderer = FrameRenderer::with_color(false);
+        let mut out = Vec::new();
+        renderer.render(&mut out, &state, 72).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("\u{2500}\u{2500}"));
+        assert!(text.contains("  \u{203a} "));
+        assert!(text.contains("today \u{00b7} Dec 3"));
+        assert!(!text.contains("\x1b[2m"));
+
+        state.set_mode(ComposerMode::Node {
+            title: "Thin Core".into(),
+            path: None,
+            backlinks: 2,
+            unlinked: 1,
+        });
+        let mut out2 = Vec::new();
+        renderer.render(&mut out2, &state, 72).unwrap();
+        let text2 = String::from_utf8(out2).unwrap();
+        assert!(text2.contains("[[Thin Core]]"));
+        assert!(text2.contains("2 backlinks"));
+    }
+
+    #[test]
+    fn live_done_picker_opens_filters_and_submits_ref_or_allows_direct_index() {
+        let mut state = ComposerState::new("Dec 4".into());
+        let mut cb = MockCb::default();
+
+        // Completing /do via Tab opens the live /done task picker immediately.
+        for ch in "/do".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        state.apply_key(KeyEvent::Tab, &mut cb);
+        assert_eq!(state.buffer, "/done ");
+        assert_eq!(state.done_items.len(), 2);
+
+        let mut renderer = FrameRenderer::with_color(false);
+        let mut frame_buf = Vec::new();
+        renderer.render(&mut frame_buf, &state, 80).unwrap();
+        let frame = String::from_utf8(frame_buf).unwrap();
+        assert!(frame.contains("[ ] Testing task one"));
+        assert!(frame.contains("2 open"));
+
+        // Typing filter query narrows items; Down + Enter submits selected #ref.
+        for ch in "another".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.done_items.len(), 1);
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit("/done #f8e252debf8b4301".into())
+        );
+
+        // Typing "/done 1" suppresses the picker and submits directly.
+        for ch in "/done 1".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert!(state.done_items.is_empty());
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit("/done 1".into())
+        );
+    }
+
+    #[test]
+    fn recurrence_preview_paste_guardrails_alt_nav_and_alias_picker_work() {
+        let mut state = ComposerState::new("Dec 4".into());
+        let mut cb = MockCb::default();
+
+        // Recurrence live preview + Esc literal escape + 80-col width fit
+        for ch in "[] Standup every Wednesday at 9am".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert!(state.task_recurrence.is_some());
+        let mut renderer = FrameRenderer::with_color(false);
+        let mut frame_buf = Vec::new();
+        renderer.render(&mut frame_buf, &state, 80).unwrap();
+        let frame = String::from_utf8(frame_buf).unwrap();
+        assert!(
+            frame.contains("every Wednesday at 09:00") && frame.contains("esc keep literal"),
+            "expected untruncated 80-col recurrence hint:\n{frame}"
+        );
+        assert_eq!(
+            state.apply_key(KeyEvent::Esc, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert!(state.task_recurrence.is_none());
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit("[] Standup every Wednesday at 9am".into())
+        );
+
+        // Fresh recurrence auto-appends [[YYYY-MM-DD]] on Enter
+        for ch in "[] Standup every Monday at 9am".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        let ComposerOutcome::Submit(submitted) = state.apply_key(KeyEvent::Enter, &mut cb) else {
+            panic!("expected submit");
+        };
+        assert!(submitted.contains("[[20"), "got {submitted}");
+
+        // Multiline slash paste stays literal with no menu or date mutation
+        state.apply_key(
+            KeyEvent::Paste("/usr/local/bin\nrun tomorrow".into()),
+            &mut cb,
+        );
+        assert!(state.menu_dismissed);
+        assert!(state.task_date.is_none());
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit("/usr/local/bin\nrun tomorrow".into())
+        );
+
+        // Alt+Left/Right navigates when prompt is empty, moves by word when non-empty
+        assert_eq!(
+            state.apply_key(KeyEvent::AltLeft, &mut cb),
+            ComposerOutcome::NavBack
+        );
+        assert_eq!(
+            state.apply_key(KeyEvent::AltRight, &mut cb),
+            ComposerOutcome::NavForward
+        );
+        for ch in "hello world".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(
+            state.apply_key(KeyEvent::AltLeft, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert_eq!(state.cursor, 6);
+
+        // Alias-matched picker suppresses duplicate "+ Create" row and shows "aka ..."
+        let mut alias_cb = MockCb::default();
+        alias_cb.nodes.push(NodeSummary {
+            norm_key: "ser data conversion plan".into(),
+            zettel_id: Some("202612040100".into()),
+            title: "SER Data Conversion Plan".into(),
+            kind: NodeKind::Zettel,
+            path: None,
+            aliases: vec!["SER".into()],
+            backlink_count: 2,
+        });
+        let suggestions = build_picker_suggestions(alias_cb.suggest_nodes("SER"), "SER");
+        assert!(
+            suggestions.iter().all(|s| !s.is_create),
+            "should suppress create row for exact alias: {suggestions:?}"
+        );
+        let plan_cb_nodes = vec![alias_cb.nodes.last().unwrap().clone()];
+        let alias_only = build_picker_suggestions(
+            plan_cb_nodes,
+            "SER", // Note: "SER Data Conversion Plan" contains "SER", test alias-only below:
+        );
+        assert!(!alias_only.is_empty());
+        let nickname_node = vec![NodeSummary {
+            norm_key: "michael simpson".into(),
+            zettel_id: Some("202612040101".into()),
+            title: "Michael Simpson".into(),
+            kind: NodeKind::Zettel,
+            path: None,
+            aliases: vec!["MikeS".into()],
+            backlink_count: 1,
+        }];
+        let nick_suggestions = build_picker_suggestions(nickname_node, "mikes");
+        assert_eq!(nick_suggestions.len(), 1);
+        assert_eq!(
+            nick_suggestions[0].custom_meta.as_deref(),
+            Some("aka MikeS \u{00b7} 1 backlinks")
+        );
+    }
+}

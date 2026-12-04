@@ -1,19 +1,22 @@
 use std::env;
 
+#[cfg(feature = "bench")]
 use crate::bench;
+use crate::adapters::checkbox::{create_checkbox_ref, normalize_checkbox_capture};
 use crate::engine::{Blink, CaptureOutcome, RecallOptions};
 
 use super::block::{capture_from_editor, capture_from_stdin};
+use super::ext::run_external;
 use super::io::is_stdin_tty;
 use super::open::open_top_result;
 use super::output::{
     print_advanced_help, print_capture, print_count_action, print_doctor, print_help,
     print_matches, print_version,
 };
-use super::prompt::{run_meet, run_prompt};
+use super::prompt::run_meet;
+use super::repl::run_prompt_lazy;
 use super::route::{resolve_route, RouteAction, TodoAction};
 use super::todo::{run_done, run_list};
-use crate::retrieval::checkbox::{create_checkbox_ref, normalize_checkbox_capture};
 
 pub struct CliOptions {
     pub open: bool,
@@ -26,13 +29,31 @@ pub struct CliOptions {
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = Blink::new();
     let args: Vec<String> = env::args().skip(1).collect();
     let (filtered, opts) = parse_args(args);
     let stdin_tty = is_stdin_tty();
     let action = resolve_route(&filtered, stdin_tty);
 
-    dispatch(&engine, action, &opts, stdin_tty)
+    match action {
+        RouteAction::Help => {
+            print_help();
+            Ok(())
+        }
+        RouteAction::AdvancedHelp => {
+            print_advanced_help();
+            Ok(())
+        }
+        RouteAction::Version => {
+            print_version();
+            Ok(())
+        }
+        RouteAction::Prompt => run_prompt_lazy(Blink::new),
+        RouteAction::Ext { name, args } => run_external(&name, &args),
+        other => {
+            let engine = Blink::new();
+            dispatch(&engine, other, &opts, stdin_tty)
+        }
+    }
 }
 
 fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
@@ -78,19 +99,11 @@ fn dispatch(
     stdin_tty: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match action {
-        RouteAction::Help => {
-            print_help();
-            Ok(())
-        }
-        RouteAction::AdvancedHelp => {
-            print_advanced_help();
-            Ok(())
-        }
-        RouteAction::Version => {
-            print_version();
-            Ok(())
-        }
-        RouteAction::Prompt => run_prompt(engine),
+        RouteAction::Help
+        | RouteAction::AdvancedHelp
+        | RouteAction::Version
+        | RouteAction::Prompt
+        | RouteAction::Ext { .. } => unreachable!("handled before engine initialization"),
         RouteAction::PipeBlock => {
             if capture_from_stdin(engine)? {
                 print_capture(opts.quiet, opts.json, None);
@@ -100,7 +113,9 @@ fn dispatch(
         RouteAction::Capture(text) => {
             let outcome = match normalize_checkbox_capture(&text) {
                 Some(normalized) => {
-                    let checkbox = create_checkbox_ref(&normalized);
+                    let today = chrono::Local::now().date_naive();
+                    let scheduled = crate::adapters::dates::apply_task_scheduling(&normalized, today);
+                    let checkbox = create_checkbox_ref(&scheduled);
                     engine.capture_raw_with_fallback(&checkbox)
                 }
                 None => engine.capture_with_fallback(&text),
@@ -147,7 +162,11 @@ fn dispatch(
         }
         RouteAction::Meet { title } => run_meet(engine, &title),
         RouteAction::Recent => {
-            let results = engine.recent(20, 7)?;
+            let results = if opts.no_index {
+                engine.recent_no_index(20, 7)?
+            } else {
+                engine.recent(20, 7)?
+            };
             print_matches(&results, opts.json, opts.verbose);
             Ok(())
         }
@@ -175,6 +194,108 @@ fn dispatch(
             open_top_result(engine, &query)?;
             Ok(())
         }
+        RouteAction::Note { title } => {
+            let note = engine.create_note(&title, "", Vec::new(), Vec::new())?;
+            print_capture(opts.quiet, opts.json, Some(&note));
+            Ok(())
+        }
+        RouteAction::Nodes { query } => {
+            let nodes = engine.list_nodes(&query, 50)?;
+            if opts.json {
+                let rows: Vec<serde_json::Value> = nodes
+                    .iter()
+                    .map(|n| {
+                        serde_json::json!({
+                            "title": n.title,
+                            "kind": match n.kind {
+                                crate::adapters::graph::NodeKind::Zettel => "zettel",
+                                crate::adapters::graph::NodeKind::Daily => "daily",
+                                crate::adapters::graph::NodeKind::Virtual => "virtual",
+                            },
+                            "zettel_id": n.zettel_id,
+                            "backlinks": n.backlink_count,
+                            "path": n.path,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else if nodes.is_empty() {
+                println!("no nodes");
+            } else {
+                for n in nodes {
+                    let badge = match n.kind {
+                        crate::adapters::graph::NodeKind::Zettel => "\u{25c6}",
+                        _ => "\u{25cb}",
+                    };
+                    println!(
+                        "{badge} [[{}]] ({} backlinks)",
+                        n.title, n.backlink_count
+                    );
+                }
+            }
+            Ok(())
+        }
+        RouteAction::Backlinks(title) => {
+            let view = engine.open_node(&title)?;
+            if opts.json {
+                let rows = serde_json::json!({
+                    "title": view.node.title,
+                    "path": view.node.path,
+                    "linked": view.linked.iter().map(|b| serde_json::json!({
+                        "docid": b.source_docid,
+                        "source": b.source_label,
+                        "line": b.source_line,
+                        "parent": b.parent_text,
+                        "text": b.line_text,
+                        "children": b.child_lines,
+                    })).collect::<Vec<_>>(),
+                    "unlinked": view.unlinked.iter().map(|u| serde_json::json!({
+                        "docid": u.docid,
+                        "source": u.source_label,
+                        "line": u.line,
+                        "text": u.line_text,
+                    })).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                println!("[[{}]]", view.node.title);
+                if let Some(body) = view.body {
+                    println!("{body}");
+                }
+                println!("Linked References ({})", view.linked.len());
+                for b in &view.linked {
+                    println!("  \u{2022} {}  {}  #{}", b.source_label, b.line_text, b.source_docid);
+                }
+                if !view.unlinked.is_empty() {
+                    println!("Unlinked References ({})", view.unlinked.len());
+                    for (i, u) in view.unlinked.iter().enumerate() {
+                        println!("  [u{}] {}  {}", i + 1, u.source_label, u.line_text);
+                    }
+                }
+            }
+            Ok(())
+        }
+        RouteAction::Promote { docid, title } => {
+            let receipt = engine.promote_block(&docid, title.as_deref())?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "title": receipt.title,
+                        "note_path": receipt.note_path,
+                        "source_path": receipt.source_path,
+                        "docid": receipt.note_docid,
+                    }))?
+                );
+            } else {
+                println!(
+                    "\u{2713} promoted \u{2192} [[{}]] ({})",
+                    receipt.title,
+                    receipt.note_path.display()
+                );
+            }
+            Ok(())
+        }
         RouteAction::Flush => {
             let n = engine.flush_fallback()?;
             if opts.json {
@@ -194,12 +315,20 @@ fn dispatch(
             Ok(())
         }
         RouteAction::Bench => {
-            let report = bench::run(engine, opts.json)?;
-            if opts.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+            #[cfg(feature = "bench")]
+            {
+                let report = bench::run(engine, opts.json)?;
+                if opts.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                bench::run_quality(engine, opts.json)?;
+                Ok(())
             }
-            bench::run_quality(engine, opts.json)?;
-            Ok(())
+            #[cfg(not(feature = "bench"))]
+            {
+                let _ = opts;
+                Err("bench feature is disabled in this build".into())
+            }
         }
     }
 }

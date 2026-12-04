@@ -2,7 +2,8 @@ use std::io::IsTerminal;
 
 const COMMANDS: &[&str] = &[
     "block", "meet", "recent", "todo", "todos", "task", "tasks", "search", "find", "version",
-    "get", "open", "flush", "doctor", "reindex", "bench", "help",
+    "get", "open", "note", "nodes", "backlinks", "promote", "flush", "doctor", "reindex", "bench",
+    "ext", "help",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,10 +27,15 @@ pub enum RouteAction {
     Todo { action: TodoAction },
     Get { docid: String, context: u32 },
     Open(String),
+    Note { title: String },
+    Nodes { query: String },
+    Backlinks(String),
+    Promote { docid: String, title: Option<String> },
     Flush,
     Doctor,
     Reindex,
     Bench,
+    Ext { name: String, args: Vec<String> },
     PipeBlock,
 }
 
@@ -92,10 +98,49 @@ pub fn resolve_route(args: &[String], stdin_tty: bool) -> RouteAction {
                 RouteAction::Get { docid, context }
             }
             "open" => RouteAction::Open(args[1..].join(" ")),
+            "note" => {
+                let title = args[1..].join(" ");
+                if title.trim().is_empty() {
+                    RouteAction::Help
+                } else {
+                    RouteAction::Note { title }
+                }
+            }
+            "nodes" => RouteAction::Nodes {
+                query: args[1..].join(" "),
+            },
+            "backlinks" => {
+                let title = args[1..].join(" ");
+                if title.trim().is_empty() {
+                    RouteAction::Help
+                } else {
+                    RouteAction::Backlinks(title)
+                }
+            }
+            "promote" => {
+                let Some(docid) = args.get(1).cloned() else {
+                    return RouteAction::Help;
+                };
+                let title = if args.len() > 2 {
+                    Some(args[2..].join(" "))
+                } else {
+                    None
+                };
+                RouteAction::Promote { docid, title }
+            }
             "flush" => RouteAction::Flush,
             "doctor" => RouteAction::Doctor,
             "reindex" => RouteAction::Reindex,
             "bench" => RouteAction::Bench,
+            "ext" => {
+                let Some(name) = args.get(1).cloned() else {
+                    return RouteAction::AdvancedHelp;
+                };
+                RouteAction::Ext {
+                    name,
+                    args: args[2..].to_vec(),
+                }
+            }
             _ => RouteAction::Help,
         };
     }
@@ -261,5 +306,17 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn routes_ext_command() {
+        let args = vec!["ext".into(), "stats".into(), "--json".into()];
+        assert_eq!(
+            resolve_route(&args, true),
+            RouteAction::Ext {
+                name: "stats".into(),
+                args: vec!["--json".into()],
+            }
+        );
     }
 }

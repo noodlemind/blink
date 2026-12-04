@@ -1,5 +1,10 @@
 [workspace]
-members = ["blink"]
+members = [
+    "crates/blink-core",
+    "crates/blink-index-sqlite",
+    "blink",
+]
+default-members = ["blink"]
 resolver = "2"
 
 [profile.release]

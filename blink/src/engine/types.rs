@@ -6,6 +6,7 @@ use serde::Serialize;
 #[derive(Debug, Clone, Serialize)]
 pub struct NoteRef {
     pub id: String,
+    pub docid: String,
     pub timestamp: String,
     pub filepath: PathBuf,
     pub line_start: u32,
@@ -92,6 +93,7 @@ pub struct DoctorReport {
     pub index_exists: bool,
     pub queue_pending: usize,
     pub fallback_pending: usize,
+    pub recovery_pending: usize,
     pub flushed_queue: u32,
     pub archived_files: u32,
     pub suggest_reindex: bool,
