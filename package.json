@@ -1,6 +1,6 @@
 {
   "name": "@clype/blink",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Fast local-first capture and retrieval CLI (native binary, per-platform bundled)",
   "license": "MIT",
   "repository": {
