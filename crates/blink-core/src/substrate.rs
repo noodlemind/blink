@@ -546,6 +546,84 @@ impl MutatePort for MarkdownSubstrate {
                 })?;
                 Ok(receipt_opt.expect("receipt populated on Ok"))
             }
+            Mutation::ReplaceLineRange {
+                path,
+                line_start,
+                line_end,
+                expected,
+                replacement,
+            } => {
+                let validated = self.paths.validate_notebook_path(path)?;
+                if *line_start == 0 || *line_end < *line_start {
+                    return Err(CoreError::InvalidInput(
+                        "line_start must be 1-based and <= line_end".into(),
+                    ));
+                }
+                let normalized_repl = replacement.replace("\r\n", "\n");
+                let trimmed_repl = normalized_repl.trim_end_matches('\n');
+                if trimmed_repl.trim().is_empty() {
+                    return Err(CoreError::InvalidInput(
+                        "replacement cannot be empty".into(),
+                    ));
+                }
+                let expected_norm = expected.replace("\r\n", "\n");
+
+                let lock_path = self.paths.lock_file();
+                let mut receipt_opt = None;
+                with_notebook_lock(&lock_path, || -> Result<(), CoreError> {
+                    let content = match fs::read_to_string(&validated) {
+                        Ok(c) => c,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            return Err(CoreError::NotFound(format!(
+                                "file not found: {}",
+                                validated.display()
+                            )));
+                        }
+                        Err(e) => return Err(CoreError::Io(e)),
+                    };
+
+                    let newline = if content.contains("\r\n") { "\r\n" } else { "\n" };
+                    let had_trailing_newline = content.ends_with('\n');
+                    let lines: Vec<&str> = content.lines().collect();
+                    let start_idx = (*line_start as usize) - 1;
+                    let end_idx = *line_end as usize;
+                    if end_idx > lines.len() {
+                        return Err(CoreError::InvalidInput(format!(
+                            "line range {line_start}..={line_end} out of range (file has {} lines)",
+                            lines.len()
+                        )));
+                    }
+                    let actual = lines[start_idx..end_idx].join("\n");
+                    if actual != expected_norm {
+                        return Err(CoreError::Conflict(format!(
+                            "lines {line_start}..={line_end} changed since read"
+                        )));
+                    }
+
+                    let repl_lines: Vec<&str> = trimmed_repl.split('\n').collect();
+                    let mut updated: Vec<&str> = Vec::with_capacity(lines.len() + repl_lines.len());
+                    updated.extend_from_slice(&lines[..start_idx]);
+                    updated.extend_from_slice(&repl_lines);
+                    updated.extend_from_slice(&lines[end_idx..]);
+
+                    let mut out = updated.join(newline);
+                    if had_trailing_newline {
+                        out.push_str(newline);
+                    }
+                    atomic_write_file(&validated, out.as_bytes())?;
+                    let _ =
+                        write_line_count_and_len(&validated, out.len() as u64, updated.len() as u32);
+                    let new_line_end = *line_start + (repl_lines.len().saturating_sub(1) as u32);
+                    receipt_opt = Some(MutationReceipt {
+                        path: validated.clone(),
+                        line_start: *line_start,
+                        line_end: new_line_end,
+                        new_docid: None,
+                    });
+                    Ok(())
+                })?;
+                Ok(receipt_opt.expect("receipt populated on Ok"))
+            }
             Mutation::ReplaceEntry {
                 docid,
                 expected_body,
@@ -988,5 +1066,84 @@ impl TextMatcher {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NotebookPaths;
+
+    #[test]
+    fn replace_line_range_supports_expand_shrink_and_cas_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = MarkdownSubstrate::new(NotebookPaths::new(tmp.path().to_path_buf()));
+        let file = sub.paths().notebook_dir.join("2026-12-05.md");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "# 2026-12-05\n- alpha\n- keep\n").unwrap();
+
+        // 1 -> 1 replacement
+        let r1 = sub
+            .mutate(&Mutation::ReplaceLineRange {
+                path: file.clone(),
+                line_start: 2,
+                line_end: 2,
+                expected: "- alpha".into(),
+                replacement: "- beta".into(),
+            })
+            .unwrap();
+        assert_eq!((r1.line_start, r1.line_end), (2, 2));
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "# 2026-12-05\n- beta\n- keep\n"
+        );
+
+        // 1 -> N expansion
+        let r2 = sub
+            .mutate(&Mutation::ReplaceLineRange {
+                path: file.clone(),
+                line_start: 2,
+                line_end: 2,
+                expected: "- beta".into(),
+                replacement: "- beta\n  - child one\n  - child two".into(),
+            })
+            .unwrap();
+        assert_eq!((r2.line_start, r2.line_end), (2, 4));
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "# 2026-12-05\n- beta\n  - child one\n  - child two\n- keep\n"
+        );
+
+        // N -> 1 shrink
+        let r3 = sub
+            .mutate(&Mutation::ReplaceLineRange {
+                path: file.clone(),
+                line_start: 2,
+                line_end: 4,
+                expected: "- beta\n  - child one\n  - child two".into(),
+                replacement: "- collapsed".into(),
+            })
+            .unwrap();
+        assert_eq!((r3.line_start, r3.line_end), (2, 2));
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "# 2026-12-05\n- collapsed\n- keep\n"
+        );
+
+        // CAS conflict rejection
+        let err = sub
+            .mutate(&Mutation::ReplaceLineRange {
+                path: file.clone(),
+                line_start: 2,
+                line_end: 2,
+                expected: "- stale".into(),
+                replacement: "- overwritten".into(),
+            })
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Conflict(_)));
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "# 2026-12-05\n- collapsed\n- keep\n"
+        );
     }
 }

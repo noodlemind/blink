@@ -167,6 +167,67 @@ pub fn hide_checkbox_ref(line: &str) -> String {
     }
 }
 
+/// Extract the embedded 16-hex task identity from line 1, if present.
+pub fn extract_checkbox_ref(line: &str) -> Option<String> {
+    let first = line.split('\n').next().unwrap_or("");
+    parse_checkbox_line_with_ref(first.trim_end()).and_then(|(_, _, ref_id)| ref_id)
+}
+
+/// Ensure a Markdown checkbox keeps `existing_ref` (or mints a fresh one) on line 1.
+/// Non-checkbox text is returned unchanged.
+pub fn reattach_checkbox_ref(line: &str, existing_ref: Option<&str>) -> String {
+    let mut parts = line.splitn(2, '\n');
+    let first = parts.next().unwrap_or("");
+    let rest = parts.next();
+    let trimmed_first = first.trim_end();
+
+    let Some((_, _, current_ref)) = parse_checkbox_line_with_ref(trimmed_first) else {
+        return line.to_string();
+    };
+    if current_ref.is_some() {
+        return line.to_string();
+    }
+    let Some(ref_id) = existing_ref.filter(|r| !r.is_empty()) else {
+        return create_checkbox_ref(line);
+    };
+    let first_with_ref = format!("{trimmed_first} {PERSISTED_REF_PREFIX}{ref_id}");
+    match rest {
+        Some(tail) if !tail.is_empty() => format!("{first_with_ref}\n{tail}"),
+        _ => first_with_ref,
+    }
+}
+
+/// Append a token (e.g. `[[Page]]` or `#tag`) to line 1 while keeping any embedded `^ref` at the end.
+pub fn append_token_before_ref(line: &str, token: &str) -> String {
+    let clean_token = token.trim();
+    if clean_token.is_empty() {
+        return line.to_string();
+    }
+    let mut parts = line.splitn(2, '\n');
+    let first = parts.next().unwrap_or("");
+    let rest = parts.next();
+    let trimmed_first = first.trim_end();
+
+    let updated_first =
+        if let Some((_, _, Some(ref_id))) = parse_checkbox_line_with_ref(trimmed_first) {
+            let suffix = format!(" {PERSISTED_REF_PREFIX}{ref_id}");
+            let base = trimmed_first
+                .strip_suffix(&suffix)
+                .unwrap_or(trimmed_first)
+                .trim_end();
+            format!("{base} {clean_token}{suffix}")
+        } else if trimmed_first.is_empty() {
+            clean_token.to_string()
+        } else {
+            format!("{trimmed_first} {clean_token}")
+        };
+
+    match rest {
+        Some(tail) if !tail.is_empty() => format!("{updated_first}\n{tail}"),
+        _ => updated_first,
+    }
+}
+
 fn new_ref_id(seed: &str) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -861,6 +922,36 @@ mod tests {
         assert_eq!(
             replaced_line,
             "- [ ] Review SER plan [[2026-12-12]] ^7f63ddf820bf0744"
+        );
+    }
+
+    #[test]
+    fn extract_reattach_and_append_before_ref_preserve_identity() {
+        let task = "- [ ] Call Alice ^a1b2c3d4e5f60718\n  - notes";
+        assert_eq!(
+            extract_checkbox_ref(task).as_deref(),
+            Some("a1b2c3d4e5f60718")
+        );
+        assert_eq!(extract_checkbox_ref("- plain bullet"), None);
+
+        assert_eq!(
+            reattach_checkbox_ref("- [ ] Call Bob\n  - notes", Some("a1b2c3d4e5f60718")),
+            "- [ ] Call Bob ^a1b2c3d4e5f60718\n  - notes"
+        );
+        let fresh = reattach_checkbox_ref("- [ ] Converted note", None);
+        assert!(extract_checkbox_ref(&fresh).is_some());
+        assert_eq!(
+            reattach_checkbox_ref("- plain text", Some("a1b2c3d4e5f60718")),
+            "- plain text"
+        );
+
+        assert_eq!(
+            append_token_before_ref(task, "[[CRM]]"),
+            "- [ ] Call Alice [[CRM]] ^a1b2c3d4e5f60718\n  - notes"
+        );
+        assert_eq!(
+            append_token_before_ref("https://example.com", "#[Reading List]"),
+            "https://example.com #[Reading List]"
         );
     }
 }
