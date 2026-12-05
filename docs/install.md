@@ -8,8 +8,9 @@ Requires [Node.js](https://nodejs.org/) 18+.
 
 ```bash
 npm install -g @clype/blink
-blink ++ "hello world"
+blink "hello world"
 blink kubernetes
+blink
 ```
 
 What happens:
@@ -33,7 +34,17 @@ executable statically links the runtime.
 ## One-off (no global install)
 
 ```bash
-npx @clype/blink ++ "quick note"
+npx @clype/blink "quick note"
+```
+
+## Custom storage location (`blink home`)
+
+If your environment restricts writing to `~/blink`, point Blink to any writable folder:
+
+```bash
+blink home ~/Documents/blink
+# or via environment variable (supports ~ expansion):
+export BLINK_HOME="~/Documents/blink"
 ```
 
 ## Migrating from `@noodlemind/blink`
@@ -53,14 +64,14 @@ Requires [Rust](https://rustup.rs):
 git clone https://github.com/noodlemind/blink.git
 cd blink
 cargo build --release
-./target/release/blink ++ "hello"
+./target/release/blink "hello"
 ```
 
 When developing inside the repo, `bin/blink.js` automatically uses `target/release/blink` if present.
 
 ## Hotkeys
 
-After install, global hotkey scripts call `blink ++ <text>`:
+After install, global hotkey scripts call `blink "text"` (or `blink ++ unquoted text`):
 
 - macOS: `platform/mac/blink.scpt`
 - Windows: `platform/win/blink-hotkey.ps1`

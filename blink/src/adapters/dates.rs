@@ -49,6 +49,28 @@ pub fn parse_date_expr(input: &str, today: NaiveDate) -> Option<NaiveDate> {
         "today" => return Some(today),
         "tomorrow" | "tmr" => return today.checked_add_signed(Duration::days(1)),
         "yesterday" => return today.checked_sub_signed(Duration::days(1)),
+        "next week" => return next_calendar_week_monday(today),
+        "end of week" | "eow" | "end of work week" => {
+            let wd = today.weekday().num_days_from_monday() as i64;
+            let add = if wd <= 4 { 4 - wd } else { 11 - wd };
+            return today.checked_add_signed(Duration::days(add));
+        }
+        "this weekend" => {
+            let wd = today.weekday().num_days_from_monday() as i64;
+            let add = if wd >= 5 { 0 } else { 5 - wd };
+            return today.checked_add_signed(Duration::days(add));
+        }
+        "next weekend" => {
+            return next_calendar_week_monday(today)?.checked_add_signed(Duration::days(5));
+        }
+        "next month" => {
+            let (y, m) = if today.month() == 12 {
+                (today.year() + 1, 1)
+            } else {
+                (today.year(), today.month() + 1)
+            };
+            return NaiveDate::from_ymd_opt(y, m, 1);
+        }
         _ => {}
     }
 
@@ -71,6 +93,22 @@ pub fn parse_date_expr(input: &str, today: NaiveDate) -> Option<NaiveDate> {
     None
 }
 
+fn next_calendar_week_monday(today: NaiveDate) -> Option<NaiveDate> {
+    let wd = today.weekday().num_days_from_monday() as i64;
+    today.checked_add_signed(Duration::days(7 - wd))
+}
+
+fn add_calendar_months(today: NaiveDate, months: i64) -> Option<NaiveDate> {
+    let total_months = (today.year() as i64) * 12 + (today.month0() as i64) + months;
+    if total_months < 0 {
+        return None;
+    }
+    let y = (total_months / 12) as i32;
+    let m = ((total_months % 12) + 1) as u32;
+    let day = today.day().min(days_in_month(y, m));
+    NaiveDate::from_ymd_opt(y, m, day)
+}
+
 fn parse_in_duration_expr(lower: &str, today: NaiveDate) -> Option<NaiveDate> {
     let rest = lower.strip_prefix("in ")?.trim();
     let mut parts = rest.split_whitespace();
@@ -79,16 +117,20 @@ fn parse_in_duration_expr(lower: &str, today: NaiveDate) -> Option<NaiveDate> {
     if parts.next().is_some() {
         return None;
     }
-    let count: i64 = num_str.parse().ok()?;
+    let count: i64 = if num_str == "a" || num_str == "an" {
+        1
+    } else {
+        num_str.parse().ok()?
+    };
     if count < 0 {
         return None;
     }
-    let days = match unit {
-        "day" | "days" => count,
-        "week" | "weeks" => count.checked_mul(7)?,
-        _ => return None,
-    };
-    today.checked_add_signed(Duration::days(days))
+    match unit {
+        "day" | "days" => today.checked_add_signed(Duration::days(count)),
+        "week" | "weeks" => today.checked_add_signed(Duration::days(count.checked_mul(7)?)),
+        "month" | "months" => add_calendar_months(today, count),
+        _ => None,
+    }
 }
 
 fn parse_relative_offset(lower: &str, today: NaiveDate) -> Option<NaiveDate> {
@@ -114,12 +156,12 @@ fn parse_relative_offset(lower: &str, today: NaiveDate) -> Option<NaiveDate> {
 }
 
 fn parse_weekday_expr(lower: &str, today: NaiveDate) -> Option<NaiveDate> {
-    let (allow_today, rest) = if let Some(r) = lower.strip_prefix("this ") {
-        (true, r.trim())
+    let (is_next_week, allow_today, rest) = if let Some(r) = lower.strip_prefix("this ") {
+        (false, true, r.trim())
     } else if let Some(r) = lower.strip_prefix("next ") {
-        (false, r.trim())
+        (true, false, r.trim())
     } else {
-        (false, lower)
+        (false, false, lower)
     };
 
     let target_wd = match rest {
@@ -132,6 +174,12 @@ fn parse_weekday_expr(lower: &str, today: NaiveDate) -> Option<NaiveDate> {
         "sun" | "sunday" => Weekday::Sun,
         _ => return None,
     };
+
+    if is_next_week {
+        let next_mon = next_calendar_week_monday(today)?;
+        let offset = target_wd.num_days_from_monday() as i64;
+        return next_mon.checked_add_signed(Duration::days(offset));
+    }
 
     let today_num = today.weekday().num_days_from_monday() as i64;
     let target_num = target_wd.num_days_from_monday() as i64;
@@ -471,7 +519,7 @@ pub fn detect_task_date(line: &str, today: NaiveDate) -> Option<DetectedDate> {
     }
 
     for right in (0..tokens.len()).rev() {
-        for span_len in [3usize, 2, 1] {
+        for span_len in [4usize, 3, 2, 1] {
             if right + 1 < span_len {
                 continue;
             }
@@ -1147,6 +1195,71 @@ mod tests {
                 NaiveDate::from_ymd_opt(2026, 12, 14).unwrap()
             ),
             "[] Standup every Monday at 9am [[2026-12-14]]"
+        );
+    }
+
+    #[test]
+    fn parses_calendar_boundaries_and_natural_in_phrases() {
+        let friday = anchor(); // 2026-12-04 (Fri)
+        let monday = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+
+        assert_eq!(
+            parse_date_expr("next week", friday),
+            NaiveDate::from_ymd_opt(2026, 12, 7)
+        );
+        assert_eq!(
+            parse_date_expr("next week", monday),
+            NaiveDate::from_ymd_opt(2026, 12, 14)
+        );
+        assert_eq!(
+            parse_date_expr("in a week", friday),
+            NaiveDate::from_ymd_opt(2026, 12, 11)
+        );
+        assert_eq!(
+            parse_date_expr("end of week", monday),
+            NaiveDate::from_ymd_opt(2026, 12, 11)
+        );
+        assert_eq!(parse_date_expr("eow", friday), Some(friday));
+        assert_eq!(
+            parse_date_expr("end of work week", monday),
+            NaiveDate::from_ymd_opt(2026, 12, 11)
+        );
+        assert_eq!(
+            parse_date_expr("this weekend", friday),
+            NaiveDate::from_ymd_opt(2026, 12, 5)
+        );
+        assert_eq!(
+            parse_date_expr("next weekend", friday),
+            NaiveDate::from_ymd_opt(2026, 12, 12)
+        );
+        assert_eq!(
+            parse_date_expr("next month", friday),
+            NaiveDate::from_ymd_opt(2027, 1, 1)
+        );
+        assert_eq!(
+            parse_date_expr("in a month", friday),
+            NaiveDate::from_ymd_opt(2027, 1, 4)
+        );
+        assert_eq!(
+            parse_date_expr("in a month", NaiveDate::from_ymd_opt(2027, 1, 31).unwrap()),
+            NaiveDate::from_ymd_opt(2027, 2, 28)
+        );
+        assert_eq!(
+            parse_date_expr("next friday", monday),
+            NaiveDate::from_ymd_opt(2026, 12, 18)
+        );
+
+        assert_eq!(
+            apply_task_scheduling("[] Budget review next week", friday),
+            "[] Budget review [[2026-12-07]]"
+        );
+        assert_eq!(
+            apply_task_scheduling("[] Ship release end of work week", monday),
+            "[] Ship release [[2026-12-11]]"
+        );
+        assert_eq!(
+            apply_task_scheduling("[] Weekly sync every week", friday),
+            "[] Weekly sync every week [[2026-12-04]]"
         );
     }
 }

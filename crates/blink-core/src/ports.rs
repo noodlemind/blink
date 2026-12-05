@@ -71,6 +71,8 @@ pub trait FindPort {
 /// - Includes ONLY atomic, compare-and-swap (CAS), notebook-scoped edits/creations on Markdown files:
 ///   - `Mutation::ReplaceLine`: replace a single 1-based line (CRLF/LF & trailing newline preserved)
 ///     when current disk line == `expected`.
+///   - `Mutation::ReplaceLineRange`: replace inclusive 1-based lines `[line_start..=line_end]`
+///     when current disk lines == `expected`.
 ///   - `Mutation::ReplaceEntry`: replace an entry's lines `[line_start..=line_end]` by `docid` when
 ///     current body == `expected_body`.
 ///   - `Mutation::DeleteEntry`: delete an entry's lines `[line_start..=line_end]` by `docid` when

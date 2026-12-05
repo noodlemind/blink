@@ -229,6 +229,14 @@ pub enum Mutation {
         expected: String,
         replacement: String,
     },
+    /// Replace an inclusive 1-based line range in a notebook file if those lines still equal `expected`.
+    ReplaceLineRange {
+        path: PathBuf,
+        line_start: u32,
+        line_end: u32,
+        expected: String,
+        replacement: String,
+    },
     /// Replace the body of an entry addressed by `docid` if its body still equals `expected_body`.
     ReplaceEntry {
         docid: String,

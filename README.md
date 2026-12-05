@@ -1,112 +1,151 @@
 # Blink
 
-Blink is a capture-first CLI for fast plain-text notes — built in **Rust** for sub-20ms capture.
+Blink is a fast, local-first plain-text outliner and notebook in your terminal — built in **Rust** for sub-20ms capture, offline BM25 + graph retrieval, and natural inline editing.
 
-## One interface
+## Quick Start
 
 ```bash
-blink ++ <words>       # save a thought
-blink search <words>   # find notes (bare queries also work)
-blink                  # keep writing (interactive ›)
-blink block            # write more than one line
-blink meet             # capture a session
+blink                                  # open interactive notebook (›)
+blink "deploy pipeline tomorrow"       # one-shot quick note capture
+echo "multi-line idea" | blink         # capture from stdin
+blink todo "review PR next week #p1"   # add a scheduled task
+blink search kubernetes                # instant offline search
+blink meet "Sprint Sync"               # start a meeting capture session
+blink home ~/Documents/blink           # configure where notes are stored
 ```
 
 ```bash
-blink help advanced   # reindex, doctor, bench
+blink help advanced                    # reindex, doctor, bench, extensions
+```
+
+## Install
+
+Requires [Node.js](https://nodejs.org/) 18+ to install. Blink runs as a native binary with zero runtime dependencies.
+
+```bash
+npm install -g @clype/blink
+blink
+```
+
+The package bundles prebuilt binaries for every supported platform (macOS Apple Silicon & Intel, Linux `x86_64`, Windows `x86_64`) — no Cargo/Rust installation, no postinstall script, and no separate download required. Windows binaries statically link the C runtime.
+
+See [docs/install.md](docs/install.md) for `npx`, troubleshooting, and enterprise setup.
+
+## Natural Interactive Mode (`blink`)
+
+Just run `blink` and start typing:
+
+- **Just type** — captures a timestamped note in Today's Markdown file, or searches if you start with `?` (or press `Ctrl+R`).
+- **`↑` on an empty prompt** — Slack-style clean inline edit of your last note, task, page line, or meeting line (no internal `^ref` IDs exposed; `Enter` saves, `Esc` cancels, `Ctrl+P` / `Ctrl+N` recalls command history).
+- **`Tab` / `Shift+Tab` on an empty prompt** — nest bullets right under the line you just captured, or step back out a level. Works everywhere: Today, `[[Pages]]`, zoomed branches, and `/meet`.
+- **`Shift+Enter` (or trailing `\`)** — write multi-line nested child blocks before saving.
+- **`Esc Esc` or `/undo` / `/redo`** — uniform undo and redo across daily notes, pages, and active `/meet` sessions.
+- **`/` command palette** — lean menu of everyday commands (`/today`, `/day`, `/page`, `/search`, `/links`, `/todo`, `/done`, `/meet`, `/edit`, `/undo`, `/help`, `/quit`).
+- **`/connect [[Page]]` or `/connect #[Tag]`** — attach a page link or multi-word tag to your just-captured note, URL, or meeting line (or convert unlinked mentions like `/connect u1` when viewing a `/page`).
+
+## Links, Tags, Priorities & Natural Dates
+
+- **Pages & links (`[[Page Name]]`)**: `[[Page Name]]` opens or creates a Zettel page in `notes/`. Autocomplete triggers as soon as you type `[[`.
+- **Tags (`#tag` or `#[Multi Word]`)**: categorize notes and tasks cleanly. Inside Blink, `#tags` and `[[wikilinks]]` share the same unified graph, so searching `#api` finds both `#api` and `[[API]]`.
+- **Mentions (`@Name` or `@[Full Name]`)**: reference people or dates (`@tomorrow`).
+- **Priorities (`#p1`, `#p2`, `#p3`)**: boost important tasks directly inline (`[] Fix auth bug #p1 tomorrow`).
+- **Natural dates & recurrence** (live preview in both capture and `↑` inline edit — press `Esc` before `Enter` to keep a phrase literal):
+  - `today`, `tomorrow`, `yesterday`, `+3d`, `+1w`
+  - `next week`, `in a week`, `end of week` (`eow`), `this weekend`, `next weekend`
+  - `next month`, `in a month`, `in 2 months`, `Dec 10`, `2026-12-20`
+  - `Monday`, `this Friday`, `next Friday`
+  - Recurring tasks: `daily`, `every weekday`, `every Monday at 9am`, `weekly` / `every week`, `monthly` / `every month`
+
+## Tasks and Todos
+
+Tasks are ordinary Markdown checkboxes stored in your daily files and meeting notes:
+
+```bash
+blink todo "buy milk"                   # - [ ] buy milk
+blink task "review PR next week #p1"    # shorthand with scheduling & priority
+blink tasks                             # list open tasks
+blink tasks --verbose                   # include permanent #refs
+blink todo done "buy milk"              # complete matching task
+blink task done "#a1b2c3"               # complete exact task by ref
+blink todo --days 90                    # search a wider date window
+```
+
+`task`, `tasks`, `todo`, and `todos` are interchangeable. Completing a task flips `[ ]` to `[x]` in place without locking your notes into a proprietary format. Blink embeds a compact permanent identity at the end of task lines on disk, but hides it during normal listing, search, and inline editing.
+
+## Storage & Enterprise Home Directory
+
+By default, Blink stores notes in `~/blink`. If your machine or enterprise policy restricts writing to `~/blink`, point Blink anywhere writable:
+
+```bash
+blink home ~/Documents/blink            # persist new home directory
+blink home                              # show current home & source
+blink home --reset                      # clear saved home override
+blink --home /tmp/scratch-notes "idea"  # one-off override
+```
+
+`BLINK_HOME` also overrides the default directory and supports `~` expansion (`export BLINK_HOME="~/OneDrive/blink"`). Inside the interactive REPL, `/home <path>` switches stores live.
+
+```text
+<BLINK_HOME>/notebooks/active/
+├── 2026-12-05.md            # plain Markdown daily notes & tasks
+├── 2026-12-05.md.offset     # sidecar line counter (internal)
+├── notes/                   # permanent Zettelkasten pages
+├── index.sqlite             # derived FTS5 + graph index
+└── index.queue              # async index spool
 ```
 
 ## Principles
 
-- **Capture first** — file write before index; notes survive index failures
-- **Local-first** — markdown in `~/blink`, BM25 search offline, no AI required
-- **Zero setup** — first capture creates `~/blink/notebooks/active/`
-- **Ambient** — `✓` or silence on capture; content-only search results
+- **Capture first** — plain Markdown files are always the source of truth; writes succeed even if the derived index needs a rebuild.
+- **Local-first** — fast offline BM25 + graph search with no cloud dependency or AI key required.
+- **Accessible terminal UI** — normal scrollback buffer, OSC 133 prompt boundaries, automatic `NO_COLOR` support with plain-text status labels, and piped non-interactive execution (`--json` supported on CLI commands).
 
-## Storage
+## Hotkeys & Scripting
 
-`BLINK_HOME` overrides `~/blink`.
-
-```text
-~/blink/notebooks/active/
-├── 2026-06-24.md
-├── 2026-06-24.md.offset   # sidecar line counter (internal)
-├── index.sqlite           # derived FTS5 index
-└── index.queue            # async index spool
-```
-
-## Hotkeys
-
-Use explicit capture for hotkeys:
+Use quoted text or `blink ++ <words>` when calling Blink from global hotkey scripts without shell-escaping quotes:
 
 ```bash
+blink "buy milk"
 blink ++ buy milk
 ```
 
 See `platform/mac/blink.scpt` and `platform/win/blink-hotkey.ps1`.
 
-## Tasks and todos
+## Build from Source (Developers)
 
-Tasks are ordinary Markdown checkboxes in the same daily files as your notes.
-`task`, `tasks`, `todo`, and `todos` are interchangeable command names.
-
-```bash
-blink todo add "buy milk"       # add - [ ] buy milk
-blink task "review the PR"      # shorthand for task add
-blink tasks                     # list open tasks
-blink tasks --verbose           # include permanent #refs
-blink todo done "buy milk"      # complete a unique matching task
-blink task done "#a1b2c3"       # complete an exact task by ref
-blink todo --days 90            # search a wider date window
-```
-
-Completing a task changes its checkbox from `[ ]` to `[x]` without moving it
-or converting the note to a proprietary format. Blink-created tasks carry a
-permanent Markdown identity, but normal task and search output hides it. If
-multiple tasks have the same text, `done` automatically prints their refs so
-you can choose the exact task.
-
-## Install
-
-Requires [Node.js](https://nodejs.org/) 18+ to install. Blink itself runs as a native binary.
+Requires [Rust](https://rustup.rs):
 
 ```bash
-npm install -g @clype/blink
-blink ++ hello world
+git clone https://github.com/noodlemind/blink.git
+cd blink
+cargo build --release
+cargo test --all
+cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-The package bundles the prebuilt binary for every supported OS — no separate binary download or postinstall step. No Cargo or Rust required.
-The Windows build also statically links its C runtime, so the Visual C++
-Redistributable is not an additional prerequisite.
-
-See [docs/install.md](docs/install.md) for `npx`, migration, and troubleshooting.
-
-## Build from source (developers)
+`target/release/blink` is picked up automatically by `bin/blink.js` when running inside the repository.
 
 ## Architecture
 
-```
+```text
+crates/
+├── blink-core/          # Thin Markdown kernel (capture, read, find, CAS mutate, paths)
+└── blink-index-sqlite/  # Derived SQLite FTS5 + graph index (disposable & rebuildable)
 blink/src/
-├── engine/          # Core — capture, recall, maintenance (no user I/O)
-│   └── Blink        # Facade used by CLI, tests, and future bindings
-├── cli/             # User interaction — routing, prompts, editor, output
-├── capture/         # Internal storage writers (used by engine)
-├── index/           # Internal FTS5 index (used by engine)
-├── retrieval/       # Internal search helpers (used by engine)
-└── storage/         # Paths, config, daily files (used by engine)
+├── engine/              # App facade composing kernel + adapters + derived index
+├── adapters/            # Checkboxes, natural dates/recurrence, sessions, graph, ripgrep
+└── cli/                 # Routing, interactive composer, REPL, JSON/text formatting
 ```
 
-The CLI layer never writes files or queries SQLite directly — it calls `Blink::capture()`, `Blink::recall()`, etc.
-
-Agent-friendly output: pass `--json` on any command.
+The CLI layer never touches files or SQLite directly — it calls `Blink` engine methods backed by `blink-core`.
 
 ## Migrate from Blink v0.2 (Node)
 
-Existing `~/blink/` daily files and `index.sqlite` are compatible. See [docs/migration.md](docs/migration.md).
+Existing `~/blink/` daily files and `index.sqlite` remain compatible. See [docs/migration.md](docs/migration.md).
 
 ```bash
-npm uninstall -g @noodlemind/blink   # old package, if installed
-npm install -g @clype/blink          # native binary, bundled per-platform
+npm uninstall -g @noodlemind/blink
+npm install -g @clype/blink
 blink doctor
 blink reindex
 ```

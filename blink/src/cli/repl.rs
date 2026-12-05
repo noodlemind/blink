@@ -16,7 +16,10 @@ use blink_core::paths::{
 use blink_core::{Mutation, ReadPort, ReadRequest};
 use chrono::{Local, NaiveDate};
 
-use crate::adapters::checkbox::{create_checkbox_ref, hide_checkbox_ref, normalize_checkbox_capture};
+use crate::adapters::checkbox::{
+    append_token_before_ref, create_checkbox_ref, extract_checkbox_ref, hide_checkbox_ref,
+    normalize_checkbox_capture, reattach_checkbox_ref,
+};
 use crate::adapters::dates;
 use crate::adapters::graph::{DayView, NodeKind, NodeView, UnlinkedHit};
 #[cfg(unix)]
@@ -195,7 +198,7 @@ impl ReplCommand {
             }
             "/connect" | "/link" => {
                 if rest.is_empty() {
-                    Self::Usage("usage: /connect <u1|1>".into())
+                    Self::Usage("usage: /connect <page|#tag|u1>".into())
                 } else {
                     Self::LinkUnlinked(rest.to_string())
                 }
@@ -426,6 +429,40 @@ enum NavLocation {
 }
 
 #[derive(Debug, Clone)]
+struct LastCaptureTarget {
+    docid: String,
+    path: PathBuf,
+    line_start: u32,
+    line_end: u32,
+    is_daily_entry: bool,
+    raw_text: String,
+}
+
+#[derive(Debug, Clone)]
+enum PendingInlineEdit {
+    DailyEntry {
+        docid: String,
+        original_body: String,
+        existing_ref: Option<String>,
+        timestamp_prefix: Option<String>,
+    },
+    FileLineRange {
+        path: PathBuf,
+        line_start: u32,
+        line_end: u32,
+        original_raw: String,
+        base_indent: String,
+        had_bullet: bool,
+        existing_ref: Option<String>,
+    },
+    MeetingLine {
+        index: usize,
+        indent_level: usize,
+        existing_ref: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
 enum UndoEntry {
     Capture {
         docid: String,
@@ -440,6 +477,15 @@ enum UndoEntry {
         after_line: String,
         spawned_docid: Option<String>,
         spawned_body: Option<String>,
+    },
+    ReplaceLineRange {
+        label: String,
+        path: PathBuf,
+        line_start: u32,
+        before_line_end: u32,
+        after_line_end: u32,
+        before_text: String,
+        after_text: String,
     },
     ReplaceBlock {
         new_docid: String,
@@ -461,6 +507,9 @@ struct ReplState {
     last_urls: Vec<String>,
     current_node_title: Option<String>,
     last_captured: Option<(String, String)>,
+    last_capture: Option<LastCaptureTarget>,
+    pending_edit: Option<PendingInlineEdit>,
+    zoom_stack: Vec<ReplFocus>,
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
     nav_back: Vec<NavLocation>,
@@ -479,6 +528,9 @@ impl ReplState {
             last_urls: Vec::new(),
             current_node_title: None,
             last_captured: None,
+            last_capture: None,
+            pending_edit: None,
+            zoom_stack: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             nav_back: Vec::new(),
@@ -552,6 +604,7 @@ impl ReplState {
         if let Some(ctx) = self.meeting.as_ref() {
             return ComposerMode::Meeting {
                 title: ctx.title.clone(),
+                indent_level: ctx.indent_level,
             };
         }
         match &self.focus {
@@ -879,12 +932,68 @@ where
                 renderer.render(&mut stdout, &composer, term_width())?;
             }
             ComposerOutcome::EditSearchHit(item) => {
-                let eng = get_or_init(&mut engine, &mut init_opt);
-                if let Ok(res) = eng.get(&item.docid, 0) {
-                    let single_line = res.body.lines().next().unwrap_or(&res.body);
-                    let cleaned = single_line.trim_start_matches("- ").trim();
-                    composer.set_draft(format!("/edit #{} {}", res.docid, cleaned));
+                let read_res = {
+                    let eng = get_or_init(&mut engine, &mut init_opt);
+                    eng.substrate().read(&ReadRequest::docid(&item.docid, 0))
+                };
+                match read_res {
+                    Ok(res) => {
+                        let mut cb = InteractiveCallbacks {
+                            engine: &mut engine,
+                            init_opt: &mut init_opt,
+                        };
+                        let _ = open_inline_edit_from_read(
+                            &mut state,
+                            &res,
+                            &item.docid,
+                            &mut composer,
+                            &mut cb,
+                        );
+                    }
+                    Err(err) => composer.notice = Some(err.to_string()),
                 }
+                renderer.render(&mut stdout, &composer, term_width())?;
+            }
+            ComposerOutcome::EditLast => {
+                let mut cb = InteractiveCallbacks {
+                    engine: &mut engine,
+                    init_opt: &mut init_opt,
+                };
+                open_inline_edit_last(&mut state, &mut composer, &mut cb);
+                renderer.render(&mut stdout, &composer, term_width())?;
+            }
+            ComposerOutcome::CommitEdit(new_text) => {
+                renderer.clear(&mut stdout)?;
+                write!(stdout, "\x1b]133;C\x07")?;
+                match commit_inline_edit(
+                    &mut stdout,
+                    &mut state,
+                    &mut engine,
+                    &mut init_opt,
+                    &new_text,
+                    use_color,
+                ) {
+                    Ok(notice_opt) => {
+                        composer.set_mode(state.to_composer_mode());
+                        if let Some(msg) = notice_opt {
+                            composer.notice = Some(msg);
+                        }
+                    }
+                    Err(err) => writeln!(stdout, "error: {err}")?,
+                }
+                write!(stdout, "\x1b]133;D\x07")?;
+                renderer.render(&mut stdout, &composer, term_width())?;
+            }
+            ComposerOutcome::CancelEdit => {
+                state.pending_edit = None;
+                renderer.render(&mut stdout, &composer, term_width())?;
+            }
+            ComposerOutcome::IndentLast => {
+                indent_last_target(&mut state, &mut engine, &mut init_opt, &mut composer);
+                renderer.render(&mut stdout, &composer, term_width())?;
+            }
+            ComposerOutcome::OutdentFocus => {
+                outdent_current_focus(&mut state, &mut composer);
                 renderer.render(&mut stdout, &composer, term_width())?;
             }
             ComposerOutcome::OpenEditor(draft) => {
@@ -906,6 +1015,19 @@ where
                 renderer.render(&mut stdout, &composer, term_width())?;
             }
             ComposerOutcome::UndoLast => {
+                if let Some(ctx) = state.meeting.as_mut() {
+                    let msg = match ctx.undo() {
+                        Some(m) => {
+                            let _ = ctx.persist_recovery();
+                            m
+                        }
+                        None => "nothing to undo".into(),
+                    };
+                    composer.set_mode(state.to_composer_mode());
+                    composer.notice = Some(msg);
+                    renderer.render(&mut stdout, &composer, term_width())?;
+                    continue;
+                }
                 renderer.clear(&mut stdout)?;
                 let eng = get_or_init(&mut engine, &mut init_opt);
                 match perform_undo(&mut state, eng) {
@@ -969,7 +1091,7 @@ where
                     let _ = append_history_if_new(&eng.paths().state().join("history"), &text);
                 }
                 write!(stdout, "\x1b]133;D\x07")?;
-                if composer.done_items.is_empty() {
+                if composer.done_items.is_empty() && !composer.is_inline_editing() {
                     composer.set_mode(state.to_composer_mode());
                 }
                 renderer.render(&mut stdout, &composer, term_width())?;
@@ -1050,17 +1172,21 @@ where
                         }
                         ReplCommand::EditPrefill(ref target) => {
                             let resolved = state.resolve_target(target);
-                            let eng = get_or_init(&mut engine, &mut init_opt);
-                            match eng.get(&resolved, 0) {
+                            let mut cb = InteractiveCallbacks {
+                                engine: &mut engine,
+                                init_opt: &mut init_opt,
+                            };
+                            let eng = get_or_init(cb.engine, cb.init_opt);
+                            let read_res = eng.substrate().read(&ReadRequest::docid(&resolved, 0));
+                            match read_res {
                                 Ok(res) => {
-                                    let single_line =
-                                        res.body.lines().next().unwrap_or(&res.body);
-                                    let cleaned = single_line
-                                        .trim_start_matches("- ")
-                                        .trim_start_matches("* ")
-                                        .trim();
-                                    composer
-                                        .set_draft(format!("/edit #{} {}", res.docid, cleaned));
+                                    let _ = open_inline_edit_from_read(
+                                        &mut state,
+                                        &res,
+                                        &resolved,
+                                        &mut composer,
+                                        &mut cb,
+                                    );
                                 }
                                 Err(err) => writeln!(stdout, "error: {err}")?,
                             }
@@ -1140,7 +1266,7 @@ where
                 }
 
                 write!(stdout, "\x1b]133;D\x07")?;
-                if composer.done_items.is_empty() {
+                if composer.done_items.is_empty() && !composer.is_inline_editing() {
                     composer.set_mode(state.to_composer_mode());
                 }
                 renderer.render(&mut stdout, &composer, term_width())?;
@@ -1224,6 +1350,7 @@ where
         }
         SessionAction::End => {
             let finished = state.meeting.take().unwrap();
+            state.pending_edit = None;
             if !finished.cancelled && !finished.buffer.is_empty() {
                 let eng = get_or_init(engine, init_opt);
                 if let Err(err) = eng.save_session(&finished) {
@@ -1238,6 +1365,7 @@ where
         }
         SessionAction::Cancel => {
             let cancelled = state.meeting.take().unwrap();
+            state.pending_edit = None;
             let _ = cancelled.clear_recovery();
             writeln!(writer, "cancelled")?;
         }
@@ -1515,32 +1643,34 @@ where
             }
         }
         ReplCommand::LinkUnlinked(target) => {
-            let Some(canonical) = state.current_node_title.clone() else {
-                writeln!(writer, "open a page first with /page <name>")?;
-                return Ok(false);
-            };
-            let Some(hit) = state.resolve_unlinked(&target).cloned() else {
-                writeln!(writer, "error: no unlinked reference `{target}` in view")?;
-                return Ok(false);
-            };
-            let eng = get_or_init(engine, init_opt);
-            match eng.link_unlinked(&hit, &canonical) {
-                Ok(_) => {
-                    writeln!(writer, "\u{2713} linked in {}", hit.source_label)?;
-                    if let Ok(view) = eng.open_node(&canonical) {
-                        state.last_unlinked = view.unlinked.clone();
-                        if let ReplFocus::Node {
-                            backlinks,
-                            unlinked,
-                            ..
-                        } = &mut state.focus
-                        {
-                            *backlinks = view.linked.len();
-                            *unlinked = view.unlinked.len();
+            if let (Some(canonical), Some(hit)) = (
+                state.current_node_title.clone(),
+                state.resolve_unlinked(&target).cloned(),
+            ) {
+                let eng = get_or_init(engine, init_opt);
+                match eng.link_unlinked(&hit, &canonical) {
+                    Ok(_) => {
+                        writeln!(writer, "\u{2713} linked in {}", hit.source_label)?;
+                        if let Ok(view) = eng.open_node(&canonical) {
+                            state.last_unlinked = view.unlinked.clone();
+                            if let ReplFocus::Node {
+                                backlinks,
+                                unlinked,
+                                ..
+                            } = &mut state.focus
+                            {
+                                *backlinks = view.linked.len();
+                                *unlinked = view.unlinked.len();
+                            }
                         }
                     }
+                    Err(err) => writeln!(writer, "error: {err}")?,
                 }
-                Err(err) => writeln!(writer, "error: {err}")?,
+            } else {
+                let eng = get_or_init(engine, init_opt);
+                if let Err(err) = connect_last_entry(writer, state, eng, &target) {
+                    writeln!(writer, "error: {err}")?;
+                }
             }
         }
         ReplCommand::Backlinks(target) => {
@@ -1734,17 +1864,21 @@ where
             let resolved = state.resolve_target(&docid);
             match eng.substrate().read(&ReadRequest::docid(&resolved, 0)) {
                 Ok(current) => {
-                    let new_body = if !body.contains('\n')
+                    let existing_ref = extract_checkbox_ref(&current.body);
+                    let today = Local::now().date_naive();
+                    let formatted_input =
+                        prepare_edit_replacement(&body, existing_ref.as_deref(), None, today);
+                    let new_body = if !formatted_input.contains('\n')
                         && !eng.substrate().paths().is_note_file(&current.path)
                     {
                         let children: Vec<&str> = current.body.lines().skip(1).collect();
                         if children.is_empty() {
-                            body
+                            formatted_input
                         } else {
-                            format!("{body}\n{}", children.join("\n"))
+                            format!("{formatted_input}\n{}", children.join("\n"))
                         }
                     } else {
-                        body
+                        formatted_input
                     };
                     let old_docid = current.docid.unwrap_or(resolved);
                     let expected_before = current.body.clone();
@@ -1758,6 +1892,24 @@ where
                                 for slot in &mut state.last_docids {
                                     if *slot == old_docid {
                                         *slot = new_id.to_string();
+                                    }
+                                }
+                                if state
+                                    .last_capture
+                                    .as_ref()
+                                    .is_some_and(|lc| lc.docid == old_docid)
+                                {
+                                    if let Ok(updated_entry) =
+                                        eng.substrate().read(&ReadRequest::docid(new_id, 0))
+                                    {
+                                        state.last_capture = Some(LastCaptureTarget {
+                                            docid: new_id.to_string(),
+                                            path: updated_entry.path,
+                                            line_start: updated_entry.line_start,
+                                            line_end: updated_entry.line_end,
+                                            is_daily_entry: true,
+                                            raw_text: updated_entry.body,
+                                        });
                                     }
                                 }
                                 state.record_undo(UndoEntry::ReplaceBlock {
@@ -1868,17 +2020,24 @@ where
         ReplCommand::TodoAdd(text) => {
             let eng = get_or_init(engine, init_opt);
             let today = Local::now().date_naive();
-            let effective = if interactive {
-                text
+            let raw_cb = normalize_checkbox_capture(&text).unwrap_or_else(|| format!("- [ ] {text}"));
+            let scheduled = if interactive {
+                raw_cb
             } else {
-                dates::apply_task_scheduling(&text, today)
+                dates::apply_task_scheduling(&raw_cb, today)
             };
-            let checkbox = normalize_checkbox_capture(&effective)
-                .unwrap_or_else(|| format!("- [ ] {effective}"));
-            let checkbox = create_checkbox_ref(&checkbox);
+            let checkbox = create_checkbox_ref(&scheduled);
             match eng.capture_raw(&checkbox) {
                 Ok(note) => {
                     state.last_captured = Some((note.docid.clone(), note.note_text.clone()));
+                    state.last_capture = Some(LastCaptureTarget {
+                        docid: note.docid.clone(),
+                        path: note.filepath.clone(),
+                        line_start: note.line_start,
+                        line_end: note.line_end,
+                        is_daily_entry: true,
+                        raw_text: note.note_text.clone(),
+                    });
                     state.record_undo(UndoEntry::Capture {
                         docid: note.docid.clone(),
                         body: note.note_text.clone(),
@@ -2077,6 +2236,9 @@ fn reset_session_view_state(state: &mut ReplState) {
     state.last_todos.clear();
     state.last_unlinked.clear();
     state.last_captured = None;
+    state.last_capture = None;
+    state.pending_edit = None;
+    state.zoom_stack.clear();
     state.undo_stack.clear();
     state.redo_stack.clear();
     state.nav_back.clear();
@@ -2107,6 +2269,7 @@ where
     });
 
     let is_daily_top_level = matches!(state.focus, ReplFocus::Today | ReplFocus::Day { .. });
+    let mut node_written_payload: Option<String> = None;
 
     let res = match &mut state.focus {
         ReplFocus::Today => {
@@ -2140,6 +2303,7 @@ where
             } else {
                 text.to_string()
             };
+            node_written_payload = Some(payload.clone());
             if let Some(note_path) = path {
                 eng.capture_to_note(note_path, &payload)
             } else if let Ok(date) = NaiveDate::parse_from_str(title, "%Y-%m-%d") {
@@ -2166,7 +2330,42 @@ where
 
     match res {
         Ok(note) => {
-            state.last_captured = Some((note.docid.clone(), note.note_text.clone()));
+            let is_note_file = eng.substrate().paths().is_note_file(&note.filepath);
+            let is_zoom = matches!(state.focus, ReplFocus::Zoom { .. });
+            let is_daily_entry = !is_zoom && !is_note_file;
+
+            let (cap_line_start, cap_line_end, cap_raw_text) = if is_note_file {
+                let written = node_written_payload.as_deref().unwrap_or(&note.note_text);
+                let line_count = written.trim_end().lines().count().max(1);
+                if let Ok(content) = fs::read_to_string(&note.filepath) {
+                    let all_lines: Vec<&str> = content.lines().collect();
+                    let total = all_lines.len();
+                    if total >= line_count {
+                        let start_idx = total - line_count;
+                        (
+                            (start_idx + 1) as u32,
+                            total as u32,
+                            all_lines[start_idx..total].join("\n"),
+                        )
+                    } else {
+                        (note.line_start, note.line_end, written.to_string())
+                    }
+                } else {
+                    (note.line_start, note.line_end, written.to_string())
+                }
+            } else {
+                (note.line_start, note.line_end, note.note_text.clone())
+            };
+
+            state.last_captured = Some((note.docid.clone(), cap_raw_text.clone()));
+            state.last_capture = Some(LastCaptureTarget {
+                docid: note.docid.clone(),
+                path: note.filepath.clone(),
+                line_start: cap_line_start,
+                line_end: cap_line_end,
+                is_daily_entry,
+                raw_text: cap_raw_text.clone(),
+            });
             state.record_undo(UndoEntry::Capture {
                 docid: note.docid.clone(),
                 body: note.note_text.clone(),
@@ -2179,7 +2378,7 @@ where
                 None
             };
             if interactive {
-                echo_captured_block(writer, &note.docid, &note.note_text, entry_idx, use_color)?;
+                echo_captured_block(writer, &note.docid, &cap_raw_text, entry_idx, use_color)?;
             } else {
                 writeln!(writer, "\u{2713} #{}", note.docid)?;
             }
@@ -2778,6 +2977,43 @@ fn perform_undo(
                 restore_draft: None,
             }))
         }
+        UndoEntry::ReplaceLineRange {
+            label,
+            path,
+            line_start,
+            before_line_end,
+            after_line_end,
+            before_text,
+            after_text,
+        } => {
+            eng.mutate(&Mutation::ReplaceLineRange {
+                path: path.clone(),
+                line_start,
+                line_end: after_line_end,
+                expected: after_text.clone(),
+                replacement: before_text.clone(),
+            })?;
+            eng.refresh_paths(std::slice::from_ref(&path));
+            if let Some(lc) = state.last_capture.as_mut() {
+                if lc.path == path && lc.line_start == line_start && !lc.is_daily_entry {
+                    lc.line_end = before_line_end;
+                    lc.raw_text = before_text.clone();
+                }
+            }
+            state.redo_stack.push(UndoEntry::ReplaceLineRange {
+                label: label.clone(),
+                path,
+                line_start,
+                before_line_end,
+                after_line_end,
+                before_text,
+                after_text,
+            });
+            Ok(Some(UndoResult {
+                message: format!("\u{2713} undone {label}"),
+                restore_draft: None,
+            }))
+        }
         UndoEntry::ReplaceBlock {
             new_docid,
             before_body,
@@ -2792,6 +3028,11 @@ fn perform_undo(
             for slot in &mut state.last_docids {
                 if *slot == new_docid {
                     *slot = restored_docid.clone();
+                }
+            }
+            if let Some(lc) = state.last_capture.as_mut() {
+                if lc.docid == new_docid {
+                    lc.docid = restored_docid.clone();
                 }
             }
             state.redo_stack.push(UndoEntry::ReplaceBlock {
@@ -2884,6 +3125,40 @@ fn perform_redo(
             });
             Ok(Some(format!("\u{2713} redone {label}")))
         }
+        UndoEntry::ReplaceLineRange {
+            label,
+            path,
+            line_start,
+            before_line_end,
+            after_line_end,
+            before_text,
+            after_text,
+        } => {
+            eng.mutate(&Mutation::ReplaceLineRange {
+                path: path.clone(),
+                line_start,
+                line_end: before_line_end,
+                expected: before_text.clone(),
+                replacement: after_text.clone(),
+            })?;
+            eng.refresh_paths(std::slice::from_ref(&path));
+            if let Some(lc) = state.last_capture.as_mut() {
+                if lc.path == path && lc.line_start == line_start && !lc.is_daily_entry {
+                    lc.line_end = after_line_end;
+                    lc.raw_text = after_text.clone();
+                }
+            }
+            state.undo_stack.push(UndoEntry::ReplaceLineRange {
+                label: label.clone(),
+                path,
+                line_start,
+                before_line_end,
+                after_line_end,
+                before_text,
+                after_text,
+            });
+            Ok(Some(format!("\u{2713} redone {label}")))
+        }
         UndoEntry::ReplaceBlock {
             new_docid,
             before_body,
@@ -2898,6 +3173,11 @@ fn perform_redo(
             for slot in &mut state.last_docids {
                 if *slot == new_docid {
                     *slot = redone_id.clone();
+                }
+            }
+            if let Some(lc) = state.last_capture.as_mut() {
+                if lc.docid == new_docid {
+                    lc.docid = redone_id.clone();
                 }
             }
             state.undo_stack.push(UndoEntry::ReplaceBlock {
@@ -2922,6 +3202,611 @@ fn perform_redo(
             });
             Ok(Some("\u{2713} redone delete".into()))
         }
+    }
+}
+
+fn prepare_edit_replacement(
+    body: &str,
+    existing_ref: Option<&str>,
+    preserve_prefix: Option<&str>,
+    today: NaiveDate,
+) -> String {
+    if let Some(normalized) = normalize_checkbox_capture(body) {
+        let scheduled = dates::apply_task_scheduling(&normalized, today);
+        let expanded = dates::expand_natural_date_links(&scheduled, today);
+        return reattach_checkbox_ref(&expanded, existing_ref);
+    }
+
+    let trimmed_first = body.split('\n').next().unwrap_or("").trim_start();
+    if trimmed_first.starts_with("[x] ")
+        || trimmed_first.starts_with("[X] ")
+        || trimmed_first.starts_with("- [x] ")
+        || trimmed_first.starts_with("- [X] ")
+    {
+        let normalized = if trimmed_first.starts_with("- ") {
+            body.to_string()
+        } else {
+            let mut parts = body.splitn(2, '\n');
+            let first = parts.next().unwrap_or("").trim_start();
+            match parts.next() {
+                Some(tail) => format!("- {first}\n{tail}"),
+                None => format!("- {first}"),
+            }
+        };
+        let expanded = dates::expand_natural_date_links(&normalized, today);
+        return reattach_checkbox_ref(&expanded, existing_ref);
+    }
+
+    if let Some(ref_id) = existing_ref {
+        let as_task = {
+            let mut parts = body.splitn(2, '\n');
+            let first = parts.next().unwrap_or("").trim_start();
+            let first_clean = first
+                .strip_prefix("- ")
+                .or_else(|| first.strip_prefix("* "))
+                .unwrap_or(first);
+            match parts.next() {
+                Some(tail) => format!("- [ ] {first_clean}\n{tail}"),
+                None => format!("- [ ] {first_clean}"),
+            }
+        };
+        let scheduled = dates::apply_task_scheduling(&as_task, today);
+        let expanded = dates::expand_natural_date_links(&scheduled, today);
+        return reattach_checkbox_ref(&expanded, Some(ref_id));
+    }
+
+    let expanded = dates::expand_natural_date_links(body, today);
+    let Some(prefix) = preserve_prefix else {
+        return expanded;
+    };
+    let mut parts = expanded.splitn(2, '\n');
+    let first = parts.next().unwrap_or("");
+    let b = first.trim_start().as_bytes();
+    let already_has_ts = b.len() >= 6
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2] == b':'
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+        && b[5] == b' ';
+    let new_first = if already_has_ts {
+        first.to_string()
+    } else {
+        format!("{prefix}{}", first.trim_start())
+    };
+    match parts.next() {
+        Some(tail) => format!("{new_first}\n{tail}"),
+        None => new_first,
+    }
+}
+
+fn connect_last_entry<W: Write>(
+    writer: &mut W,
+    state: &mut ReplState,
+    eng: &Blink,
+    raw_target: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(token) = session::format_connect_token(raw_target) else {
+        writeln!(writer, "usage: /connect <page|#tag>")?;
+        return Ok(());
+    };
+
+    if let Some(last) = state.last_capture.clone() {
+        if !last.is_daily_entry {
+            let content = fs::read_to_string(&last.path)?;
+            let all_lines: Vec<&str> = content.lines().collect();
+            let start_idx = (last.line_start as usize).saturating_sub(1);
+            let end_idx = last.line_end as usize;
+            if start_idx >= all_lines.len() || end_idx > all_lines.len() || start_idx >= end_idx {
+                writeln!(writer, "error: last captured line moved on disk")?;
+                return Ok(());
+            }
+            let current_raw = all_lines[start_idx..end_idx].join("\n");
+            let updated_raw = append_token_before_ref(&current_raw, &token);
+            let receipt = eng.mutate(&Mutation::ReplaceLineRange {
+                path: last.path.clone(),
+                line_start: last.line_start,
+                line_end: last.line_end,
+                expected: current_raw.clone(),
+                replacement: updated_raw.clone(),
+            })?;
+            eng.refresh_paths(std::slice::from_ref(&last.path));
+            if let Some(lc) = state.last_capture.as_mut() {
+                lc.line_end = receipt.line_end;
+                lc.raw_text = updated_raw.clone();
+            }
+            state.record_undo(UndoEntry::ReplaceLineRange {
+                label: format!("connect {token}"),
+                path: last.path,
+                line_start: last.line_start,
+                before_line_end: last.line_end,
+                after_line_end: receipt.line_end,
+                before_text: current_raw,
+                after_text: updated_raw.clone(),
+            });
+            let preview = hide_checkbox_ref(
+                updated_raw
+                    .lines()
+                    .next()
+                    .unwrap_or(&updated_raw)
+                    .trim_start(),
+            );
+            writeln!(writer, "  \u{21b3} {preview}")?;
+            return Ok(());
+        }
+    }
+
+    let docid = state
+        .last_capture
+        .as_ref()
+        .map(|lc| lc.docid.clone())
+        .or_else(|| state.last_docids.last().cloned());
+    let Some(old_docid) = docid else {
+        writeln!(
+            writer,
+            "nothing to connect yet (capture a note or URL first, or open a /page with unlinked mentions)"
+        )?;
+        return Ok(());
+    };
+
+    let current = eng.substrate().read(&ReadRequest::docid(&old_docid, 0))?;
+    let new_body = append_token_before_ref(&current.body, &token);
+    let receipt = eng.mutate(&Mutation::ReplaceEntry {
+        docid: old_docid.clone(),
+        expected_body: current.body.clone(),
+        new_body: new_body.clone(),
+    })?;
+    let new_id = receipt.new_docid.unwrap_or_else(|| old_docid.clone());
+    for slot in &mut state.last_docids {
+        if *slot == old_docid {
+            *slot = new_id.clone();
+        }
+    }
+    if state
+        .last_capture
+        .as_ref()
+        .is_some_and(|lc| lc.docid == old_docid)
+    {
+        if let Ok(updated) = eng.substrate().read(&ReadRequest::docid(&new_id, 0)) {
+            state.last_capture = Some(LastCaptureTarget {
+                docid: new_id.clone(),
+                path: updated.path,
+                line_start: updated.line_start,
+                line_end: updated.line_end,
+                is_daily_entry: true,
+                raw_text: updated.body,
+            });
+        }
+    }
+    state.last_captured = Some((new_id.clone(), new_body.clone()));
+    state.record_undo(UndoEntry::ReplaceBlock {
+        new_docid: new_id,
+        before_body: current.body,
+    });
+    let clean_first = hide_checkbox_ref(new_body.lines().next().unwrap_or(&new_body).trim_start());
+    writeln!(writer, "  \u{21b3} {clean_first}")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_task_text(text: &str) -> bool {
+    let first = text.split('\n').next().unwrap_or("").trim_start();
+    first.starts_with("[ ] ")
+        || first.starts_with("[] ")
+        || first.starts_with("[x] ")
+        || first.starts_with("[X] ")
+        || first == "[ ]"
+        || first == "[]"
+}
+
+#[cfg(unix)]
+fn open_inline_edit_from_read<C: ComposerCallbacks>(
+    state: &mut ReplState,
+    res: &blink_core::ReadResult,
+    docid: &str,
+    composer: &mut ComposerState,
+    cb: &mut C,
+) -> Result<(), String> {
+    if let Some((idx, _)) = state
+        .last_docids
+        .iter()
+        .enumerate()
+        .find(|(_, id)| id.as_str() == docid)
+    {
+        let label = format!("#{}", idx + 1);
+        return open_inline_edit_daily_body(state, docid, &res.body, label, composer, cb);
+    }
+    let short: String = docid.chars().take(6).collect();
+    open_inline_edit_daily_body(state, docid, &res.body, format!("#{short}"), composer, cb)
+}
+
+#[cfg(unix)]
+fn open_inline_edit_daily_body<C: ComposerCallbacks>(
+    state: &mut ReplState,
+    docid: &str,
+    body: &str,
+    label: String,
+    composer: &mut ComposerState,
+    cb: &mut C,
+) -> Result<(), String> {
+    let (clean, existing_ref, timestamp_prefix) = extract_daily_edit_parts(body);
+    let is_task = existing_ref.is_some() || is_task_text(&clean);
+    state.pending_edit = Some(PendingInlineEdit::DailyEntry {
+        docid: docid.to_string(),
+        original_body: body.to_string(),
+        existing_ref,
+        timestamp_prefix,
+    });
+    composer.enter_inline_edit(label, clean, is_task, cb);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_inline_edit_file_range<C: ComposerCallbacks>(
+    state: &mut ReplState,
+    path: &Path,
+    line_start: u32,
+    line_end: u32,
+    label: String,
+    composer: &mut ComposerState,
+    cb: &mut C,
+) -> Result<(), String> {
+    let content = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+    let all_lines: Vec<&str> = content.lines().collect();
+    let start_idx = (line_start as usize).saturating_sub(1);
+    let end_idx = line_end as usize;
+    if start_idx >= all_lines.len() || end_idx > all_lines.len() || start_idx >= end_idx {
+        return Err("target lines moved on disk".into());
+    }
+    let original_raw = all_lines[start_idx..end_idx].join("\n");
+    let first = all_lines[start_idx];
+    let indent_len = first.bytes().take_while(|b| *b == b' ').count();
+    let base_indent = first[..indent_len].to_string();
+    let existing_ref = extract_checkbox_ref(&original_raw);
+    let without_ref = hide_checkbox_ref(&original_raw);
+
+    let mut had_bullet = false;
+    let mut cleaned_lines = Vec::new();
+    for (idx, line) in without_ref.split('\n').enumerate() {
+        let stripped = line.strip_prefix(&base_indent).unwrap_or(line.trim_start());
+        if idx == 0 {
+            if let Some(after) = stripped
+                .strip_prefix("- ")
+                .or_else(|| stripped.strip_prefix("* "))
+            {
+                had_bullet = true;
+                cleaned_lines.push(after.to_string());
+            } else {
+                cleaned_lines.push(stripped.to_string());
+            }
+        } else {
+            cleaned_lines.push(stripped.to_string());
+        }
+    }
+    let clean_text = cleaned_lines.join("\n");
+    let is_task = existing_ref.is_some() || is_task_text(&clean_text);
+    state.pending_edit = Some(PendingInlineEdit::FileLineRange {
+        path: path.to_path_buf(),
+        line_start,
+        line_end,
+        original_raw,
+        base_indent,
+        had_bullet,
+        existing_ref,
+    });
+    composer.enter_inline_edit(label, clean_text, is_task, cb);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_inline_edit_last<F>(
+    state: &mut ReplState,
+    composer: &mut ComposerState,
+    cb: &mut InteractiveCallbacks<'_, F>,
+) where
+    F: FnOnce() -> Blink,
+{
+    if let Some(ctx) = state.meeting.as_ref() {
+        let Some((index, indent_level, clean_text, existing_ref)) = ctx.last_editable_line() else {
+            composer.notice = Some("nothing in meeting buffer to edit yet".into());
+            return;
+        };
+        let is_task = existing_ref.is_some() || is_task_text(&clean_text);
+        state.pending_edit = Some(PendingInlineEdit::MeetingLine {
+            index,
+            indent_level,
+            existing_ref,
+        });
+        composer.enter_inline_edit(format!("meeting line {}", index + 1), clean_text, is_task, cb);
+        return;
+    }
+
+    if let Some(last) = state.last_capture.clone() {
+        if last.is_daily_entry {
+            let read_res = {
+                let eng = get_or_init(cb.engine, cb.init_opt);
+                eng.substrate().read(&ReadRequest::docid(&last.docid, 0))
+            };
+            if let Ok(res) = read_res {
+                let _ = open_inline_edit_from_read(state, &res, &last.docid, composer, cb);
+                return;
+            }
+        } else {
+            let label = last
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("note")
+                .to_string();
+            match open_inline_edit_file_range(
+                state,
+                &last.path,
+                last.line_start,
+                last.line_end,
+                label,
+                composer,
+                cb,
+            ) {
+                Ok(()) => return,
+                Err(err) => {
+                    composer.notice = Some(err);
+                    return;
+                }
+            }
+        }
+    }
+
+    if let Some(last_id) = state.last_docids.last().cloned() {
+        let read_res = {
+            let eng = get_or_init(cb.engine, cb.init_opt);
+            eng.substrate().read(&ReadRequest::docid(&last_id, 0))
+        };
+        match read_res {
+            Ok(res) => {
+                let _ = open_inline_edit_from_read(state, &res, &last_id, composer, cb);
+            }
+            Err(err) => composer.notice = Some(err.to_string()),
+        }
+        return;
+    }
+
+    composer.notice = Some("nothing captured to edit yet".into());
+}
+
+#[cfg(unix)]
+fn commit_inline_edit<W, F>(
+    writer: &mut W,
+    state: &mut ReplState,
+    engine: &mut Option<Blink>,
+    init_opt: &mut Option<F>,
+    new_text: &str,
+    use_color: bool,
+) -> Result<Option<String>, Box<dyn std::error::Error>>
+where
+    W: Write,
+    F: FnOnce() -> Blink,
+{
+    let Some(pending) = state.pending_edit.take() else {
+        return Ok(None);
+    };
+    let trimmed = new_text.trim();
+    if trimmed.is_empty() {
+        return Ok(Some("edit ignored (empty text)".into()));
+    }
+    let today = Local::now().date_naive();
+    let (green, dim, reset) = if use_color {
+        ("\x1b[32m", "\x1b[2m", "\x1b[0m")
+    } else {
+        ("", "", "")
+    };
+
+    match pending {
+        PendingInlineEdit::MeetingLine {
+            index,
+            indent_level,
+            existing_ref,
+        } => {
+            if let Some(ctx) = state.meeting.as_mut() {
+                if let Some(preview) =
+                    ctx.replace_line(index, indent_level, trimmed, existing_ref.as_deref(), today)
+                {
+                    let _ = ctx.persist_recovery();
+                    writeln!(writer, "  {dim}\u{21b3} {preview}{reset}")?;
+                }
+            }
+            Ok(None)
+        }
+        PendingInlineEdit::DailyEntry {
+            docid,
+            original_body,
+            existing_ref,
+            timestamp_prefix,
+        } => {
+            let eng = get_or_init(engine, init_opt);
+            let new_body = prepare_edit_replacement(
+                trimmed,
+                existing_ref.as_deref(),
+                timestamp_prefix.as_deref(),
+                today,
+            );
+            let receipt = eng.mutate(&Mutation::ReplaceEntry {
+                docid: docid.clone(),
+                expected_body: original_body.clone(),
+                new_body: new_body.clone(),
+            })?;
+            let new_id = receipt.new_docid.unwrap_or_else(|| docid.clone());
+            for slot in &mut state.last_docids {
+                if *slot == docid {
+                    *slot = new_id.clone();
+                }
+            }
+            if let Ok(updated) = eng.substrate().read(&ReadRequest::docid(&new_id, 0)) {
+                state.last_capture = Some(LastCaptureTarget {
+                    docid: new_id.clone(),
+                    path: updated.path,
+                    line_start: updated.line_start,
+                    line_end: updated.line_end,
+                    is_daily_entry: true,
+                    raw_text: updated.body.clone(),
+                });
+                state.last_captured = Some((new_id.clone(), updated.body));
+            }
+            state.record_undo(UndoEntry::ReplaceBlock {
+                new_docid: new_id.clone(),
+                before_body: original_body,
+            });
+            let preview = hide_checkbox_ref(new_body.lines().next().unwrap_or(&new_body));
+            writeln!(
+                writer,
+                "  {green}\u{2713}{reset} updated {dim}#{new_id}{reset}  {preview}"
+            )?;
+            Ok(None)
+        }
+        PendingInlineEdit::FileLineRange {
+            path,
+            line_start,
+            line_end,
+            original_raw,
+            base_indent,
+            had_bullet,
+            existing_ref,
+        } => {
+            let eng = get_or_init(engine, init_opt);
+            let formatted = prepare_edit_replacement(trimmed, existing_ref.as_deref(), None, today);
+            let mut rebuilt = Vec::new();
+            for (idx, line) in formatted.split('\n').enumerate() {
+                if idx == 0 && had_bullet {
+                    let t = line.trim_start();
+                    if t.starts_with("- ")
+                        || t.starts_with("* ")
+                        || t.starts_with("+ ")
+                        || t.starts_with('#')
+                    {
+                        rebuilt.push(format!("{base_indent}{t}"));
+                    } else {
+                        rebuilt.push(format!("{base_indent}- {t}"));
+                    }
+                } else if line.trim().is_empty() {
+                    rebuilt.push(String::new());
+                } else {
+                    rebuilt.push(format!("{base_indent}{line}"));
+                }
+            }
+            let replacement = rebuilt.join("\n");
+            let receipt = eng.mutate(&Mutation::ReplaceLineRange {
+                path: path.clone(),
+                line_start,
+                line_end,
+                expected: original_raw.clone(),
+                replacement: replacement.clone(),
+            })?;
+            eng.refresh_paths(std::slice::from_ref(&path));
+            if let Some(lc) = state.last_capture.as_mut() {
+                if lc.path == path && lc.line_start == line_start && !lc.is_daily_entry {
+                    lc.line_end = receipt.line_end;
+                    lc.raw_text = replacement.clone();
+                }
+            }
+            state.record_undo(UndoEntry::ReplaceLineRange {
+                label: format!("edit line {line_start}"),
+                path,
+                line_start,
+                before_line_end: line_end,
+                after_line_end: receipt.line_end,
+                before_text: original_raw,
+                after_text: replacement.clone(),
+            });
+            let preview = hide_checkbox_ref(replacement.lines().next().unwrap_or("").trim_start());
+            writeln!(writer, "  {green}\u{2713}{reset} updated  {preview}")?;
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn indent_last_target<F>(
+    state: &mut ReplState,
+    engine: &mut Option<Blink>,
+    init_opt: &mut Option<F>,
+    composer: &mut ComposerState,
+) where
+    F: FnOnce() -> Blink,
+{
+    if let Some(ctx) = state.meeting.as_mut() {
+        let notice = match ctx.indent() {
+            Some(lvl) => format!("nesting at level {lvl} \u{00b7} shift+tab or enter to outdent"),
+            None => "add a meeting line first before nesting".into(),
+        };
+        composer.set_mode(state.to_composer_mode());
+        composer.notice = Some(notice);
+        return;
+    }
+
+    let (target_path, target_line, preview) = if let Some(last) = state.last_capture.clone() {
+        let preview = extract_title(&hide_checkbox_ref(&last.raw_text));
+        (last.path, last.line_start, preview)
+    } else {
+        let eng = get_or_init(engine, init_opt);
+        let Some(docid) = resolve_zoom_docid(eng, state, None) else {
+            composer.notice = Some("capture a line first before nesting".into());
+            return;
+        };
+        let Ok(res) = eng.substrate().read(&ReadRequest::docid(&docid, 0)) else {
+            composer.notice = Some("capture a line first before nesting".into());
+            return;
+        };
+        let preview = extract_title(&hide_checkbox_ref(&res.body));
+        (res.path, res.line_start, preview)
+    };
+
+    if matches!(
+        &state.focus,
+        ReplFocus::Zoom { path, parent_line, .. }
+            if path == &target_path && *parent_line == target_line
+    ) {
+        composer.notice = Some("already nesting under this line".into());
+        return;
+    }
+
+    let date_label = target_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("note")
+        .to_string();
+    state.zoom_stack.push(state.focus.clone());
+    state.focus = ReplFocus::Zoom {
+        date_label,
+        path: target_path,
+        parent_line: target_line,
+        parent_preview: preview.clone(),
+    };
+    composer.set_mode(state.to_composer_mode());
+    composer.notice = Some(format!("nesting under: {preview} \u{00b7} shift+tab outdent"));
+}
+
+#[cfg(unix)]
+fn outdent_current_focus(state: &mut ReplState, composer: &mut ComposerState) {
+    if let Some(ctx) = state.meeting.as_mut() {
+        if ctx.outdent() {
+            let lvl = ctx.indent_level;
+            composer.set_mode(state.to_composer_mode());
+            composer.notice = Some(if lvl == 0 {
+                "back to meeting top level".into()
+            } else {
+                format!("outdented to level {lvl}")
+            });
+        } else {
+            composer.notice = Some("already at meeting top level".into());
+        }
+        return;
+    }
+
+    if matches!(state.focus, ReplFocus::Zoom { .. }) {
+        state.focus = state.zoom_stack.pop().unwrap_or(ReplFocus::Today);
+        composer.set_mode(state.to_composer_mode());
+        composer.notice = Some("outdented".into());
+    } else {
+        composer.notice = Some("not inside a nested block".into());
     }
 }
 
@@ -3023,10 +3908,11 @@ fn parse_todo_indices(raw: &str, max_len: usize) -> Option<Vec<usize>> {
     Some(indices)
 }
 
-fn strip_capture_decoration_for_restore(body: &str) -> String {
+fn extract_daily_edit_parts(body: &str) -> (String, Option<String>, Option<String>) {
+    let existing_ref = extract_checkbox_ref(body);
     let mut lines = body.lines();
     let Some(first) = lines.next() else {
-        return String::new();
+        return (String::new(), None, None);
     };
     let no_ref = hide_checkbox_ref(first);
     let mut clean = no_ref.trim_start();
@@ -3034,6 +3920,7 @@ fn strip_capture_decoration_for_restore(body: &str) -> String {
         .strip_prefix("- ")
         .or_else(|| clean.strip_prefix("* "))
         .unwrap_or(clean);
+    let mut timestamp_prefix = None;
     let b = clean.as_bytes();
     if b.len() >= 6
         && b[0].is_ascii_digit()
@@ -3043,6 +3930,7 @@ fn strip_capture_decoration_for_restore(body: &str) -> String {
         && b[4].is_ascii_digit()
         && b[5] == b' '
     {
+        timestamp_prefix = Some(clean[..6].to_string());
         clean = &clean[6..];
     }
     let mut out = clean.to_string();
@@ -3050,7 +3938,11 @@ fn strip_capture_decoration_for_restore(body: &str) -> String {
         out.push('\n');
         out.push_str(rest);
     }
-    out
+    (out, existing_ref, timestamp_prefix)
+}
+
+fn strip_capture_decoration_for_restore(body: &str) -> String {
+    extract_daily_edit_parts(body).0
 }
 
 fn nested_child_lines(body: &str) -> Vec<String> {
@@ -3153,6 +4045,20 @@ fn print_interactive_help<W: Write>(writer: &mut W, use_color: bool, width: usiz
     } else {
         ("", "", "")
     };
+    writeln!(writer, "{bold}natural gestures{reset}")?;
+    for (left, desc) in [
+        ("\u{2191} (empty)", "Slack-style inline edit of last note/task"),
+        ("tab / shift+tab", "nest or outdent bullets (incl. /meet)"),
+        ("shift+\u{21b5} (or \\)", "multiline nested block"),
+        ("esc esc", "undo last capture or edit"),
+        ("ctrl+p / ctrl+n", "recall command history"),
+        ("[[page]] / #[tag]", "wikilink or multi-word tag autocomplete"),
+        ("#p1..#p3 / next week", "task priorities & natural dates"),
+        ("?<query>", "live incremental search (or Ctrl+R)"),
+        ("ctrl+g", "edit draft or focused page in $EDITOR"),
+    ] {
+        write_help_entry(writer, left, desc, max_w, dim, reset)?;
+    }
     writeln!(writer, "{bold}commands{reset}")?;
     for spec in SLASH_COMMANDS {
         let left = if spec.usage.is_empty() {
@@ -3162,20 +4068,10 @@ fn print_interactive_help<W: Write>(writer: &mut W, use_color: bool, width: usiz
         };
         write_help_entry(writer, &left, spec.description, max_w, dim, reset)?;
     }
-    for (left, desc) in [
-        ("?<query>", "live incremental search (or Ctrl+R)"),
-        ("[[<page>", "live [[page]] autocomplete"),
-        ("#<tag>", "live #tag autocomplete"),
-        ("@<person>", "live @person autocomplete"),
-        ("++ <text>", "force capture without recall (or Ctrl+S)"),
-        ("Ctrl+G", "edit draft or focused note in $EDITOR"),
-        ("Esc Esc", "undo last capture back into editor"),
-    ] {
-        write_help_entry(writer, left, desc, max_w, dim, reset)?;
-    }
 
     let more_parts = [
-        "/connect", "/get", "/go <n>", "/note", "/reindex", "/recover", "/ext",
+        "/connect", "/zoom", "/promote", "/defer", "/template", "/alias", "/back", "/recent",
+        "/rm", "/redo", "/home", "/get", "/go <n>", "/note", "/reindex", "/recover",
     ];
     let mut line_buf = String::from("  more: ");
     for (idx, part) in more_parts.iter().enumerate() {
@@ -3645,5 +4541,215 @@ mod tests {
 
         std::fs::write(dir.path().join("2026-12-03.md"), "# 2026-12-03\n").unwrap();
         assert!(has_markdown_entries(dir.path()));
+    }
+
+    #[test]
+    fn repl_edit_preserves_ref_schedules_next_week_and_connects_urls_and_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let input = concat!(
+            "[] Review budget\n",
+            "/connect #[Finance Ops]\n",
+            "/edit 1 [ ] Review budget next week #[Finance Ops]\n",
+            "https://example.com/spec\n",
+            "/connect [[Architecture]]\n",
+            "/connect #[Reading List]\n",
+            "/meet Design Sync\n",
+            "Kickoff notes\n",
+            "/connect #arch\n",
+            "/undo\n",
+            "/redo\n",
+            "/todo Follow up with legal next week\n",
+            "/connect [[Legal]]\n",
+            "/end\n",
+            "/quit\n"
+        );
+        let mut out = Vec::new();
+        run_repl_with_io(std::io::Cursor::new(input.as_bytes()), &mut out, || {
+            Blink::with_home(root.clone())
+        })
+        .unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(!out_str.contains("error:"));
+
+        let today = Local::now().date_naive();
+        let next_week_iso = dates::parse_date_expr("next week", today)
+            .unwrap()
+            .format("%Y-%m-%d")
+            .to_string();
+
+        let eng = Blink::with_home(root);
+        let day = eng.open_day(today).unwrap();
+        let joined = day
+            .entries
+            .iter()
+            .map(|e| e.body.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Task kept its single embedded ^ref at the very end, scheduled next week, and kept #[Finance Ops].
+        let budget_line = joined
+            .lines()
+            .find(|l| l.contains("Review budget"))
+            .expect("budget task present");
+        assert!(budget_line.contains(&format!("[[{next_week_iso}]]")));
+        assert!(budget_line.contains("#[Finance Ops]"));
+        assert!(extract_checkbox_ref(budget_line).is_some());
+        assert_eq!(budget_line.matches('^').count(), 1);
+
+        // URL captured cleanly and connected to page + multi-word tag.
+        let url_line = joined
+            .lines()
+            .find(|l| l.contains("https://example.com/spec"))
+            .expect("url line present");
+        assert!(url_line.contains("[[Architecture]] #[Reading List]"));
+
+        // Meeting notes kept /connect, /undo+/redo, and scheduled /todo with ^ref at end.
+        assert!(joined.contains("Kickoff notes #arch"));
+        let meet_todo = joined
+            .lines()
+            .find(|l| l.contains("Follow up with legal"))
+            .expect("meeting todo present");
+        assert!(meet_todo.contains(&format!("[[{next_week_iso}]]")));
+        assert!(meet_todo.contains("[[Legal]]"));
+        assert!(extract_checkbox_ref(meet_todo).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_inline_edit_and_page_nesting_roundtrip_with_undo_redo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let today_label = Local::now().format("%b %-d").to_string();
+        let mut state = ReplState::new(today_label.clone());
+        let mut composer = ComposerState::new(today_label);
+        let mut engine: Option<Blink> = Some(Blink::with_home(root.clone()));
+        let mut init_opt: Option<fn() -> Blink> = None;
+        let mut out = Vec::new();
+
+        // 1. Capture a task on Today, then Up-arrow edits cleanly without exposing ^ref.
+        capture_into_focus(
+            &mut out,
+            &mut state,
+            &mut engine,
+            &mut init_opt,
+            "[] Call Alice",
+            true,
+            false,
+        )
+        .unwrap();
+        let orig_ref = state
+            .last_capture
+            .as_ref()
+            .and_then(|lc| extract_checkbox_ref(&lc.raw_text))
+            .expect("task has embedded ^ref");
+
+        {
+            let mut cb = InteractiveCallbacks {
+                engine: &mut engine,
+                init_opt: &mut init_opt,
+            };
+            open_inline_edit_last(&mut state, &mut composer, &mut cb);
+        }
+        assert!(composer.is_inline_editing());
+        assert_eq!(composer.buffer, "[ ] Call Alice");
+        assert!(!composer.buffer.contains('^'));
+
+        // Live date detection works during inline edit; Enter saves & keeps ^ref invisibly.
+        {
+            let mut cb = InteractiveCallbacks {
+                engine: &mut engine,
+                init_opt: &mut init_opt,
+            };
+            for ch in " next week".chars() {
+                composer.apply_key(KeyEvent::Char(ch), &mut cb);
+            }
+            assert!(composer.task_date.is_some());
+            let ComposerOutcome::CommitEdit(edited) = composer.apply_key(KeyEvent::Enter, &mut cb)
+            else {
+                panic!("expected CommitEdit");
+            };
+            commit_inline_edit(&mut out, &mut state, &mut engine, &mut init_opt, &edited, false)
+                .unwrap();
+        }
+        let next_week_iso = dates::parse_date_expr("next week", Local::now().date_naive())
+            .unwrap()
+            .format("%Y-%m-%d")
+            .to_string();
+        assert_eq!(
+            extract_checkbox_ref(&state.last_capture.as_ref().unwrap().raw_text).as_deref(),
+            Some(orig_ref.as_str())
+        );
+        assert!(state
+            .last_capture
+            .as_ref()
+            .unwrap()
+            .raw_text
+            .contains(&format!("[[{next_week_iso}]]")));
+
+        // 2. Open/capture on [[New Page]], Tab-nest child bullet, Shift+Tab outdent, edit child + undo/redo.
+        let eng = engine.take().unwrap();
+        open_and_focus_node(&mut out, &mut state, &eng, "New Page", true, false).unwrap();
+        engine = Some(eng);
+
+        capture_into_focus(
+            &mut out,
+            &mut state,
+            &mut engine,
+            &mut init_opt,
+            "Parent topic on page",
+            true,
+            false,
+        )
+        .unwrap();
+        indent_last_target(&mut state, &mut engine, &mut init_opt, &mut composer);
+        assert!(matches!(state.focus, ReplFocus::Zoom { .. }));
+
+        capture_into_focus(
+            &mut out,
+            &mut state,
+            &mut engine,
+            &mut init_opt,
+            "Child bullet",
+            true,
+            false,
+        )
+        .unwrap();
+        let nested_path = state.last_capture.as_ref().unwrap().path.clone();
+
+        // Inline edit the nested child on the page, verify file content, undo, redo.
+        {
+            let mut cb = InteractiveCallbacks {
+                engine: &mut engine,
+                init_opt: &mut init_opt,
+            };
+            open_inline_edit_last(&mut state, &mut composer, &mut cb);
+        }
+        assert_eq!(composer.buffer, "Child bullet");
+        commit_inline_edit(
+            &mut out,
+            &mut state,
+            &mut engine,
+            &mut init_opt,
+            "Updated child bullet",
+            false,
+        )
+        .unwrap();
+
+        let disk_after_edit = fs::read_to_string(&nested_path).unwrap();
+        assert!(disk_after_edit.contains("Parent topic on page\n  - Updated child bullet"));
+
+        outdent_current_focus(&mut state, &mut composer);
+        assert!(matches!(state.focus, ReplFocus::Node { .. }));
+
+        let eng_ref = engine.as_ref().unwrap();
+        perform_undo(&mut state, eng_ref).unwrap();
+        assert!(fs::read_to_string(&nested_path)
+            .unwrap()
+            .contains("Parent topic on page\n  - Child bullet"));
+        perform_redo(&mut state, eng_ref).unwrap();
+        assert!(fs::read_to_string(&nested_path)
+            .unwrap()
+            .contains("Parent topic on page\n  - Updated child bullet"));
     }
 }

@@ -18,12 +18,6 @@ pub struct SlashSpec {
 
 pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
-        name: "/page",
-        usage: "[name]",
-        description: "list pages or open page & backlinks",
-        takes_args: false,
-    },
-    SlashSpec {
         name: "/today",
         usage: "",
         description: "show & focus today's daily note",
@@ -32,13 +26,13 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "/day",
         usage: "<date>",
-        description: "open or create date (tomorrow, Dec 10, +3d)",
+        description: "open or create date (tomorrow, next week)",
         takes_args: true,
     },
     SlashSpec {
-        name: "/recent",
-        usage: "[days]",
-        description: "recent entries (default 7d)",
+        name: "/page",
+        usage: "[name]",
+        description: "list pages or open page & backlinks",
         takes_args: false,
     },
     SlashSpec {
@@ -54,18 +48,6 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         takes_args: false,
     },
     SlashSpec {
-        name: "/zoom",
-        usage: "[#id|n]",
-        description: "zoom into last or selected block to nest children",
-        takes_args: false,
-    },
-    SlashSpec {
-        name: "/promote",
-        usage: "<#id|n> [title]",
-        description: "turn daily block into zettel",
-        takes_args: true,
-    },
-    SlashSpec {
         name: "/todo",
         usage: "[text]",
         description: "list or add a task",
@@ -78,30 +60,6 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         takes_args: true,
     },
     SlashSpec {
-        name: "/defer",
-        usage: "<#ref|n> <date>",
-        description: "reschedule an open task",
-        takes_args: true,
-    },
-    SlashSpec {
-        name: "/template",
-        usage: "[name|new <name>]",
-        description: "insert or create markdown snippet",
-        takes_args: false,
-    },
-    SlashSpec {
-        name: "/alias",
-        usage: "<name>",
-        description: "add alias/acronym to current page",
-        takes_args: true,
-    },
-    SlashSpec {
-        name: "/back",
-        usage: "",
-        description: "navigate to previous view",
-        takes_args: false,
-    },
-    SlashSpec {
         name: "/meet",
         usage: "[title]",
         description: "start meeting session",
@@ -109,38 +67,20 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "/edit",
-        usage: "[page|#id [text]]",
-        description: "edit page/day in $EDITOR or replace entry",
+        usage: "[n|page]",
+        description: "edit entry inline or open $EDITOR",
         takes_args: false,
-    },
-    SlashSpec {
-        name: "/rm",
-        usage: "<#id|n>",
-        description: "delete an entry",
-        takes_args: true,
     },
     SlashSpec {
         name: "/undo",
         usage: "",
-        description: "undo last capture or task action",
-        takes_args: false,
-    },
-    SlashSpec {
-        name: "/redo",
-        usage: "",
-        description: "redo last undone action",
-        takes_args: false,
-    },
-    SlashSpec {
-        name: "/home",
-        usage: "[path|reset]",
-        description: "show or set notes home directory",
+        description: "undo last capture or edit",
         takes_args: false,
     },
     SlashSpec {
         name: "/help",
         usage: "",
-        description: "show commands & shortcuts",
+        description: "show gestures & all commands",
         takes_args: false,
     },
     SlashSpec {
@@ -171,16 +111,22 @@ pub const MEET_SLASH_COMMANDS: &[SlashSpec] = &[
         takes_args: true,
     },
     SlashSpec {
-        name: "/tag",
-        usage: "<name>",
-        description: "append #tag to previous line",
+        name: "/connect",
+        usage: "<page|#tag>",
+        description: "attach [[page]] or #tag to last line",
         takes_args: true,
     },
     SlashSpec {
-        name: "/link",
-        usage: "<page>",
-        description: "append [[link]] to previous line",
-        takes_args: true,
+        name: "/undo",
+        usage: "",
+        description: "undo last meeting action",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/redo",
+        usage: "",
+        description: "redo last undone action",
+        takes_args: false,
     },
     SlashSpec {
         name: "/help",
@@ -213,6 +159,7 @@ pub enum ComposerMode {
     },
     Meeting {
         title: String,
+        indent_level: usize,
     },
 }
 
@@ -281,6 +228,8 @@ pub enum KeyEvent {
     CtrlG,
     CtrlK,
     CtrlL,
+    CtrlN,
+    CtrlP,
     CtrlR,
     CtrlS,
     CtrlU,
@@ -293,6 +242,11 @@ pub enum ComposerOutcome {
     Continue,
     Submit(String),
     ForceCapture(String),
+    EditLast,
+    CommitEdit(String),
+    CancelEdit,
+    IndentLast,
+    OutdentFocus,
     OpenSearchHit(SearchPopupItem),
     EditSearchHit(SearchPopupItem),
     OpenEditor(String),
@@ -318,6 +272,8 @@ pub struct ComposerState {
     pub picker_kind: Option<LinkPickerKind>,
     pub task_date: Option<DetectedDate>,
     pub task_recurrence: Option<DetectedRecurrence>,
+    pub editing_label: Option<String>,
+    editing_is_task: bool,
     task_date_dismissed: bool,
     pasted_literal: bool,
     history: Vec<String>,
@@ -352,6 +308,8 @@ impl ComposerState {
             picker_kind: None,
             task_date: None,
             task_recurrence: None,
+            editing_label: None,
+            editing_is_task: false,
             task_date_dismissed: false,
             pasted_literal: false,
             history: Vec::new(),
@@ -400,6 +358,31 @@ impl ComposerState {
         self.esc_empty_armed = false;
     }
 
+    pub fn is_inline_editing(&self) -> bool {
+        self.editing_label.is_some()
+    }
+
+    pub fn enter_inline_edit<C: ComposerCallbacks>(
+        &mut self,
+        label: String,
+        text: String,
+        is_task: bool,
+        cb: &mut C,
+    ) {
+        self.editing_label = Some(label);
+        self.editing_is_task = is_task;
+        self.notice = None;
+        self.history_pos = None;
+        self.set_draft(text);
+        self.refresh_popups(cb);
+    }
+
+    pub fn exit_inline_edit(&mut self) {
+        self.editing_label = None;
+        self.editing_is_task = false;
+        self.clear_buffer();
+    }
+
     /// Populate and open the live `/done ` task completion picker. Returns `false` if no open items exist.
     pub fn open_done_picker<C: ComposerCallbacks>(&mut self, cb: &mut C) -> bool {
         let items = cb.suggest_open_todos("");
@@ -424,6 +407,7 @@ impl ComposerState {
 
     pub fn active_done_query(&self) -> Option<String> {
         if self.menu_dismissed
+            || self.is_inline_editing()
             || matches!(self.mode, ComposerMode::Meeting { .. })
             || self.buffer.contains('\n')
         {
@@ -466,13 +450,15 @@ impl ComposerState {
     }
 
     pub fn is_explicit_search(&self) -> bool {
-        !matches!(self.mode, ComposerMode::Meeting { .. })
+        !self.is_inline_editing()
+            && !matches!(self.mode, ComposerMode::Meeting { .. })
             && !self.buffer.contains('\n')
             && self.buffer.starts_with('?')
     }
 
     pub fn is_omnibar_lookup_eligible(&self) -> bool {
         if self.menu_dismissed
+            || self.is_inline_editing()
             || !matches!(self.mode, ComposerMode::Today { .. })
             || self.buffer.contains('\n')
         {
@@ -514,11 +500,15 @@ impl ComposerState {
         if self.menu_dismissed || self.active_wikilink_query().is_some() {
             return None;
         }
-        if self.buffer.starts_with('/') && !self.buffer.starts_with("//") {
+        if !self.is_inline_editing()
+            && self.buffer.starts_with('/')
+            && !self.buffer.starts_with("//")
+        {
             let allowed = self.buffer.starts_with("/capture ")
                 || self.buffer.starts_with("/c ")
                 || self.buffer.starts_with("/todo ")
-                || self.buffer.starts_with("/tag ");
+                || self.buffer.starts_with("/tag ")
+                || self.buffer.starts_with("/connect ");
             if !allowed {
                 return None;
             }
@@ -535,7 +525,10 @@ impl ComposerState {
         {
             return None;
         }
-        if self.buffer.starts_with('/') && !self.buffer.starts_with("//") {
+        if !self.is_inline_editing()
+            && self.buffer.starts_with('/')
+            && !self.buffer.starts_with("//")
+        {
             let allowed = self.buffer.starts_with("/capture ")
                 || self.buffer.starts_with("/c ")
                 || self.buffer.starts_with("/todo ");
@@ -584,6 +577,7 @@ impl ComposerState {
 
     pub fn filtered_commands(&self) -> Vec<&'static SlashSpec> {
         if self.menu_dismissed
+            || self.is_inline_editing()
             || self.buffer.contains('\n')
             || self.buffer.starts_with("//")
             || !self.buffer.starts_with('/')
@@ -648,6 +642,11 @@ impl ComposerState {
 
         match key {
             KeyEvent::CtrlC => {
+                if self.is_inline_editing() {
+                    self.exit_inline_edit();
+                    self.notice = Some("edit cancelled".into());
+                    return ComposerOutcome::CancelEdit;
+                }
                 if self.buffer.is_empty() {
                     return ComposerOutcome::Exit;
                 }
@@ -657,6 +656,11 @@ impl ComposerState {
             }
             KeyEvent::CtrlD => {
                 if self.buffer.is_empty() {
+                    if self.is_inline_editing() {
+                        self.exit_inline_edit();
+                        self.notice = Some("edit cancelled".into());
+                        return ComposerOutcome::CancelEdit;
+                    }
                     return ComposerOutcome::Exit;
                 }
                 self.delete_char_at_cursor();
@@ -668,6 +672,11 @@ impl ComposerState {
                     return ComposerOutcome::Continue;
                 }
                 self.apply_detected_task_date_to_buffer();
+                if self.is_inline_editing() {
+                    let edited = std::mem::take(&mut self.buffer);
+                    self.exit_inline_edit();
+                    return ComposerOutcome::CommitEdit(edited);
+                }
                 let text = self
                     .buffer
                     .trim()
@@ -682,13 +691,45 @@ impl ComposerState {
                 }
             }
             KeyEvent::CtrlG => {
+                if self.is_inline_editing() {
+                    self.exit_inline_edit();
+                }
                 let draft = std::mem::take(&mut self.buffer);
                 self.clear_buffer();
                 ComposerOutcome::OpenEditor(draft)
             }
             KeyEvent::CtrlL => ComposerOutcome::RedrawFull,
+            KeyEvent::CtrlP => {
+                if done_open {
+                    cycle_selected_idx(&mut self.selected_idx, self.done_items.len(), true);
+                } else if picker_open {
+                    cycle_selected_idx(&mut self.selected_idx, self.wiki_items.len(), true);
+                } else if slash_open {
+                    cycle_selected_idx(&mut self.selected_idx, slash_matches.len(), true);
+                } else if !self.is_inline_editing() {
+                    self.history_up(cb);
+                    self.refresh_popups(cb);
+                }
+                ComposerOutcome::Continue
+            }
+            KeyEvent::CtrlN => {
+                if done_open {
+                    cycle_selected_idx(&mut self.selected_idx, self.done_items.len(), false);
+                } else if picker_open {
+                    cycle_selected_idx(&mut self.selected_idx, self.wiki_items.len(), false);
+                } else if slash_open {
+                    cycle_selected_idx(&mut self.selected_idx, slash_matches.len(), false);
+                } else if !self.is_inline_editing() {
+                    self.history_down();
+                    self.refresh_popups(cb);
+                }
+                ComposerOutcome::Continue
+            }
             KeyEvent::CtrlR => {
-                if self.buffer.is_empty() && !matches!(self.mode, ComposerMode::Meeting { .. }) {
+                if self.buffer.is_empty()
+                    && !self.is_inline_editing()
+                    && !matches!(self.mode, ComposerMode::Meeting { .. })
+                {
                     self.buffer.push('?');
                     self.cursor = 1;
                     self.after_edit(cb);
@@ -729,6 +770,11 @@ impl ComposerState {
                     self.task_date = None;
                     self.notice = Some("kept date literal \u{00b7} press enter to save".into());
                     return ComposerOutcome::Continue;
+                }
+                if self.is_inline_editing() {
+                    self.exit_inline_edit();
+                    self.notice = Some("edit cancelled".into());
+                    return ComposerOutcome::CancelEdit;
                 }
                 if !self.buffer.is_empty() {
                     self.clear_buffer();
@@ -773,7 +819,10 @@ impl ComposerState {
                     self.after_edit(cb);
                     return ComposerOutcome::Continue;
                 }
-                if self.buffer.contains('\n') {
+                if !self.is_inline_editing() && self.buffer.is_empty() {
+                    return ComposerOutcome::IndentLast;
+                }
+                if self.buffer.contains('\n') || self.is_inline_editing() {
                     let line_start = self.current_line_start();
                     self.buffer.insert_str(line_start, "  ");
                     self.cursor += 2;
@@ -783,33 +832,21 @@ impl ComposerState {
             }
             KeyEvent::BackTab => {
                 if done_open {
-                    let len = self.done_items.len();
-                    self.selected_idx = if self.selected_idx == 0 {
-                        len - 1
-                    } else {
-                        self.selected_idx - 1
-                    };
+                    cycle_selected_idx(&mut self.selected_idx, self.done_items.len(), true);
                     return ComposerOutcome::Continue;
                 }
                 if picker_open {
-                    let len = self.wiki_items.len();
-                    self.selected_idx = if self.selected_idx == 0 {
-                        len - 1
-                    } else {
-                        self.selected_idx - 1
-                    };
+                    cycle_selected_idx(&mut self.selected_idx, self.wiki_items.len(), true);
                     return ComposerOutcome::Continue;
                 }
                 if slash_open {
-                    let len = slash_matches.len();
-                    self.selected_idx = if self.selected_idx == 0 {
-                        len - 1
-                    } else {
-                        self.selected_idx - 1
-                    };
+                    cycle_selected_idx(&mut self.selected_idx, slash_matches.len(), true);
                     return ComposerOutcome::Continue;
                 }
-                if self.buffer.contains('\n') {
+                if !self.is_inline_editing() && self.buffer.is_empty() {
+                    return ComposerOutcome::OutdentFocus;
+                }
+                if self.buffer.contains('\n') || self.is_inline_editing() {
                     let line_start = self.current_line_start();
                     if self.buffer[line_start..].starts_with("  ") {
                         self.buffer.drain(line_start..line_start + 2);
@@ -821,30 +858,15 @@ impl ComposerState {
             }
             KeyEvent::Up => {
                 if done_open {
-                    let len = self.done_items.len();
-                    self.selected_idx = if self.selected_idx == 0 {
-                        len - 1
-                    } else {
-                        self.selected_idx - 1
-                    };
+                    cycle_selected_idx(&mut self.selected_idx, self.done_items.len(), true);
                     return ComposerOutcome::Continue;
                 }
                 if picker_open {
-                    let len = self.wiki_items.len();
-                    self.selected_idx = if self.selected_idx == 0 {
-                        len - 1
-                    } else {
-                        self.selected_idx - 1
-                    };
+                    cycle_selected_idx(&mut self.selected_idx, self.wiki_items.len(), true);
                     return ComposerOutcome::Continue;
                 }
                 if slash_open {
-                    let len = slash_matches.len();
-                    self.selected_idx = if self.selected_idx == 0 {
-                        len - 1
-                    } else {
-                        self.selected_idx - 1
-                    };
+                    cycle_selected_idx(&mut self.selected_idx, slash_matches.len(), true);
                     return ComposerOutcome::Continue;
                 }
                 if matches_visible {
@@ -864,9 +886,14 @@ impl ComposerState {
                         None => {}
                     }
                 }
+                if !self.is_inline_editing() && self.buffer.is_empty() {
+                    return ComposerOutcome::EditLast;
+                }
                 if self.cursor_on_first_line() {
-                    self.history_up(cb);
-                    self.refresh_popups(cb);
+                    if !self.is_inline_editing() {
+                        self.history_up(cb);
+                        self.refresh_popups(cb);
+                    }
                 } else {
                     self.move_line_vertical(-1);
                 }
@@ -874,15 +901,15 @@ impl ComposerState {
             }
             KeyEvent::Down => {
                 if done_open {
-                    self.selected_idx = (self.selected_idx + 1) % self.done_items.len();
+                    cycle_selected_idx(&mut self.selected_idx, self.done_items.len(), false);
                     return ComposerOutcome::Continue;
                 }
                 if picker_open {
-                    self.selected_idx = (self.selected_idx + 1) % self.wiki_items.len();
+                    cycle_selected_idx(&mut self.selected_idx, self.wiki_items.len(), false);
                     return ComposerOutcome::Continue;
                 }
                 if slash_open {
-                    self.selected_idx = (self.selected_idx + 1) % slash_matches.len();
+                    cycle_selected_idx(&mut self.selected_idx, slash_matches.len(), false);
                     return ComposerOutcome::Continue;
                 }
                 if matches_visible {
@@ -894,8 +921,10 @@ impl ComposerState {
                     return ComposerOutcome::Continue;
                 }
                 if self.cursor_on_last_line() {
-                    self.history_down();
-                    self.refresh_popups(cb);
+                    if !self.is_inline_editing() {
+                        self.history_down();
+                        self.refresh_popups(cb);
+                    }
                 } else {
                     self.move_line_vertical(1);
                 }
@@ -908,6 +937,28 @@ impl ComposerState {
                     self.insert_newline_smart();
                     self.after_edit(cb);
                     return ComposerOutcome::Continue;
+                }
+
+                if picker_open {
+                    let chosen =
+                        self.wiki_items[self.selected_idx.min(self.wiki_items.len() - 1)].clone();
+                    match self.picker_kind {
+                        Some(LinkPickerKind::Tag) => self.insert_tag(&chosen.title),
+                        Some(LinkPickerKind::Mention) => self.insert_mention(
+                            &chosen.title,
+                            chosen.kind == Some(NodeKind::Daily),
+                        ),
+                        _ => self.insert_wikilink(&chosen.title),
+                    }
+                    self.after_edit(cb);
+                    return ComposerOutcome::Continue;
+                }
+
+                if self.is_inline_editing() {
+                    self.apply_detected_task_date_to_buffer();
+                    let edited = std::mem::take(&mut self.buffer);
+                    self.exit_inline_edit();
+                    return ComposerOutcome::CommitEdit(edited);
                 }
 
                 if matches_visible {
@@ -934,21 +985,6 @@ impl ComposerState {
                     return ComposerOutcome::Submit(format!("/done #{}", chosen.ref_id));
                 }
 
-                if picker_open {
-                    let chosen =
-                        self.wiki_items[self.selected_idx.min(self.wiki_items.len() - 1)].clone();
-                    match self.picker_kind {
-                        Some(LinkPickerKind::Tag) => self.insert_tag(&chosen.title),
-                        Some(LinkPickerKind::Mention) => self.insert_mention(
-                            &chosen.title,
-                            chosen.kind == Some(NodeKind::Daily),
-                        ),
-                        _ => self.insert_wikilink(&chosen.title),
-                    }
-                    self.after_edit(cb);
-                    return ComposerOutcome::Continue;
-                }
-
                 if slash_open {
                     let chosen = slash_matches[self.selected_idx.min(slash_matches.len() - 1)];
                     let exact = self.buffer.eq_ignore_ascii_case(chosen.name);
@@ -960,6 +996,15 @@ impl ComposerState {
                     let submitted = chosen.name.to_string();
                     self.clear_buffer();
                     return ComposerOutcome::Submit(submitted);
+                }
+
+                if self.buffer.is_empty()
+                    && matches!(
+                        self.mode,
+                        ComposerMode::Meeting { indent_level, .. } if indent_level > 0
+                    )
+                {
+                    return ComposerOutcome::OutdentFocus;
                 }
 
                 self.apply_detected_task_date_to_buffer();
@@ -1247,9 +1292,8 @@ impl ComposerState {
 
         if !self.is_explicit_search()
             && self.picker_kind.is_none()
-            && !matches!(self.mode, ComposerMode::Meeting { .. })
             && !self.pasted_literal
-            && is_task_buffer(&self.buffer)
+            && (is_task_buffer(&self.buffer) || self.editing_is_task)
         {
             let first_line = self.buffer.split('\n').next().unwrap_or("");
             let today = chrono::Local::now().date_naive();
@@ -1602,7 +1646,9 @@ impl FrameRenderer {
             && !state.live_matches.is_empty()
             && !state.menu_dismissed;
 
-        let glyph_color = if is_task || is_force_capture {
+        let glyph_color = if state.is_inline_editing() {
+            yellow
+        } else if is_task || is_force_capture {
             green
         } else if matches!(
             state.mode,
@@ -1620,16 +1666,27 @@ impl FrameRenderer {
         frame.push_str(reset);
         frame.push('\n');
 
-        let (prompt_glyph, prompt_cols) = if explicit_search {
-            ("  ? ", 4usize)
-        } else if matches!(state.mode, ComposerMode::Meeting { .. }) {
-            ("  \u{1f4dd} \u{203a} ", 7usize)
+        let (prompt_glyph, prompt_cols) = if state.is_inline_editing() {
+            ("  editing \u{203a} ".to_string(), 12usize)
+        } else if explicit_search {
+            ("  ? ".to_string(), 4usize)
+        } else if let ComposerMode::Meeting { indent_level, .. } = &state.mode {
+            let indent = "  ".repeat(*indent_level);
+            (format!("  {indent}\u{1f4dd} \u{203a} "), 7 + indent_level * 2)
         } else {
-            ("  \u{203a} ", 4usize)
+            ("  \u{203a} ".to_string(), 4usize)
         };
         let cont_spaces = " ".repeat(prompt_cols);
 
-        let right_tag = if let Some(r) = &state.task_recurrence {
+        let right_tag = if state.is_inline_editing() {
+            if let Some(r) = &state.task_recurrence {
+                format!("edit \u{00b7} {}", r.short_label)
+            } else if let Some(d) = &state.task_date {
+                format!("edit \u{00b7} {}", d.short_label)
+            } else {
+                "edit".to_string()
+            }
+        } else if let Some(r) = &state.task_recurrence {
             format!("task \u{00b7} {}", r.short_label)
         } else if let Some(d) = &state.task_date {
             format!("task \u{00b7} {}", d.short_label)
@@ -1673,7 +1730,7 @@ impl FrameRenderer {
             if idx == 0 {
                 frame.push_str(bold);
                 frame.push_str(glyph_color);
-                frame.push_str(prompt_glyph);
+                frame.push_str(&prompt_glyph);
                 frame.push_str(reset);
             } else {
                 frame.push_str(&cont_spaces);
@@ -1805,11 +1862,17 @@ impl FrameRenderer {
                 ),
                 "shift+\u{21b5} nest".into(),
             )
+        } else if let Some(label) = &state.editing_label {
+            (
+                format!("editing \u{00b7} {label}"),
+                "enter save \u{00b7} esc cancel".into(),
+            )
         } else {
             match &state.mode {
-                ComposerMode::Today { date } if state.buffer.is_empty() => {
-                    (format!("today \u{00b7} {date}"), "/ commands".into())
-                }
+                ComposerMode::Today { date } if state.buffer.is_empty() => (
+                    format!("today \u{00b7} {date}"),
+                    "/ commands \u{00b7} \u{2191} edit \u{00b7} tab nest".into(),
+                ),
                 ComposerMode::Today { date } => (
                     format!("today \u{00b7} {date}"),
                     "shift+\u{21b5} nest \u{00b7} ^c clear".into(),
@@ -1822,7 +1885,7 @@ impl FrameRenderer {
                     let short: String = parent_preview.chars().take(width.saturating_sub(44)).collect();
                     (
                         format!("zoom \u{00b7} {date_label} \u{203a} {short}"),
-                        "auto-saved \u{00b7} /today exit".into(),
+                        "shift+tab outdent \u{00b7} /today".into(),
                     )
                 }
                 ComposerMode::Node {
@@ -1832,15 +1895,15 @@ impl FrameRenderer {
                     ..
                 } => (
                     format!("[[{title}]] \u{00b7} {backlinks} backlinks \u{00b7} {unlinked} unlinked"),
-                    "/edit \u{00b7} /today".into(),
+                    "\u{2191} edit \u{00b7} tab nest \u{00b7} /today".into(),
                 ),
                 ComposerMode::Day { iso_date, label } => (
                     format!("day \u{00b7} {label} ({iso_date})"),
-                    "/edit \u{00b7} /today".into(),
+                    "\u{2191} edit \u{00b7} /today".into(),
                 ),
-                ComposerMode::Meeting { title } => (
+                ComposerMode::Meeting { title, .. } => (
                     format!("meeting \u{00b7} {title}"),
-                    "/end save \u{00b7} /cancel".into(),
+                    "/end save \u{00b7} tab nest \u{00b7} \u{2191} edit".into(),
                 ),
             }
         };
@@ -1984,6 +2047,18 @@ impl FrameRenderer {
         self.cursor_row_from_top = target_cursor_row;
         Ok(())
     }
+}
+
+fn cycle_selected_idx(idx: &mut usize, len: usize, up: bool) {
+    if len == 0 {
+        *idx = 0;
+        return;
+    }
+    *idx = if up {
+        if *idx == 0 { len - 1 } else { *idx - 1 }
+    } else {
+        (*idx + 1) % len
+    };
 }
 
 fn menu_window(total_matches: usize, selected_idx: usize) -> (usize, usize, usize) {
@@ -2192,6 +2267,8 @@ pub mod unix_tty {
             0x09 => Ok(Some(KeyEvent::Tab)),
             0x0b => Ok(Some(KeyEvent::CtrlK)),
             0x0c => Ok(Some(KeyEvent::CtrlL)),
+            0x0e => Ok(Some(KeyEvent::CtrlN)),
+            0x10 => Ok(Some(KeyEvent::CtrlP)),
             0x12 => Ok(Some(KeyEvent::CtrlR)),
             0x13 => Ok(Some(KeyEvent::CtrlS)),
             0x15 => Ok(Some(KeyEvent::CtrlU)),
@@ -2543,12 +2620,12 @@ mod tests {
         assert!(state.wiki_items.is_empty());
 
         state.clear_buffer();
-        for ch in "/re".chars() {
+        for ch in "/se".chars() {
             state.apply_key(KeyEvent::Char(ch), &mut cb);
         }
-        assert_eq!(state.slash_ghost_suffix(), Some("cent"));
+        assert_eq!(state.slash_ghost_suffix(), Some("arch"));
         state.apply_key(KeyEvent::Right, &mut cb);
-        assert_eq!(state.buffer, "/recent");
+        assert_eq!(state.buffer, "/search");
     }
 
     #[test]
@@ -2919,5 +2996,92 @@ mod tests {
             nick_suggestions[0].custom_meta.as_deref(),
             Some("aka MikeS \u{00b7} 1 backlinks")
         );
+    }
+
+    #[test]
+    fn natural_gestures_inline_edit_and_meeting_indent_work_cleanly() {
+        assert_eq!(SLASH_COMMANDS.len(), 12);
+        assert!(MEET_SLASH_COMMANDS.iter().any(|c| c.name == "/connect"));
+        assert!(MEET_SLASH_COMMANDS.iter().any(|c| c.name == "/undo"));
+        assert!(MEET_SLASH_COMMANDS.iter().any(|c| c.name == "/redo"));
+
+        let mut state = ComposerState::new("Dec 5".into());
+        let mut cb = MockCb::default();
+
+        // Slack-style Up on empty buffer opens last entry for edit.
+        assert_eq!(state.apply_key(KeyEvent::Up, &mut cb), ComposerOutcome::EditLast);
+
+        // Ctrl+P / Ctrl+N recall command history even from empty buffer.
+        state.apply_key(KeyEvent::CtrlP, &mut cb);
+        assert_eq!(state.buffer, "old two");
+        state.apply_key(KeyEvent::CtrlN, &mut cb);
+        assert!(state.buffer.is_empty());
+
+        // Tab / BackTab on empty prompt indent/outdent.
+        assert_eq!(
+            state.apply_key(KeyEvent::Tab, &mut cb),
+            ComposerOutcome::IndentLast
+        );
+        assert_eq!(
+            state.apply_key(KeyEvent::BackTab, &mut cb),
+            ComposerOutcome::OutdentFocus
+        );
+
+        // Meeting mode empty Enter outdents when indented.
+        state.set_mode(ComposerMode::Meeting {
+            title: "Standup".into(),
+            indent_level: 1,
+        });
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::OutdentFocus
+        );
+
+        let mut renderer = FrameRenderer::with_color(false);
+        let mut meet_out = Vec::new();
+        renderer.render(&mut meet_out, &state, 80).unwrap();
+        let meet_frame = String::from_utf8(meet_out).unwrap();
+        assert!(meet_frame.contains("    \u{1f4dd} \u{203a} "));
+
+        // Clean inline edit: `/` does not trigger slash palette, live natural date works, NO_COLOR shows "  editing › ".
+        state.set_mode(ComposerMode::Today {
+            date: "Dec 5".into(),
+        });
+        state.enter_inline_edit(
+            "#1".into(),
+            "[ ] Review plan".into(),
+            true,
+            &mut cb,
+        );
+        assert!(state.is_inline_editing());
+        assert!(state.filtered_commands().is_empty());
+
+        let mut edit_out = Vec::new();
+        renderer.render(&mut edit_out, &state, 80).unwrap();
+        let edit_frame = String::from_utf8(edit_out).unwrap();
+        assert!(edit_frame.contains("  editing \u{203a} "));
+        assert!(edit_frame.contains("editing \u{00b7} #1"));
+
+        for ch in " tomorrow".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert!(state.task_date.is_some());
+        let expected_iso = (chrono::Local::now().date_naive() + chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::CommitEdit(format!("[ ] Review plan [[{expected_iso}]]"))
+        );
+        assert!(!state.is_inline_editing());
+
+        // Esc cancels inline edit safely.
+        state.enter_inline_edit("#1".into(), "/literal".into(), false, &mut cb);
+        assert!(state.filtered_commands().is_empty());
+        assert_eq!(
+            state.apply_key(KeyEvent::Esc, &mut cb),
+            ComposerOutcome::CancelEdit
+        );
+        assert!(!state.is_inline_editing());
     }
 }
