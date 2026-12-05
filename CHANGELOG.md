@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/noodlemind/blink/compare/v0.6.0...v0.7.0) (2026-12-05)
+
+
+### Features
+
+* natural inline editing, universal bullet nesting, /meet parity, and updated docs ([#93](https://github.com/noodlemind/blink/issues/93)) ([df6f2a9](https://github.com/noodlemind/blink/commit/df6f2a9ffecea42b0323cfa1b1928c31717c9791))
+
 ## [0.6.0](https://github.com/noodlemind/blink/compare/v0.5.0...v0.6.0) (2026-12-04)
 
 
