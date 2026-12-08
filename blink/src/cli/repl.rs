@@ -17,8 +17,8 @@ use blink_core::{Mutation, ReadPort, ReadRequest};
 use chrono::{Local, NaiveDate};
 
 use crate::adapters::checkbox::{
-    append_token_before_ref, create_checkbox_ref, extract_checkbox_ref, hide_checkbox_ref,
-    normalize_checkbox_capture, reattach_checkbox_ref,
+    append_token_before_ref, convert_trailing_todo, create_checkbox_ref, extract_checkbox_ref,
+    hide_checkbox_ref, normalize_checkbox_capture, reattach_checkbox_ref,
 };
 use crate::adapters::dates;
 use crate::adapters::graph::{DayView, NodeKind, NodeView, UnlinkedHit};
@@ -32,13 +32,17 @@ use crate::engine::{
     apply_session_line, Blink, CheckboxListOptions, RecallOptions, SessionAction,
 };
 
-use super::composer::ComposerMode;
+#[cfg(unix)]
+use super::composer::unix_tty::{has_pending_input, read_key_event, term_size, term_width, RawTerminal};
 #[cfg(unix)]
 use super::composer::{
-    ComposerCallbacks, ComposerOutcome, ComposerState, FrameRenderer, KeyEvent, SearchItemKind,
-    SearchPopupItem, TodoSuggestion, SLASH_COMMANDS,
+    ComposerCallbacks, ComposerOutcome, ComposerState, FrameRenderer, KeyEvent, ScopeItemId,
+    SearchItemKind, SearchPopupItem, TodoSuggestion, SLASH_COMMANDS,
 };
+use super::composer::{ComposerMode, ScopeKind};
 use super::ext;
+
+mod scope;
 
 const PROMPT_STR: &str = "\u{203a} ";
 const MEET_PROMPT_STR: &str = "\u{1f4dd} \u{203a} ";
@@ -53,6 +57,12 @@ pub enum ReplCommand {
     Omnibar(String),
     Capture(String),
     Search(String),
+    SearchInteractive,
+    Clear,
+    EnterScope {
+        kind: ScopeKind,
+        query: String,
+    },
     Links(String),
     OpenUrl(String),
     Get { target: String, context: u32 },
@@ -61,6 +71,7 @@ pub enum ReplCommand {
     Day(String),
     OpenNode(String),
     Zoom(Option<String>),
+    Unzoom,
     CreateNote(String),
     Promote { docid: String, title: Option<String> },
     LinkUnlinked(String),
@@ -120,6 +131,12 @@ impl ReplCommand {
             return Self::Capture(text.to_string());
         }
 
+        if !trimmed.starts_with('/') {
+            if let Some(converted) = convert_trailing_todo(trimmed) {
+                return Self::Capture(converted);
+            }
+        }
+
         // Pasted multiline text stays literal capture (never parsed as a slash command).
         if trimmed.contains('\n') && !trimmed.starts_with("++") && !trimmed.starts_with("//") {
             return Self::Capture(trimmed.to_string());
@@ -148,6 +165,14 @@ impl ReplCommand {
                 }
             }
             "/links" | "/urls" => Self::Links(rest.to_string()),
+            "/tasks" | "/task" => Self::EnterScope {
+                kind: ScopeKind::Tasks,
+                query: rest.to_string(),
+            },
+            "/notes" | "/pages" => Self::EnterScope {
+                kind: ScopeKind::Notes,
+                query: rest.to_string(),
+            },
             "/go" => {
                 if rest.is_empty() {
                     Self::Usage("usage: /go <n>".into())
@@ -176,6 +201,8 @@ impl ReplCommand {
                     Self::Zoom(Some(rest.to_string()))
                 }
             }
+            "/unzoom" => Self::Unzoom,
+            "/clear" | "/cls" => Self::Clear,
             "/note" | "/new" => {
                 if rest.is_empty() {
                     Self::Usage(format!("usage: {cmd} <title>"))
@@ -264,7 +291,7 @@ impl ReplCommand {
             }
             "/search" | "/find" | "/s" => {
                 if rest.is_empty() {
-                    Self::Usage(format!("usage: {cmd} <query>"))
+                    Self::SearchInteractive
                 } else {
                     Self::Search(rest.to_string())
                 }
@@ -402,6 +429,7 @@ fn parse_get(rest: &str) -> ReplCommand {
 #[derive(Debug, Clone)]
 enum ReplFocus {
     Today,
+    Scope(ScopeKind),
     Day {
         date: NaiveDate,
         label: String,
@@ -423,6 +451,7 @@ enum ReplFocus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NavLocation {
     Today,
+    Scope(ScopeKind),
     Day(NaiveDate),
     Zoom { path: PathBuf, parent_line: u32 },
     Node(String),
@@ -519,7 +548,7 @@ struct ReplState {
 
 impl ReplState {
     fn new(today_date: String) -> Self {
-        Self {
+        ReplState {
             today_date,
             focus: ReplFocus::Today,
             last_docids: Vec::new(),
@@ -539,9 +568,14 @@ impl ReplState {
         }
     }
 
+    fn refresh_today_label(&mut self) {
+        self.today_date = Local::now().format("%b %-d").to_string();
+    }
+
     fn current_nav(&self) -> NavLocation {
         match &self.focus {
             ReplFocus::Today => NavLocation::Today,
+            ReplFocus::Scope(kind) => NavLocation::Scope(*kind),
             ReplFocus::Day { date, .. } => NavLocation::Day(*date),
             ReplFocus::Zoom {
                 path, parent_line, ..
@@ -610,6 +644,11 @@ impl ReplState {
         match &self.focus {
             ReplFocus::Today => ComposerMode::Today {
                 date: self.today_date.clone(),
+            },
+            ReplFocus::Scope(kind) => ComposerMode::Scope {
+                kind: *kind,
+                total_count: 0,
+                visible_count: 0,
             },
             ReplFocus::Day { date, label } => ComposerMode::Day {
                 iso_date: date.format("%Y-%m-%d").to_string(),
@@ -689,70 +728,14 @@ where
 
     fn live_search(&mut self, query: &str) -> Vec<SearchPopupItem> {
         let eng = get_or_init(self.engine, self.init_opt);
-        let node_query = crate::engine::is_single_tag_query(query)
-            .or_else(|| crate::engine::is_single_mention_query(query))
-            .unwrap_or(query);
-        let mut items = Vec::new();
-        if let Ok(nodes) = eng.list_nodes(node_query, 3) {
-            let nq_lower = node_query.trim().to_ascii_lowercase();
-            for n in nodes {
-                let kind_label = match n.kind {
-                    NodeKind::Zettel => "zettel",
-                    NodeKind::Daily => "daily",
-                    NodeKind::Virtual => "page",
-                };
-                let aka_suffix = if !nq_lower.is_empty()
-                    && !n.title.to_ascii_lowercase().contains(&nq_lower)
-                {
-                    n.aliases
-                        .iter()
-                        .find(|a| a.to_ascii_lowercase().contains(&nq_lower))
-                        .map(|a| format!(" \u{00b7} aka {a}"))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                items.push(SearchPopupItem {
-                    kind: SearchItemKind::Node,
-                    docid: String::new(),
-                    title: n.title,
-                    label: format!("{kind_label}{aka_suffix} · {} backlinks", n.backlink_count),
-                    preview: String::new(),
-                });
-            }
-        }
-        if let Ok(results) = eng.recall(
-            query,
-            RecallOptions {
-                limit: 6,
-                ..Default::default()
-            },
-        ) {
-            for r in results {
-                let label = Path::new(&r.path)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                let preview = r
-                    .display
-                    .trim_start_matches("- ")
-                    .trim_start_matches("* ")
-                    .to_string();
-                items.push(SearchPopupItem {
-                    kind: SearchItemKind::Block,
-                    docid: r.docid,
-                    title: r.display,
-                    label,
-                    preview,
-                });
-                if items.len() >= 6 {
-                    break;
-                }
-            }
-        }
+        let mut items = scope::search_notes(eng, query, 3, 6);
         items.truncate(6);
         items
+    }
+
+    fn scope_note_search(&mut self, query: &str) -> Vec<SearchPopupItem> {
+        let eng = get_or_init(self.engine, self.init_opt);
+        scope::search_notes(eng, query, 10, 20)
     }
 
     fn suggest_nodes(&mut self, query: &str) -> Vec<NodeSummary> {
@@ -802,8 +785,6 @@ fn run_interactive_repl<F>(
 where
     F: FnOnce() -> Blink,
 {
-    use super::composer::unix_tty::{has_pending_input, read_key_event, term_width, RawTerminal};
-
     let today_label = Local::now().format("%b %-d").to_string();
     let mut raw_tty = RawTerminal::enter()?;
     let mut stdout = io::stdout();
@@ -840,7 +821,7 @@ where
     }
 
     // Critical path: render the Studio Hairline immediately with zero disk I/O on clean launch.
-    renderer.render(&mut stdout, &composer, term_width())?;
+    render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
 
     let mut pending_key: Option<KeyEvent> = None;
 
@@ -854,7 +835,12 @@ where
         };
 
         let key = match raw_key {
-            KeyEvent::Char(first_ch) if has_pending_input() => {
+            KeyEvent::Char(first_ch)
+                if has_pending_input()
+                    && !(first_ch == ' '
+                        && composer.buffer.is_empty()
+                        && composer.scope.is_some()) =>
+            {
                 let mut burst = String::with_capacity(64);
                 burst.push(first_ch);
                 while burst.len() < 4096 && has_pending_input() {
@@ -868,7 +854,7 @@ where
                     }
                 }
                 if burst.chars().nth(1).is_some() {
-                    KeyEvent::Paste(burst)
+                    KeyEvent::TypeBurst(burst)
                 } else {
                     KeyEvent::Char(first_ch)
                 }
@@ -887,17 +873,74 @@ where
         match outcome {
             ComposerOutcome::Continue => {
                 if pending_key.is_none() && !has_pending_input() {
-                    renderer.render(&mut stdout, &composer, term_width())?;
+                    render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
                 }
             }
             ComposerOutcome::RedrawFull => {
                 renderer.clear(&mut stdout)?;
-                write!(stdout, "\x1b[2J\x1b[H")?;
-                renderer.render(&mut stdout, &composer, term_width())?;
+                write!(stdout, "\x1b[3J\x1b[2J\x1b[H")?;
+                stdout.flush()?;
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::Exit => {
                 renderer.clear(&mut stdout)?;
                 break;
+            }
+            ComposerOutcome::ExitScope => {
+                state.push_nav_before(&NavLocation::Today);
+                state.focus = ReplFocus::Today;
+                composer.set_mode(state.to_composer_mode());
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
+            }
+            ComposerOutcome::ScopeToggleShowCompleted => {
+                let mut cb = InteractiveCallbacks {
+                    engine: &mut engine,
+                    init_opt: &mut init_opt,
+                };
+                scope::toggle_completed(&mut composer, &mut cb);
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
+            }
+            outcome @ (ComposerOutcome::ScopeToggleTask { .. }
+            | ComposerOutcome::ScopeDeferTask { .. }
+            | ComposerOutcome::ScopeSetTaskPriority { .. }
+            | ComposerOutcome::ScopeMoveTask { .. }
+            | ComposerOutcome::ScopeEditItem(_)
+            | ComposerOutcome::ScopeOpenLink(_)
+            | ComposerOutcome::ScopeCapture { .. }) => {
+                let mut cb = InteractiveCallbacks {
+                    engine: &mut engine,
+                    init_opt: &mut init_opt,
+                };
+                let result = match outcome {
+                    ComposerOutcome::ScopeToggleTask { ref_id } => {
+                        scope::toggle(&mut state, &mut composer, &mut cb, &ref_id)
+                    }
+                    ComposerOutcome::ScopeDeferTask { ref_id, date } => {
+                        scope::defer_task(&mut state, &mut composer, &mut cb, &ref_id, date)
+                    }
+                    ComposerOutcome::ScopeSetTaskPriority { ref_id, priority } => {
+                        scope::prioritize(&mut state, &mut composer, &mut cb, &ref_id, priority)
+                    }
+                    ComposerOutcome::ScopeMoveTask { ref_id, delta } => {
+                        scope::move_task(&mut state, &mut composer, &mut cb, &ref_id, delta)
+                    }
+                    ComposerOutcome::ScopeEditItem(target) => {
+                        scope::edit(&mut state, &mut composer, &mut cb, target)
+                    }
+                    ComposerOutcome::ScopeOpenLink(url) => open_url_in_browser(&url)
+                        .map(|()| {
+                            composer.notice = Some(format!("opened {url}"));
+                        })
+                        .map_err(Into::into),
+                    ComposerOutcome::ScopeCapture { kind, text } => {
+                        scope::capture(&mut state, &mut composer, &mut cb, kind, &text)
+                    }
+                    _ => unreachable!(),
+                };
+                if let Err(err) = result {
+                    composer.notice = Some(err.to_string());
+                }
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::OpenSearchHit(item) => {
                 renderer.clear(&mut stdout)?;
@@ -928,8 +971,15 @@ where
                         )?;
                     }
                 }
-                composer.set_mode(state.to_composer_mode());
-                renderer.render(&mut stdout, &composer, term_width())?;
+                scope::sync_focus(
+                    &state,
+                    &mut composer,
+                    &mut InteractiveCallbacks {
+                        engine: &mut engine,
+                        init_opt: &mut init_opt,
+                    },
+                );
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::EditSearchHit(item) => {
                 let read_res = {
@@ -952,7 +1002,7 @@ where
                     }
                     Err(err) => composer.notice = Some(err.to_string()),
                 }
-                renderer.render(&mut stdout, &composer, term_width())?;
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::EditLast => {
                 let mut cb = InteractiveCallbacks {
@@ -960,7 +1010,7 @@ where
                     init_opt: &mut init_opt,
                 };
                 open_inline_edit_last(&mut state, &mut composer, &mut cb);
-                renderer.render(&mut stdout, &composer, term_width())?;
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::CommitEdit(new_text) => {
                 renderer.clear(&mut stdout)?;
@@ -974,7 +1024,24 @@ where
                     use_color,
                 ) {
                     Ok(notice_opt) => {
-                        composer.set_mode(state.to_composer_mode());
+                        let mut cb = InteractiveCallbacks {
+                            engine: &mut engine,
+                            init_opt: &mut init_opt,
+                        };
+                        if let Some(panel) = &composer.scope {
+                            let mut selected = panel.selected_id();
+                            if notice_opt.is_none() && panel.kind() == ScopeKind::Notes {
+                                if let Some(last) = &state.last_capture {
+                                    selected = Some(ScopeItemId::Note {
+                                        kind: SearchItemKind::Block,
+                                        key: last.docid.clone(),
+                                    });
+                                }
+                            }
+                            scope::refresh(&mut composer, &mut cb, selected);
+                        } else {
+                            composer.set_mode(state.to_composer_mode());
+                        }
                         if let Some(msg) = notice_opt {
                             composer.notice = Some(msg);
                         }
@@ -982,19 +1049,29 @@ where
                     Err(err) => writeln!(stdout, "error: {err}")?,
                 }
                 write!(stdout, "\x1b]133;D\x07")?;
-                renderer.render(&mut stdout, &composer, term_width())?;
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::CancelEdit => {
                 state.pending_edit = None;
-                renderer.render(&mut stdout, &composer, term_width())?;
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::IndentLast => {
                 indent_last_target(&mut state, &mut engine, &mut init_opt, &mut composer);
-                renderer.render(&mut stdout, &composer, term_width())?;
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::OutdentFocus => {
                 outdent_current_focus(&mut state, &mut composer);
-                renderer.render(&mut stdout, &composer, term_width())?;
+                if matches!(state.focus, ReplFocus::Scope(_)) {
+                    scope::sync_focus(
+                        &state,
+                        &mut composer,
+                        &mut InteractiveCallbacks {
+                            engine: &mut engine,
+                            init_opt: &mut init_opt,
+                        },
+                    );
+                }
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::OpenEditor(draft) => {
                 renderer.clear(&mut stdout)?;
@@ -1011,8 +1088,20 @@ where
                 if let Err(err) = edit_res {
                     writeln!(stdout, "error: {err}")?;
                 }
-                composer.set_mode(state.to_composer_mode());
-                renderer.render(&mut stdout, &composer, term_width())?;
+                if let Some(panel) = &composer.scope {
+                    let selected = panel.selected_id();
+                    scope::refresh(
+                        &mut composer,
+                        &mut InteractiveCallbacks {
+                            engine: &mut engine,
+                            init_opt: &mut init_opt,
+                        },
+                        selected,
+                    );
+                } else {
+                    composer.set_mode(state.to_composer_mode());
+                }
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::UndoLast => {
                 if let Some(ctx) = state.meeting.as_mut() {
@@ -1025,7 +1114,7 @@ where
                     };
                     composer.set_mode(state.to_composer_mode());
                     composer.notice = Some(msg);
-                    renderer.render(&mut stdout, &composer, term_width())?;
+                    render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
                     continue;
                 }
                 renderer.clear(&mut stdout)?;
@@ -1044,7 +1133,7 @@ where
                     }
                     Err(err) => writeln!(stdout, "error: {err}")?,
                 }
-                renderer.render(&mut stdout, &composer, term_width())?;
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::NavBack => {
                 renderer.clear(&mut stdout)?;
@@ -1057,8 +1146,15 @@ where
                     true,
                     use_color,
                 )?;
-                composer.set_mode(state.to_composer_mode());
-                renderer.render(&mut stdout, &composer, term_width())?;
+                scope::sync_focus(
+                    &state,
+                    &mut composer,
+                    &mut InteractiveCallbacks {
+                        engine: &mut engine,
+                        init_opt: &mut init_opt,
+                    },
+                );
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::NavForward => {
                 renderer.clear(&mut stdout)?;
@@ -1071,8 +1167,15 @@ where
                     true,
                     use_color,
                 )?;
-                composer.set_mode(state.to_composer_mode());
-                renderer.render(&mut stdout, &composer, term_width())?;
+                scope::sync_focus(
+                    &state,
+                    &mut composer,
+                    &mut InteractiveCallbacks {
+                        engine: &mut engine,
+                        init_opt: &mut init_opt,
+                    },
+                );
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::ForceCapture(text) => {
                 renderer.clear(&mut stdout)?;
@@ -1094,7 +1197,7 @@ where
                 if composer.done_items.is_empty() && !composer.is_inline_editing() {
                     composer.set_mode(state.to_composer_mode());
                 }
-                renderer.render(&mut stdout, &composer, term_width())?;
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::Submit(line) => {
                 renderer.clear(&mut stdout)?;
@@ -1102,13 +1205,42 @@ where
 
                 let in_meeting = state.meeting.is_some();
                 let should_quit = if in_meeting {
-                    if !line.trim().is_empty() {
-                        echo_submitted_command(&mut stdout, &line, true, use_color)?;
+                    if matches!(line.trim(), "/clear" | "/cls") {
+                        write!(stdout, "\x1b[3J\x1b[2J\x1b[H")?;
+                        stdout.flush()?;
+                        false
+                    } else {
+                        let indent_level = if line.trim_start().starts_with('/') {
+                            0
+                        } else {
+                            state.meeting.as_ref().map_or(0, |ctx| ctx.indent_level)
+                        };
+                        if !line.trim().is_empty() {
+                            echo_submitted_command(
+                                &mut stdout,
+                                &line,
+                                Some(indent_level),
+                                use_color,
+                            )?;
+                        }
+                        execute_meeting_line(&mut stdout, &mut state, &mut engine, &mut init_opt, &line)?
                     }
-                    execute_meeting_line(&mut stdout, &mut state, &mut engine, &mut init_opt, &line)?
                 } else {
-                    let parsed = ReplCommand::parse(&line);
-                    if !matches!(parsed, ReplCommand::Noop | ReplCommand::Quit) {
+                    let parsed = match ReplCommand::parse(&line) {
+                        ReplCommand::TodoList => ReplCommand::EnterScope {
+                            kind: ScopeKind::Tasks,
+                            query: String::new(),
+                        },
+                        ReplCommand::Links(query) => ReplCommand::EnterScope {
+                            kind: ScopeKind::Links,
+                            query,
+                        },
+                        other => other,
+                    };
+                    if !matches!(
+                        parsed,
+                        ReplCommand::Noop | ReplCommand::Quit | ReplCommand::Clear
+                    ) {
                         composer.push_history(&line);
                         if let Some(eng) = engine.as_ref() {
                             let _ = append_history_file(&eng.paths().state().join("history"), &line);
@@ -1119,12 +1251,46 @@ where
                         ReplCommand::Noop
                             | ReplCommand::Capture(_)
                             | ReplCommand::Omnibar(_)
+                            | ReplCommand::SearchInteractive
+                            | ReplCommand::Clear
                             | ReplCommand::Quit
                     ) && !line.trim().is_empty()
                     {
-                        echo_submitted_command(&mut stdout, &line, false, use_color)?;
+                        echo_submitted_command(&mut stdout, &line, None, use_color)?;
                     }
                     match parsed {
+                        ReplCommand::Clear => {
+                            write!(stdout, "\x1b[3J\x1b[2J\x1b[H")?;
+                            stdout.flush()?;
+                            false
+                        }
+                        ReplCommand::SearchInteractive => {
+                            if matches!(state.focus, ReplFocus::Scope(_)) {
+                                state.push_nav_before(&NavLocation::Today);
+                                state.focus = ReplFocus::Today;
+                            }
+                            composer.set_mode(state.to_composer_mode());
+                            composer.open_live_search();
+                            false
+                        }
+                        ReplCommand::Unzoom => {
+                            outdent_current_focus(&mut state, &mut composer);
+                            false
+                        }
+                        ReplCommand::EnterScope { kind, query } => {
+                            state.push_nav_before(&NavLocation::Scope(kind));
+                            state.focus = ReplFocus::Scope(kind);
+                            scope::enter(
+                                &mut composer,
+                                &mut InteractiveCallbacks {
+                                    engine: &mut engine,
+                                    init_opt: &mut init_opt,
+                                },
+                                kind,
+                                query,
+                            );
+                            false
+                        }
                         ReplCommand::Help => {
                             print_interactive_help(&mut stdout, use_color, term_width())?;
                             false
@@ -1239,6 +1405,7 @@ where
                             false
                         }
                         other => {
+                            let was_scope = state.current_nav();
                             let quit = execute_normal_command(
                                 &mut stdout,
                                 &mut state,
@@ -1248,6 +1415,24 @@ where
                                 true,
                                 use_color,
                             )?;
+                            if !quit
+                                && matches!(state.focus, ReplFocus::Scope(_))
+                                && was_scope == state.current_nav()
+                                && composer.scope.is_some()
+                            {
+                                let selected = composer
+                                    .scope
+                                    .as_ref()
+                                    .and_then(|panel| panel.selected_id());
+                                scope::refresh(
+                                    &mut composer,
+                                    &mut InteractiveCallbacks {
+                                        engine: &mut engine,
+                                        init_opt: &mut init_opt,
+                                    },
+                                    selected,
+                                );
+                            }
                             if !quit && !line.trim().is_empty() {
                                 if let Some(eng) = engine.as_ref() {
                                     let _ = append_history_if_new(
@@ -1266,15 +1451,47 @@ where
                 }
 
                 write!(stdout, "\x1b]133;D\x07")?;
-                if composer.done_items.is_empty() && !composer.is_inline_editing() {
-                    composer.set_mode(state.to_composer_mode());
+                if composer.done_items.is_empty()
+                    && !composer.is_inline_editing()
+                    && !composer.is_explicit_search()
+                {
+                    if state.meeting.is_some() && composer.scope.is_some() {
+                        composer.set_mode(state.to_composer_mode());
+                    } else {
+                        scope::sync_focus(
+                            &state,
+                            &mut composer,
+                            &mut InteractiveCallbacks {
+                                engine: &mut engine,
+                                init_opt: &mut init_opt,
+                            },
+                        );
+                    }
                 }
-                renderer.render(&mut stdout, &composer, term_width())?;
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
         }
     }
 
     Ok(())
+}
+
+#[cfg(unix)]
+fn render_composer(
+    renderer: &mut FrameRenderer,
+    stdout: &mut impl Write,
+    composer: &mut ComposerState,
+    state: &mut ReplState,
+) -> io::Result<()> {
+    state.refresh_today_label();
+    if let ComposerMode::Today { ref mut date } = composer.mode {
+        if *date != state.today_date {
+            *date = state.today_date.clone();
+        }
+    }
+    let (cols, rows) = term_size();
+    composer.set_terminal_height(rows);
+    renderer.render_with_height(stdout, composer, cols, rows)
 }
 
 /// Testable line-oriented REPL loop (used when stdin/stdout are piped or in integration tests).
@@ -1396,12 +1613,15 @@ where
     F: FnOnce() -> Blink,
 {
     match cmd {
-        ReplCommand::Noop => {}
+        ReplCommand::Noop | ReplCommand::Clear => {}
         ReplCommand::Quit => return Ok(true),
+        ReplCommand::SearchInteractive => {
+            writeln!(writer, "usage: /search <query>")?;
+        }
         ReplCommand::Help => {
             writeln!(
                 writer,
-                "capture text | //escape | ?search | /page [name] | /today | /day <date> | /recent | /search <q> | /links [q] | /zoom <#id|n> | /promote <#id|n> | /connect <u1> | /todo | /done | /edit | /rm | /undo | /meet | /quit"
+                "capture text | //escape | ?search | /page [name] | /today | /day <date> | /recent | /search <q> | /tasks [q] | /links [q] | /notes [q] | /zoom <#id|n> | /promote <#id|n> | /connect <u1> | /todo | /done | /edit | /rm | /undo | /meet | /quit"
             )?;
         }
         ReplCommand::Omnibar(text) => {
@@ -1410,7 +1630,7 @@ where
             } else if let Some(page) = extract_bare_wikilink(&text) {
                 let page_owned = page.to_string();
                 if interactive {
-                    echo_submitted_command(writer, &text, false, use_color)?;
+                    echo_submitted_command(writer, &text, None, use_color)?;
                 }
                 let today = Local::now().date_naive();
                 let eng = get_or_init(engine, init_opt);
@@ -1427,7 +1647,7 @@ where
                 match eng.resolve_node(node_key) {
                     Ok(Some(node)) => {
                         if interactive {
-                            echo_submitted_command(writer, &text, false, use_color)?;
+                            echo_submitted_command(writer, &text, None, use_color)?;
                         }
                         open_and_focus_node(writer, state, eng, &node.title, true, use_color)?;
                     }
@@ -1455,7 +1675,7 @@ where
                 ) {
                     Ok(results) if !results.is_empty() => {
                         if interactive {
-                            echo_submitted_command(writer, &text, false, use_color)?;
+                            echo_submitted_command(writer, &text, None, use_color)?;
                         }
                         print_repl_matches(writer, state, &results)?;
                     }
@@ -1545,6 +1765,15 @@ where
                 Err(err) => writeln!(writer, "error: {err}")?,
             }
         }
+        ReplCommand::EnterScope { kind, query } => {
+            if interactive {
+                state.push_nav_before(&NavLocation::Scope(kind));
+                state.focus = ReplFocus::Scope(kind);
+            } else {
+                let eng = get_or_init(engine, init_opt);
+                scope::print_scope(writer, state, eng, kind, &query, use_color)?;
+            }
+        }
         ReplCommand::OpenUrl(raw) => {
             let idx = raw.trim().parse::<usize>().ok().filter(|n| *n >= 1);
             let url = idx.and_then(|n| state.last_urls.get(n - 1)).cloned();
@@ -1584,6 +1813,7 @@ where
                         path: res.path.clone(),
                         parent_line: res.line_start,
                     });
+                    state.zoom_stack.push(state.focus.clone());
                     writeln!(writer, "zoom: {} (#{docid})", preview)?;
                     let (dim, reset) = if use_color {
                         ("\x1b[2m", "\x1b[0m")
@@ -1601,6 +1831,14 @@ where
                     };
                 }
                 Err(err) => writeln!(writer, "error: {err}")?,
+            }
+        }
+        ReplCommand::Unzoom => {
+            if matches!(state.focus, ReplFocus::Zoom { .. }) {
+                state.focus = state.zoom_stack.pop().unwrap_or(ReplFocus::Today);
+                writeln!(writer, "outdented")?;
+            } else {
+                writeln!(writer, "not inside a nested block")?;
             }
         }
         ReplCommand::CreateNote(title) => {
@@ -2029,27 +2267,14 @@ where
             let checkbox = create_checkbox_ref(&scheduled);
             match eng.capture_raw(&checkbox) {
                 Ok(note) => {
-                    state.last_captured = Some((note.docid.clone(), note.note_text.clone()));
-                    state.last_capture = Some(LastCaptureTarget {
-                        docid: note.docid.clone(),
-                        path: note.filepath.clone(),
-                        line_start: note.line_start,
-                        line_end: note.line_end,
-                        is_daily_entry: true,
-                        raw_text: note.note_text.clone(),
-                    });
-                    state.record_undo(UndoEntry::Capture {
-                        docid: note.docid.clone(),
-                        body: note.note_text.clone(),
-                        target_date: file_date(&note.filepath),
-                    });
-                    let entry_idx = if matches!(state.focus, ReplFocus::Today | ReplFocus::Day { .. })
-                    {
-                        state.last_docids.push(note.docid.clone());
-                        Some(state.last_docids.len())
-                    } else {
-                        None
-                    };
+                    record_daily_capture(state, &note);
+                    let entry_idx =
+                        if matches!(state.focus, ReplFocus::Today | ReplFocus::Day { .. }) {
+                            state.last_docids.push(note.docid.clone());
+                            Some(state.last_docids.len())
+                        } else {
+                            None
+                        };
                     if interactive {
                         echo_captured_block(
                             writer,
@@ -2229,6 +2454,23 @@ where
     Ok(false)
 }
 
+fn record_daily_capture(state: &mut ReplState, note: &crate::engine::NoteRef) {
+    state.last_captured = Some((note.docid.clone(), note.note_text.clone()));
+    state.last_capture = Some(LastCaptureTarget {
+        docid: note.docid.clone(),
+        path: note.filepath.clone(),
+        line_start: note.line_start,
+        line_end: note.line_end,
+        is_daily_entry: true,
+        raw_text: note.note_text.clone(),
+    });
+    state.record_undo(UndoEntry::Capture {
+        docid: note.docid.clone(),
+        body: note.note_text.clone(),
+        target_date: file_date(&note.filepath),
+    });
+}
+
 fn reset_session_view_state(state: &mut ReplState) {
     state.focus = ReplFocus::Today;
     state.current_node_title = None;
@@ -2268,11 +2510,14 @@ where
         }
     });
 
-    let is_daily_top_level = matches!(state.focus, ReplFocus::Today | ReplFocus::Day { .. });
+    let is_daily_top_level = matches!(
+        state.focus,
+        ReplFocus::Today | ReplFocus::Day { .. } | ReplFocus::Scope(_)
+    );
     let mut node_written_payload: Option<String> = None;
 
     let res = match &mut state.focus {
-        ReplFocus::Today => {
+        ReplFocus::Today | ReplFocus::Scope(_) => {
             if let Some(normalized) = normalized_cb {
                 eng.capture_raw(&create_checkbox_ref(&normalized))
             } else {
@@ -2639,7 +2884,9 @@ where
 
     let focus = state.focus.clone();
     match focus {
-        ReplFocus::Today => edit_day_in_editor(writer, state, eng, today, today, use_color, editor_cmd),
+        ReplFocus::Today | ReplFocus::Scope(_) => {
+            edit_day_in_editor(writer, state, eng, today, today, use_color, editor_cmd)
+        }
         ReplFocus::Day { date, .. } => {
             edit_day_in_editor(writer, state, eng, date, today, use_color, editor_cmd)
         }
@@ -2734,8 +2981,14 @@ fn echo_captured_block<W: Write>(
         ("", "", "")
     };
     let mut lines = note_text.lines();
-    if let Some(first) = lines.next() {
+    let indent = if let Some(first) = lines.next() {
         let no_ref = hide_checkbox_ref(first);
+        let lead_spaces = no_ref.bytes().take_while(|b| *b == b' ').count();
+        let indent = if entry_idx.is_none() {
+            " ".repeat(lead_spaces)
+        } else {
+            String::new()
+        };
         let trimmed = no_ref.trim_start();
         let clean = trimmed
             .strip_prefix("- ")
@@ -2749,12 +3002,15 @@ fn echo_captured_block<W: Write>(
         } else {
             writeln!(
                 writer,
-                "  {green}\u{2022}{reset} {clean}  {dim}#{docid}{reset}"
+                "  {indent}{green}\u{2022}{reset} {clean}  {dim}#{docid}{reset}"
             )?;
         }
-    }
+        indent
+    } else {
+        String::new()
+    };
     for child in lines {
-        writeln!(writer, "    {dim}{child}{reset}")?;
+        writeln!(writer, "    {indent}{dim}{child}{reset}")?;
     }
     Ok(())
 }
@@ -3211,6 +3467,8 @@ fn prepare_edit_replacement(
     preserve_prefix: Option<&str>,
     today: NaiveDate,
 ) -> String {
+    let effective = convert_trailing_todo(body);
+    let body = effective.as_deref().unwrap_or(body);
     if let Some(normalized) = normalize_checkbox_capture(body) {
         let scheduled = dates::apply_task_scheduling(&normalized, today);
         let expanded = dates::expand_natural_date_links(&scheduled, today);
@@ -3459,8 +3717,33 @@ fn open_inline_edit_file_range<C: ComposerCallbacks>(
         return Err("target lines moved on disk".into());
     }
     let original_raw = all_lines[start_idx..end_idx].join("\n");
-    let first = all_lines[start_idx];
-    let indent_len = first.bytes().take_while(|b| *b == b' ').count();
+    open_inline_edit_range_body(
+        state,
+        path,
+        line_start..=line_end,
+        original_raw,
+        label,
+        composer,
+        cb,
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_inline_edit_range_body<C: ComposerCallbacks>(
+    state: &mut ReplState,
+    path: &Path,
+    lines: std::ops::RangeInclusive<u32>,
+    original_raw: String,
+    label: String,
+    composer: &mut ComposerState,
+    cb: &mut C,
+) {
+    let first = original_raw.lines().next().unwrap_or_default();
+    let indent_len = first
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
     let base_indent = first[..indent_len].to_string();
     let existing_ref = extract_checkbox_ref(&original_raw);
     let without_ref = hide_checkbox_ref(&original_raw);
@@ -3473,6 +3756,7 @@ fn open_inline_edit_file_range<C: ComposerCallbacks>(
             if let Some(after) = stripped
                 .strip_prefix("- ")
                 .or_else(|| stripped.strip_prefix("* "))
+                .or_else(|| stripped.strip_prefix("+ "))
             {
                 had_bullet = true;
                 cleaned_lines.push(after.to_string());
@@ -3487,15 +3771,14 @@ fn open_inline_edit_file_range<C: ComposerCallbacks>(
     let is_task = existing_ref.is_some() || is_task_text(&clean_text);
     state.pending_edit = Some(PendingInlineEdit::FileLineRange {
         path: path.to_path_buf(),
-        line_start,
-        line_end,
+        line_start: *lines.start(),
+        line_end: *lines.end(),
         original_raw,
         base_indent,
         had_bullet,
         existing_ref,
     });
     composer.enter_inline_edit(label, clean_text, is_task, cb);
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -3846,6 +4129,10 @@ fn navigate_to_location<W: Write>(
     let today = Local::now().date_naive();
     match loc {
         NavLocation::Today => focus_and_render_day(writer, state, eng, today, today, use_color),
+        NavLocation::Scope(kind) => {
+            state.focus = ReplFocus::Scope(*kind);
+            Ok(())
+        }
         NavLocation::Day(d) => focus_and_render_day(writer, state, eng, *d, today, use_color),
         NavLocation::Node(title) => open_and_focus_node(writer, state, eng, title, false, use_color),
         NavLocation::Zoom { path, parent_line } => {
@@ -3897,7 +4184,8 @@ fn parse_todo_indices(raw: &str, max_len: usize) -> Option<Vec<usize>> {
     }
     let mut indices = Vec::with_capacity(tokens.len());
     for tok in tokens {
-        let n = tok.parse::<usize>().ok()?;
+        let stripped = tok.strip_prefix('#').filter(|d| (1..=3).contains(&d.len()));
+        let n = stripped.unwrap_or(tok).parse::<usize>().ok()?;
         if n == 0 || n > max_len {
             return None;
         }
@@ -3980,10 +4268,13 @@ fn print_repl_matches<W: Write>(
 fn echo_submitted_command<W: Write>(
     writer: &mut W,
     line: &str,
-    in_meeting: bool,
+    meeting_indent: Option<usize>,
     use_color: bool,
 ) -> io::Result<()> {
-    let prefix = if in_meeting {
+    let indent = meeting_indent
+        .map(|lvl| "  ".repeat(lvl))
+        .unwrap_or_default();
+    let prefix = if meeting_indent.is_some() {
         MEET_PROMPT_STR
     } else {
         PROMPT_STR
@@ -3995,10 +4286,10 @@ fn echo_submitted_command<W: Write>(
     };
     let mut lines = line.split('\n');
     if let Some(first) = lines.next() {
-        writeln!(writer, "  {dim}{prefix}{first}{reset}")?;
+        writeln!(writer, "  {indent}{dim}{prefix}{first}{reset}")?;
     }
     for rest in lines {
-        writeln!(writer, "    {dim}{rest}{reset}")?;
+        writeln!(writer, "    {indent}{dim}{rest}{reset}")?;
     }
     Ok(())
 }
@@ -4054,6 +4345,10 @@ fn print_interactive_help<W: Write>(writer: &mut W, use_color: bool, width: usiz
         ("ctrl+p / ctrl+n", "recall command history"),
         ("[[page]] / #[tag]", "wikilink or multi-word tag autocomplete"),
         ("#p1..#p3 / next week", "task priorities & natural dates"),
+        ("space / ↵ in tasks", "complete or reopen the selected task"),
+        ("tab / shift+tab in tasks", "raise or lower priority"),
+        ("shift+↑↓ in tasks", "move the selected task"),
+        ("^r / ^e / ^t in tasks", "reschedule, edit, or show completed"),
         ("?<query>", "live incremental search (or Ctrl+R)"),
         ("ctrl+g", "edit draft or focused page in $EDITOR"),
     ] {
@@ -4070,8 +4365,21 @@ fn print_interactive_help<W: Write>(writer: &mut W, use_color: bool, width: usiz
     }
 
     let more_parts = [
-        "/connect", "/zoom", "/promote", "/defer", "/template", "/alias", "/back", "/recent",
-        "/rm", "/redo", "/home", "/get", "/go <n>", "/note", "/reindex", "/recover",
+        "/connect",
+        "/zoom",
+        "/promote",
+        "/defer",
+        "/template",
+        "/alias",
+        "/recent",
+        "/rm",
+        "/redo",
+        "/home",
+        "/get",
+        "/go <n>",
+        "/note",
+        "/reindex",
+        "/recover",
     ];
     let mut line_buf = String::from("  more: ");
     for (idx, part) in more_parts.iter().enumerate() {
@@ -4100,6 +4408,7 @@ fn focus_and_render_day<W: Write>(
     today: NaiveDate,
     use_color: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    state.refresh_today_label();
     state.current_node_title = None;
     state.last_unlinked.clear();
     let view = eng.open_day(date)?;
@@ -4177,10 +4486,11 @@ fn render_day_view<W: Write>(
             view.scheduled.len()
         )?;
         for hit in view.scheduled.iter().take(entry_limit) {
+            let clean_line = hide_checkbox_ref(&hit.line_text);
             writeln!(
                 writer,
                 "  \u{2022} {dim}{}{reset}  {}  {dim}#{}{reset}",
-                hit.source_label, hit.line_text, hit.source_docid
+                hit.source_label, clean_line, hit.source_docid
             )?;
         }
         if max_items.is_some_and(|lim| view.scheduled.len() > lim) {
@@ -4322,7 +4632,9 @@ mod tests {
                 body: "updated".into()
             }
         );
-        assert!(matches!(ReplCommand::parse("/search"), ReplCommand::Usage(_)));
+        assert_eq!(ReplCommand::parse("/search"), ReplCommand::SearchInteractive);
+        assert_eq!(ReplCommand::parse("/clear"), ReplCommand::Clear);
+        assert_eq!(ReplCommand::parse("/unzoom"), ReplCommand::Unzoom);
         assert_eq!(
             ReplCommand::parse("/bogus"),
             ReplCommand::Unknown("/bogus".into())
@@ -4387,7 +4699,14 @@ mod tests {
         let mut out = Vec::new();
         echo_captured_block(&mut out, "9e5e4e", "  - Adding more items", None, false).unwrap();
         let rendered = String::from_utf8(out).unwrap();
-        assert_eq!(rendered, "  \u{2022} Adding more items  #9e5e4e\n");
+        assert_eq!(rendered, "    \u{2022} Adding more items  #9e5e4e\n");
+
+        let mut meet_out = Vec::new();
+        echo_submitted_command(&mut meet_out, "Nested meeting point", Some(1), false).unwrap();
+        assert_eq!(
+            String::from_utf8(meet_out).unwrap(),
+            "    \u{1f4dd} \u{203a} Nested meeting point\n"
+        );
 
         let mut out_indexed = Vec::new();
         echo_captured_block(

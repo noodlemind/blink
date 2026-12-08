@@ -507,12 +507,16 @@ pub fn suggest_date_for_query(query: &str, today: NaiveDate) -> Option<(String, 
 }
 
 /// Detect the rightmost Todoist-style natural-language date phrase on line 1 of a task.
+/// When an ISO date link (`[[YYYY-MM-DD]]`) is already present, only tokens after the last
+/// ISO date link are scanned so typing a new trailing date (e.g. `tomorrow`) reschedules it.
 pub fn detect_task_date(line: &str, today: NaiveDate) -> Option<DetectedDate> {
-    if line.is_empty() || contains_iso_date_link(line) {
+    if line.is_empty() {
         return None;
     }
 
-    let prefix_end = task_body_start(line);
+    let prefix_end = last_iso_date_link_end(line)
+        .map(|end| end.max(task_body_start(line)))
+        .unwrap_or_else(|| task_body_start(line));
     let tokens = collect_visible_tokens(line, prefix_end);
     if tokens.is_empty() {
         return None;
@@ -556,17 +560,14 @@ pub fn detect_task_date(line: &str, today: NaiveDate) -> Option<DetectedDate> {
 }
 
 /// Replace the detected Todoist-style date phrase on line 1 with `[[YYYY-MM-DD]]`
+/// (or reschedule an existing `[[YYYY-MM-DD]]` link when a trailing phrase is present),
 /// while preserving any subsequent lines intact.
 pub fn apply_detected_task_date(text: &str, today: NaiveDate) -> String {
     let mut parts = text.splitn(2, '\n');
     let first = parts.next().unwrap_or("");
     let rest = parts.next();
     let updated_first = if let Some(d) = detect_task_date(first, today) {
-        let mut out = String::with_capacity(first.len() + 12);
-        out.push_str(&first[..d.start]);
-        out.push_str(&format!("[[{}]]", d.iso));
-        out.push_str(&first[d.end..]);
-        out
+        apply_reschedule_span(first, &d)
     } else {
         first.to_string()
     };
@@ -576,21 +577,51 @@ pub fn apply_detected_task_date(text: &str, today: NaiveDate) -> String {
     }
 }
 
-fn contains_iso_date_link(line: &str) -> bool {
-    let mut rest = line;
-    while let Some(open) = rest.find("[[") {
-        let after = &rest[open + 2..];
-        let Some(close) = after.find("]]") else {
+/// Apply a previously detected task date span onto line 1, updating an existing `[[YYYY-MM-DD]]`
+/// link in place if `d` appeared after it.
+pub fn apply_reschedule_span(line: &str, d: &DetectedDate) -> String {
+    if d.end > line.len() {
+        return line.to_string();
+    }
+    if last_iso_date_link_end(line).is_some_and(|end| end <= d.start) {
+        let before = line[..d.start].trim_end();
+        let after = line[d.end..].trim_start();
+        let without_phrase = if after.is_empty() {
+            before.to_string()
+        } else if before.is_empty() {
+            after.to_string()
+        } else if after.starts_with(['.', ',', ':', ';', '!', '?', ')', ']']) {
+            format!("{before}{after}")
+        } else {
+            format!("{before} {after}")
+        };
+        replace_or_append_iso_date(&without_phrase, d.date)
+    } else {
+        let mut out = String::with_capacity(line.len() + 12);
+        out.push_str(&line[..d.start]);
+        out.push_str(&format!("[[{}]]", d.iso));
+        out.push_str(&line[d.end..]);
+        out
+    }
+}
+
+fn last_iso_date_link_end(line: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    let mut last_end = None;
+    while let Some(rel_open) = line[offset..].find("[[") {
+        let after_start = offset + rel_open + 2;
+        let Some(rel_close) = line[after_start..].find("]]") else {
             break;
         };
-        let inside = &after[..close];
+        let close = after_start + rel_close;
+        let inside = &line[after_start..close];
         let target = inside.split('|').next().unwrap_or("").trim();
         if NaiveDate::parse_from_str(target, "%Y-%m-%d").is_ok() {
-            return true;
+            last_end = Some(close + 2);
         }
-        rest = &after[close + 2..];
+        offset = close + 2;
     }
-    false
+    last_end
 }
 
 fn task_body_start(line: &str) -> usize {
@@ -816,7 +847,7 @@ pub fn apply_detected_task_recurrence(text: &str, today: NaiveDate) -> String {
     let mut parts = text.splitn(2, '\n');
     let first = parts.next().unwrap_or("");
     let rest = parts.next();
-    let updated_first = if !contains_iso_date_link(first) {
+    let updated_first = if last_iso_date_link_end(first).is_none() {
         if let Some(rec) = detect_recurrence(first, today) {
             format!(
                 "{} [[{}]]",
@@ -1156,6 +1187,16 @@ mod tests {
         assert!(detect_task_date("[] Check tomorrow's roadmap", today).is_none());
         assert!(detect_task_date("[] Review `tomorrow` literal", today).is_none());
         assert!(detect_task_date("[] Already scheduled [[2026-12-10]]", today).is_none());
+        assert!(detect_task_date("[] Prepare Monday standup [[2026-12-10]]", today).is_none());
+
+        assert_eq!(
+            apply_detected_task_date("[] What happens with [[2026-12-03]] #p2 tomorrow", today),
+            "[] What happens with [[2026-12-05]] #p2"
+        );
+        assert_eq!(
+            apply_detected_task_date("[] Task [[2026-12-03]] next monday #p1", today),
+            "[] Task [[2026-12-07]] #p1"
+        );
     }
 
     #[test]

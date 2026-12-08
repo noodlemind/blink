@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -75,7 +76,7 @@ pub fn parse_checkbox_line(line: &str) -> Option<(bool, String)> {
     parse_checkbox_line_with_ref(line).map(|(done, text, _)| (done, text))
 }
 
-fn parse_checkbox_line_with_ref(line: &str) -> Option<(bool, String, Option<String>)> {
+pub(crate) fn parse_checkbox_line_with_ref(line: &str) -> Option<(bool, String, Option<String>)> {
     let after_bullet = strip_bullet(line.trim())?.trim_start();
 
     if let Some(label) = after_bullet.strip_prefix("[ ]") {
@@ -152,7 +153,15 @@ pub fn hide_checkbox_ref(line: &str) -> String {
     let first = parts.next().unwrap_or("");
     let rest = parts.next();
     let trimmed_first = first.trim_end();
-    let cleaned_first = if let Some((_, _, Some(ref_id))) = parse_checkbox_line_with_ref(trimmed_first) {
+    let parsed = parse_checkbox_line_with_ref(trimmed_first).or_else(|| {
+        let stripped = trimmed_first.trim_start();
+        (stripped.starts_with("[ ]")
+            || stripped.starts_with("[x]")
+            || stripped.starts_with("[X]"))
+        .then(|| parse_checkbox_line_with_ref(&format!("- {stripped}")))
+        .flatten()
+    });
+    let cleaned_first = if let Some((_, _, Some(ref_id))) = parsed {
         let suffix = format!(" {PERSISTED_REF_PREFIX}{ref_id}");
         trimmed_first
             .strip_suffix(&suffix)
@@ -311,6 +320,189 @@ pub fn flip_checkbox_line(line: &str) -> Option<String> {
     Some(flipped)
 }
 
+/// Strip a trailing `/todo` marker (e.g. `Follow up with Sarah /todo`) and format the line as `[ ] ...`.
+pub fn convert_trailing_todo(text: &str) -> Option<String> {
+    let normalized = text.replace("\r\n", "\n");
+    if normalized.trim_start().starts_with("//") {
+        return None;
+    }
+    let trimmed_end = normalized.trim_end();
+    let suffix_start = trimmed_end.len().checked_sub(5)?;
+    let suffix = trimmed_end.get(suffix_start..)?;
+    if suffix_start == 0 || !suffix.eq_ignore_ascii_case("/todo") {
+        return None;
+    }
+    let before = &trimmed_end[..suffix_start];
+    if !before.chars().last().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let body = before.trim_end();
+    if body.trim().is_empty() {
+        return None;
+    }
+    let (first, rest) = match body.split_once('\n') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (body, None),
+    };
+    let trimmed_first = first.trim_start();
+    let after_bullet = strip_bullet(trimmed_first).map_or(trimmed_first, str::trim_start);
+    let already_checkbox = ["[ ]", "[]", "[x]", "[X]"].iter().any(|prefix| {
+        after_bullet
+            .strip_prefix(prefix)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+    });
+    if already_checkbox {
+        return Some(body.to_string());
+    }
+    if after_bullet.is_empty() && rest.is_none() {
+        return None;
+    }
+    Some(match rest {
+        Some(tail) => format!("[ ] {after_bullet}\n{tail}"),
+        None => format!("[ ] {after_bullet}"),
+    })
+}
+
+pub fn has_trailing_todo(text: &str) -> bool {
+    convert_trailing_todo(text).is_some()
+}
+
+/// The first standalone priority tag wins.
+pub fn parse_checkbox_priority(text: &str) -> Option<u8> {
+    priority_tags(text).next().map(|(_, priority)| priority)
+}
+
+pub(crate) fn without_checkbox_priority(text: &str) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut start = 0;
+    for (index, _) in priority_tags(text) {
+        let before = &text[start..index];
+        let after = &text[index + 3..];
+        let tail = after.trim_start();
+        clean.push_str(before.trim_end());
+        if !clean.is_empty()
+            && !clean.ends_with(char::is_whitespace)
+            && !tail.is_empty()
+            && !tail.starts_with(['.', ',', ':', ';', '!', '?', ')', ']'])
+            && (before.ends_with(char::is_whitespace) || after.len() != tail.len())
+        {
+            clean.push(' ');
+        }
+        start = text.len() - tail.len();
+    }
+    clean.push_str(&text[start..]);
+    clean.truncate(clean.trim_end().len());
+    clean
+}
+
+fn priority_tags(text: &str) -> impl Iterator<Item = (usize, u8)> + '_ {
+    text.match_indices('#').filter_map(|(index, _)| {
+        let [b'#', b'p' | b'P', digit @ b'1'..=b'3'] = text.as_bytes().get(index..index + 3)? else {
+            return None;
+        };
+        let left = text[..index].chars().next_back();
+        let right = text[index + 3..].chars().next();
+        let begins_tag = left.is_none_or(|ch| ch.is_whitespace() || "(,;:".contains(ch));
+        let ends_tag = right.is_none_or(|ch| ch.is_whitespace() || ").,;:!?".contains(ch));
+        (begins_tag && ends_tag).then_some((index, digit - b'0'))
+    })
+}
+
+fn checkbox_marker_offset(line: &str) -> Option<usize> {
+    let after_bullet = strip_bullet(line.trim_start())?.trim_start();
+    ["[ ]", "[x]", "[X]"]
+        .into_iter()
+        .any(|marker| after_bullet.starts_with(marker))
+        .then_some(line.len() - after_bullet.len())
+}
+
+pub fn set_checkbox_priority_line(line: &str, priority: Option<u8>) -> Option<String> {
+    if priority.is_some_and(|p| !(1..=3).contains(&p)) {
+        return None;
+    }
+    let (first, tail) = line.split_once('\n').unwrap_or((line, ""));
+    let (_, text, ref_id) = parse_checkbox_line_with_ref(first)?;
+    let prefix_len = checkbox_marker_offset(first)? + 3;
+    let mut updated = first[..prefix_len].to_string();
+    let text = without_checkbox_priority(&text);
+    if !text.is_empty() {
+        updated.push(' ');
+        updated.push_str(&text);
+    }
+    if let Some(p) = priority {
+        updated.push_str(&format!(" #p{p}"));
+    }
+    if let Some(ref_id) = ref_id {
+        updated.push_str(" ^");
+        updated.push_str(&ref_id);
+    }
+    if line.contains('\n') {
+        updated.push('\n');
+        updated.push_str(tail);
+    }
+    Some(updated)
+}
+
+pub fn unflip_checkbox_line(line: &str) -> Option<String> {
+    let start = checkbox_marker_offset(line)?;
+    if &line[start..start + 3] == "[ ]" {
+        return None;
+    }
+    let mut updated = line.to_string();
+    updated.replace_range(start..start + 3, "[ ]");
+    Some(updated)
+}
+
+pub fn toggle_checkbox_line(line: &str) -> Option<(bool, String)> {
+    let (done, _, _) = parse_checkbox_line_with_ref(line.lines().next()?)?;
+    if done {
+        unflip_checkbox_line(line).map(|line| (false, line))
+    } else {
+        flip_checkbox_line(line).map(|line| (true, line))
+    }
+}
+
+pub(crate) fn sort_tasks<T>(tasks: &mut [T], order: &[String], item: impl Fn(&T) -> &CheckboxItem) {
+    let positions: HashMap<_, _> = order
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(index, id)| (id.as_str(), index))
+        .collect();
+    tasks.sort_by_cached_key(|task| {
+        let task = item(task);
+        (
+            task.priority.unwrap_or(4),
+            positions
+                .get(task.ref_id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX),
+            Reverse(file_date(&task.path)),
+            task.line,
+        )
+    });
+}
+
+pub fn list_open_fast(
+    reader: &dyn ReadPort,
+    opts: CheckboxListOptions,
+) -> Result<Vec<CheckboxItem>, CoreError> {
+    list_tasks_fast(reader, opts, false)
+}
+
+pub(crate) fn list_tasks_fast(
+    reader: &dyn ReadPort,
+    opts: CheckboxListOptions,
+    include_done: bool,
+) -> Result<Vec<CheckboxItem>, CoreError> {
+    let (mut items, _) = scan_checkboxes(reader, opts.days, include_done, true)?;
+    if opts.limit != u32::MAX {
+        sort_chronologically(&mut items);
+        items.truncate(opts.limit as usize);
+    }
+    Ok(items)
+}
+
 /// List open checkboxes composed purely from [`ReadPort`] and [`MutatePort`].
 ///
 /// Returns `(items, migrated_paths)` so callers can optionally refresh derived indices.
@@ -363,18 +555,91 @@ where
     // Completion/reschedule scans every file regardless of age, so an item that is too old
     // to show in the default `todo` list can still be acted upon.
     let open = scan_open_checkboxes(reader, u32::MAX, u32::MAX)?;
-    let item = resolve_item(&open, ref_or_text)?.clone();
+    let item = match resolve_item(&open, ref_or_text) {
+        Ok(item) => item.clone(),
+        Err(CompleteError::NotFound) => resolve_by_entry_docid(reader, &open, ref_or_text)?,
+        Err(err) => return Err(err),
+    };
 
-    let line_res = reader.read(&ReadRequest::line_range(&item.path, item.line, item.line, 0))?;
+    replace_checkbox(reader, mutator, item, migrated, transform)
+}
+
+fn resolve_by_entry_docid(
+    reader: &dyn ReadPort,
+    open: &[CheckboxItem],
+    ref_or_text: &str,
+) -> Result<CheckboxItem, CompleteError> {
+    let Some(hex) = ref_or_text
+        .trim()
+        .strip_prefix('#')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(CompleteError::NotFound);
+    };
+    let entry = reader
+        .read(&ReadRequest::docid(hex, 0))
+        .map_err(|_| CompleteError::NotFound)?;
+    let matches: Vec<&CheckboxItem> = open
+        .iter()
+        .filter(|item| {
+            item.path == entry.path && item.line >= entry.line_start && item.line <= entry.line_end
+        })
+        .collect();
+    pick_single_match(matches).cloned()
+}
+
+pub(crate) fn mutate_checkbox_by_ref(
+    reader: &dyn ReadPort,
+    mutator: &dyn MutatePort,
+    ref_id: &str,
+    transform: impl FnOnce(&str) -> Option<String>,
+) -> Result<(CheckboxItem, String, String, Vec<PathBuf>), CompleteError> {
+    let key = ref_id.trim().trim_start_matches('#').to_ascii_lowercase();
+    let (items, has_duplicates) = scan_checkboxes(reader, u32::MAX, true, true)?;
+    let item = pick_single_match(items.iter().filter(|item| item.ref_id == key).collect())?.clone();
+    let (migrated, new_ref) = if has_duplicates {
+        migrate_refs(reader, mutator, Some(&item))?
+    } else {
+        (Vec::new(), None)
+    };
+    let item = CheckboxItem {
+        ref_id: new_ref.unwrap_or(item.ref_id),
+        ..item
+    };
+    replace_checkbox(reader, mutator, item, migrated, transform)
+}
+
+fn replace_checkbox(
+    reader: &dyn ReadPort,
+    mutator: &dyn MutatePort,
+    mut item: CheckboxItem,
+    migrated: Vec<PathBuf>,
+    transform: impl FnOnce(&str) -> Option<String>,
+) -> Result<(CheckboxItem, String, String, Vec<PathBuf>), CompleteError> {
+    let line_res = reader.read(&ReadRequest::line_range(
+        &item.path, item.line, item.line, 0,
+    ))?;
     let old_line = line_res.body;
+    let (done, text, persisted_ref) =
+        parse_checkbox_line_with_ref(&old_line).ok_or(CompleteError::NotFound)?;
+    let actual_ref = persisted_ref
+        .map(|id| id.to_ascii_lowercase())
+        .unwrap_or_else(|| compute_ref_id(&item.path, item.line));
+    if done != item.done || text != item.text || actual_ref != item.ref_id {
+        return Err(CoreError::Conflict("task changed since it was listed".into()).into());
+    }
+    item.ref_id = actual_ref;
     let new_line = transform(&old_line).ok_or(CompleteError::NotFound)?;
 
-    mutator.mutate(&Mutation::ReplaceLine {
-        path: item.path.clone(),
-        line: item.line,
-        expected: old_line.clone(),
-        replacement: new_line.clone(),
-    })?;
+    if old_line != new_line {
+        mutator.mutate(&Mutation::ReplaceLine {
+            path: item.path.clone(),
+            line: item.line,
+            expected: old_line.clone(),
+            replacement: new_line.clone(),
+        })?;
+    }
 
     Ok((item, old_line, new_line, migrated))
 }
@@ -405,13 +670,25 @@ fn scan_open_checkboxes(
     days: u32,
     limit: u32,
 ) -> Result<Vec<CheckboxItem>, CoreError> {
+    let (mut items, _) = scan_checkboxes(reader, days, false, false)?;
+    sort_chronologically(&mut items);
+    items.truncate(limit as usize);
+    Ok(items)
+}
+
+fn scan_checkboxes(
+    reader: &dyn ReadPort,
+    days: u32,
+    include_done: bool,
+    readonly_refs: bool,
+) -> Result<(Vec<CheckboxItem>, bool), CoreError> {
     let today = chrono::Local::now().date_naive();
     let cutoff = if days == u32::MAX {
         None
     } else {
         today.checked_sub_signed(chrono::Duration::days(days as i64))
     };
-    let files: Vec<PathBuf> = reader
+    let mut files: Vec<PathBuf> = reader
         .list_files(None)?
         .into_iter()
         .filter(|path| match file_date(path) {
@@ -420,43 +697,69 @@ fn scan_open_checkboxes(
         })
         .collect();
     let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    let mut has_duplicates = false;
+    if readonly_refs {
+        // Match the canonical location chosen by duplicate-ref migration.
+        files.sort();
+    }
 
     for file in files {
         let content = reader.read(&ReadRequest::file(&file))?.body;
         for (i, line) in content.lines().enumerate() {
-            if let Some((false, text, persisted_ref)) = parse_checkbox_line_with_ref(line) {
+            if let Some((done, text, persisted_ref)) = parse_checkbox_line_with_ref(line) {
+                let persisted_ref = persisted_ref
+                    .map(|id| id.to_ascii_lowercase())
+                    .filter(|id| {
+                        let unique = !readonly_refs || seen.insert(id.clone());
+                        has_duplicates |= !unique;
+                        unique
+                    });
+                if done && !include_done {
+                    continue;
+                }
                 let line_num = (i + 1) as u32;
                 items.push(CheckboxItem {
+                    done,
+                    priority: parse_checkbox_priority(&text),
                     text,
                     path: file.clone(),
                     line: line_num,
-                    ref_id: persisted_ref
-                        .map(|ref_id| ref_id.to_ascii_lowercase())
-                        .unwrap_or_else(|| compute_ref_id(&file, line_num)),
+                    ref_id: persisted_ref.unwrap_or_else(|| compute_ref_id(&file, line_num)),
                 });
             }
         }
     }
 
+    Ok((items, has_duplicates))
+}
+
+fn sort_chronologically(items: &mut [CheckboxItem]) {
     items.sort_by(|a, b| {
         file_date(&b.path)
             .cmp(&file_date(&a.path))
             .then(a.line.cmp(&b.line))
     });
-
-    items.truncate(limit as usize);
-    Ok(items)
 }
 
 fn migrate_duplicate_refs(
     reader: &dyn ReadPort,
     mutator: &dyn MutatePort,
 ) -> Result<Vec<PathBuf>, CoreError> {
+    migrate_refs(reader, mutator, None).map(|(paths, _)| paths)
+}
+
+fn migrate_refs(
+    reader: &dyn ReadPort,
+    mutator: &dyn MutatePort,
+    selected: Option<&CheckboxItem>,
+) -> Result<(Vec<PathBuf>, Option<String>), CoreError> {
     let mut files = reader.list_files(None)?;
     files.sort();
 
     let mut seen = HashSet::new();
     let mut edits = Vec::new();
+    let mut selected_ref = None;
 
     for path in files {
         let content = reader.read(&ReadRequest::file(&path))?.body;
@@ -479,9 +782,15 @@ fn migrate_duplicate_refs(
                     break candidate;
                 }
             };
+            let line_num = (index + 1) as u32;
+            if selected.is_some_and(|item| {
+                item.ref_id.len() == 6 && item.path == path && item.line == line_num
+            }) {
+                selected_ref = extract_checkbox_ref(&replacement);
+            }
             edits.push(CheckboxRefEdit {
                 path: path.clone(),
-                line: (index + 1) as u32,
+                line: line_num,
                 expected: line.to_string(),
                 replacement,
             });
@@ -502,7 +811,7 @@ fn migrate_duplicate_refs(
         }
     }
 
-    Ok(changed_files)
+    Ok((changed_files, selected_ref))
 }
 
 fn pick_single_match(matches: Vec<&CheckboxItem>) -> Result<&CheckboxItem, CompleteError> {
@@ -954,4 +1263,129 @@ mod tests {
             "https://example.com #[Reading List]"
         );
     }
+
+    #[test]
+    fn complete_resolves_scheduled_task_by_entry_docid() {
+        let (sub, _guard) = temp_substrate();
+        let rec = sub
+            .capture(&CaptureRequest::raw(
+                "- [ ] scheduled follow up [[2026-12-08]] ^a1b2c3d4e5f60718",
+            ))
+            .unwrap();
+        // Completing by entry #docid works even when docid != checkbox ^ref.
+        assert_ne!(rec.docid, "a1b2c3");
+        let (done_item, _, _, _) = complete(&sub, &sub, &format!("#{}", rec.docid)).unwrap();
+        assert_eq!(done_item.ref_id, "a1b2c3d4e5f60718");
+        assert!(list_open(&sub, &sub, CheckboxListOptions::default())
+            .unwrap()
+            .0
+            .is_empty());
+    }
+
+    #[test]
+    fn convert_trailing_todo_handles_single_multiline_and_edge_cases() {
+        assert_eq!(
+            convert_trailing_todo("Follow up with Sarah /todo").as_deref(),
+            Some("[ ] Follow up with Sarah")
+        );
+        assert_eq!(
+            convert_trailing_todo("- Follow up with Sarah /TODO  ").as_deref(),
+            Some("[ ] Follow up with Sarah")
+        );
+        assert_eq!(
+            convert_trailing_todo("[ ] Already /todo").as_deref(),
+            Some("[ ] Already")
+        );
+        assert_eq!(
+            convert_trailing_todo("[x] Done /todo").as_deref(),
+            Some("[x] Done")
+        );
+        assert_eq!(
+            convert_trailing_todo("Line 1\nLine 2 /todo").as_deref(),
+            Some("[ ] Line 1\nLine 2")
+        );
+        assert_eq!(
+            convert_trailing_todo("Line 1\n/todo").as_deref(),
+            Some("[ ] Line 1")
+        );
+        assert_eq!(convert_trailing_todo("https://example.com/todo"), None);
+        assert_eq!(convert_trailing_todo("src/todo"), None);
+        assert_eq!(convert_trailing_todo("/todo"), None);
+        assert_eq!(convert_trailing_todo("//note /todo"), None);
+        assert!(has_trailing_todo("Follow up /todo"));
+        assert!(!has_trailing_todo("https://example.com/todo"));
+    }
+}
+#[test]
+fn priority_uses_the_first_standalone_tag() {
+    assert_eq!(parse_checkbox_priority("ship #p1"), Some(1));
+    assert_eq!(parse_checkbox_priority("ship #P2 #p1"), Some(2));
+    assert_eq!(parse_checkbox_priority("ship\t#p3"), Some(3));
+        assert_eq!(parse_checkbox_priority("ship #p1, then deploy"), Some(1));
+        assert_eq!(without_checkbox_priority("ship #p1, then deploy"), "ship, then deploy");
+        assert_eq!(without_checkbox_priority("review [[Project  Name]] #p2"), "review [[Project  Name]]");
+    assert_eq!(parse_checkbox_priority("#p10 #p1-foo foo#p1 #p0 #p4"), None);
+}
+
+#[test]
+fn checkbox_priority_and_toggle_preserve_markdown_details() {
+    let open = "  * [ ] ship [[2026-12-07]] #P3  #p2 ^ABCDEF0123456789";
+    let raised = "  * [ ] ship [[2026-12-07]] #p1 ^ABCDEF0123456789";
+    assert_eq!(
+        set_checkbox_priority_line(open, Some(1)).as_deref(),
+        Some(raised)
+    );
+    assert_eq!(
+        set_checkbox_priority_line(raised, None).as_deref(),
+        Some("  * [ ] ship [[2026-12-07]] ^ABCDEF0123456789")
+    );
+    assert_eq!(
+        set_checkbox_priority_line("- [x] ship\n  - child", Some(2)).as_deref(),
+        Some("- [x] ship #p2\n  - child")
+    );
+    assert_eq!(set_checkbox_priority_line(open, Some(4)), None);
+    assert_eq!(set_checkbox_priority_line("- ordinary", Some(1)), None);
+    let checked = "  * [x] ship [[2026-12-07]] #p1 ^ABCDEF0123456789";
+    let checked_upper = "  * [X] ship [[2026-12-07]] #p1 ^ABCDEF0123456789";
+    assert_eq!(toggle_checkbox_line(raised), Some((true, checked.into())));
+    assert_eq!(toggle_checkbox_line(checked), Some((false, raised.into())));
+    assert_eq!(unflip_checkbox_line(checked_upper).as_deref(), Some(raised));
+    assert_eq!(unflip_checkbox_line(raised), None);
+    assert_eq!(toggle_checkbox_line("not a task [ ]"), None);
+}
+
+#[test]
+fn priority_precedes_manual_order_then_date_and_line() {
+    let task = |ref_id: &str, priority, date, line| CheckboxItem {
+        ref_id: ref_id.into(),
+        text: ref_id.into(),
+        done: false,
+        priority,
+        path: PathBuf::from(date),
+        line,
+    };
+    let mut tasks = [
+        task("unprioritized", None, "2026-12-07.md", 1),
+        task("late line", Some(1), "2026-12-07.md", 14),
+        task("older", Some(1), "2026-11-03.md", 4),
+        task("first line", Some(1), "2026-12-07.md", 5),
+        task("manual", Some(1), "2025-02-01.md", 1),
+        task("second tier", Some(2), "2026-12-07.md", 2),
+    ];
+    sort_tasks(
+        &mut tasks,
+        &["unprioritized".into(), "manual".into()],
+        |task| task,
+    );
+    assert_eq!(
+        tasks.each_ref().map(|task| task.ref_id.as_str()),
+        [
+            "manual",
+            "first line",
+            "late line",
+            "older",
+            "second tier",
+            "unprioritized"
+        ]
+    );
 }

@@ -3,8 +3,8 @@
 pub mod types;
 
 use std::collections::HashSet;
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use blink_core::markdown::{
     file_date, normalize_node_key, parse_entries, parse_frontmatter, strip_bullet_prefix,
@@ -38,6 +38,7 @@ pub struct CheckboxMutationReceipt {
     pub old_line: String,
     pub new_line: String,
     pub spawned_next: Option<(NoteRef, chrono::NaiveDate)>,
+    pub(crate) migrated_refs: bool,
 }
 
 /// Blink application facade coordinating the core Markdown substrate,
@@ -554,6 +555,102 @@ impl Blink {
         Ok(items)
     }
 
+    pub fn load_task_order(&self) -> Vec<String> {
+        fs::read(self.paths.state().join("task_order.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_task_order(&self, ordered_refs: &[String]) -> io::Result<()> {
+        let state = self.paths.state();
+        fs::create_dir_all(&state)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&state)?;
+        serde_json::to_writer(&mut temp, ordered_refs)?;
+        temp.as_file().sync_all()?;
+        temp.persist(state.join("task_order.json"))?;
+        Ok(())
+    }
+
+    pub fn list_all_open_checkboxes(&self) -> io::Result<Vec<CheckboxItem>> {
+        self.list_scope_checkboxes(false, &self.load_task_order())
+    }
+
+    pub(crate) fn list_scope_checkboxes(
+        &self,
+        include_done: bool,
+        order: &[String],
+    ) -> io::Result<Vec<CheckboxItem>> {
+        let opts = CheckboxListOptions {
+            days: u32::MAX,
+            limit: u32::MAX,
+        };
+        let mut items = if include_done {
+            checkbox::list_tasks_fast(&self.substrate, opts, true)
+        } else {
+            checkbox::list_open_fast(&self.substrate, opts)
+        }
+        .map_err(core_to_io_error)?;
+        checkbox::sort_tasks(&mut items, order, |item| item);
+        Ok(items)
+    }
+
+    pub fn toggle_checkbox_by_ref(
+        &self,
+        ref_id: &str,
+    ) -> Result<(bool, CheckboxMutationReceipt), CompleteError> {
+        let receipt = self.change_checkbox_by_ref(ref_id, |line| {
+            checkbox::toggle_checkbox_line(line).map(|(_, line)| line)
+        })?;
+        let done = !receipt.item.done;
+        let spawned_next = done
+            .then(|| self.spawn_next_checkbox(&receipt.item))
+            .flatten();
+        if let Some((note, _)) = &spawned_next {
+            self.refresh_paths(std::slice::from_ref(&note.filepath));
+        }
+        Ok((
+            done,
+            CheckboxMutationReceipt {
+                spawned_next,
+                ..receipt
+            },
+        ))
+    }
+
+    pub fn set_checkbox_priority_by_ref(
+        &self,
+        ref_id: &str,
+        priority: Option<u8>,
+    ) -> Result<CheckboxMutationReceipt, CompleteError> {
+        if priority.is_some_and(|p| !(1..=3).contains(&p)) {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "priority must be 1, 2, or 3").into(),
+            );
+        }
+        self.change_checkbox_by_ref(ref_id, |line| {
+            checkbox::set_checkbox_priority_line(line, priority)
+        })
+    }
+
+    fn change_checkbox_by_ref(
+        &self,
+        ref_id: &str,
+        transform: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<CheckboxMutationReceipt, CompleteError> {
+        let (item, old_line, new_line, migrated) =
+            checkbox::mutate_checkbox_by_ref(&self.substrate, &self.substrate, ref_id, transform)?;
+        self.refresh_paths(&migrated);
+        self.refresh_paths(std::slice::from_ref(&item.path));
+        Ok(CheckboxMutationReceipt {
+            item,
+            old_line,
+            new_line,
+            spawned_next: None,
+            migrated_refs: !migrated.is_empty(),
+        })
+    }
+
     pub fn complete_checkbox_receipt(
         &self,
         ref_or_text: &str,
@@ -563,28 +660,28 @@ impl Blink {
         self.refresh_paths(&migrated);
         self.refresh_paths(std::slice::from_ref(&item.path));
 
-        let today = chrono::Local::now().date_naive();
-        let spawned_next = if let Some(rec) = dates::detect_recurrence(&item.text, today) {
-            let base = dates::extract_first_iso_date(&item.text)
-                .or_else(|| file_date(&item.path))
-                .unwrap_or(today);
-            let next_date = dates::next_recurrence_date(&rec.rule, base, today);
-            let next_text = dates::replace_or_append_iso_date(&item.text, next_date);
-            let next_cb = create_checkbox_ref(&format!("- [ ] {next_text}"));
-            match self.capture_raw_for_date(next_date, &next_cb) {
-                Ok(note) => Some((note, next_date)),
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
-
+        let spawned_next = self.spawn_next_checkbox(&item);
         Ok(CheckboxMutationReceipt {
             item,
             old_line,
             new_line,
             spawned_next,
+            migrated_refs: !migrated.is_empty(),
         })
+    }
+
+    fn spawn_next_checkbox(&self, item: &CheckboxItem) -> Option<(NoteRef, chrono::NaiveDate)> {
+        let today = chrono::Local::now().date_naive();
+        let rec = dates::detect_recurrence(&item.text, today)?;
+        let base = dates::extract_first_iso_date(&item.text)
+            .or_else(|| file_date(&item.path))
+            .unwrap_or(today);
+        let next_date = dates::next_recurrence_date(&rec.rule, base, today);
+        let next_text = dates::replace_or_append_iso_date(&item.text, next_date);
+        let next_cb = create_checkbox_ref(&format!("- [ ] {next_text}"));
+        self.capture_raw_for_date(next_date, &next_cb)
+            .ok()
+            .map(|note| (note, next_date))
     }
 
     pub fn complete_checkbox_item(&self, ref_or_text: &str) -> Result<CheckboxItem, CompleteError> {
@@ -610,11 +707,13 @@ impl Blink {
             old_line,
             new_line,
             spawned_next: None,
+            migrated_refs: !migrated.is_empty(),
         })
     }
 
     pub fn list_rollover_checkboxes(&self, today: chrono::NaiveDate) -> io::Result<Vec<CheckboxItem>> {
-        let open = self.list_open_checkboxes(CheckboxListOptions::default())?;
+        let open = checkbox::list_open_fast(&self.substrate, CheckboxListOptions::default())
+            .map_err(core_to_io_error)?;
         Ok(open
             .into_iter()
             .filter(|item| {
@@ -818,5 +917,109 @@ mod tests {
             .recall("facade", RecallOptions::default())
             .unwrap();
         assert!(!hits.is_empty());
+    }
+
+    #[test]
+    fn scoped_toggle_round_trips_exact_refs_and_spawns_only_on_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = Blink::with_home(dir.path().to_path_buf());
+        let note = eng
+            .capture_raw("- [ ] water herbs every week ^ab12345678901234")
+            .unwrap();
+        assert!(matches!(
+            eng.toggle_checkbox_by_ref("ab1234"),
+            Err(CompleteError::NotFound)
+        ));
+        let (done, completed) = eng.toggle_checkbox_by_ref("#AB12345678901234").unwrap();
+        assert!(done);
+        assert!(completed.new_line.contains("[x] water herbs"));
+        let (next, _) = completed.spawned_next.unwrap();
+        let next_before = fs::read_to_string(&next.filepath).unwrap();
+        let (done, reopened) = eng.toggle_checkbox_by_ref("ab12345678901234").unwrap();
+        assert!(!done);
+        assert!(reopened.item.done);
+        assert!(reopened.spawned_next.is_none());
+        assert!(fs::read_to_string(note.filepath)
+            .unwrap()
+            .contains("- [ ] water herbs"));
+        assert_eq!(fs::read_to_string(next.filepath).unwrap(), next_before);
+    }
+
+    #[test]
+    fn scoped_priority_and_order_round_trip_including_old_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = Blink::with_home(dir.path().to_path_buf());
+        let old = chrono::NaiveDate::from_ymd_opt(2001, 2, 3).unwrap();
+        let note = eng
+            .capture_raw_for_date(old, "- [ ] old task ^aaaaaaaaaaaaaaaa")
+            .unwrap();
+        eng.capture_raw("- [ ] new task ^bbbbbbbbbbbbbbbb").unwrap();
+        let ids = |eng: &Blink| {
+            eng.list_all_open_checkboxes()
+                .unwrap()
+                .into_iter()
+                .map(|item| item.ref_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&eng), ["bbbbbbbbbbbbbbbb", "aaaaaaaaaaaaaaaa"]);
+        eng.save_task_order(&["aaaaaaaaaaaaaaaa".into(), "bbbbbbbbbbbbbbbb".into()])
+            .unwrap();
+        assert_eq!(ids(&eng), ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"]);
+        let receipt = eng
+            .set_checkbox_priority_by_ref("#BBBBBBBBBBBBBBBB", Some(1))
+            .unwrap();
+        assert_eq!(receipt.old_line, "- [ ] new task ^bbbbbbbbbbbbbbbb");
+        assert_eq!(receipt.new_line, "- [ ] new task #p1 ^bbbbbbbbbbbbbbbb");
+        assert_eq!(ids(&eng), ["bbbbbbbbbbbbbbbb", "aaaaaaaaaaaaaaaa"]);
+        eng.toggle_checkbox_by_ref("aaaaaaaaaaaaaaaa").unwrap();
+        eng.set_checkbox_priority_by_ref("aaaaaaaaaaaaaaaa", Some(2))
+            .unwrap();
+        assert!(fs::read_to_string(note.filepath)
+            .unwrap()
+            .contains("[x] old task #p2"));
+    }
+
+    #[test]
+    fn scoped_listing_keeps_copied_refs_read_only_until_a_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = Blink::with_home(dir.path().to_path_buf());
+        let note = eng.capture_raw("- [ ] first ^aaaaaaaaaaaaaaaa").unwrap();
+        eng.capture_raw("- [ ] copied ^aaaaaaaaaaaaaaaa").unwrap();
+        let before = fs::read_to_string(&note.filepath).unwrap();
+
+        let listed = eng.list_all_open_checkboxes().unwrap();
+        assert_eq!(fs::read_to_string(&note.filepath).unwrap(), before);
+        assert_ne!(listed[0].ref_id, listed[1].ref_id);
+        let (done, changed) = eng.toggle_checkbox_by_ref(&listed[1].ref_id).unwrap();
+        assert!(done);
+        assert!(changed.migrated_refs);
+        let content = fs::read_to_string(note.filepath).unwrap();
+        assert!(content.contains("- [ ] first ^aaaaaaaaaaaaaaaa"));
+        assert!(content.contains(&format!("- [x] copied ^{}", changed.item.ref_id)));
+    }
+
+    #[test]
+    fn task_order_is_replaceable_and_disposable() {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = Blink::with_home(dir.path().to_path_buf());
+        assert!(eng.load_task_order().is_empty());
+        eng.save_task_order(&["first".into(), "second".into()])
+            .unwrap();
+        assert_eq!(eng.load_task_order(), ["first", "second"]);
+        eng.save_task_order(&["second".into()]).unwrap();
+        let path = eng.paths().state().join("task_order.json");
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"["second"]"#);
+        assert_eq!(
+            fs::read_dir(eng.paths().state())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().unwrap().is_file())
+                .count(),
+            1
+        );
+        fs::write(&path, "[broken").unwrap();
+        assert!(eng.load_task_order().is_empty());
+        eng.save_task_order(&["recovered".into()]).unwrap();
+        assert_eq!(eng.load_task_order(), ["recovered"]);
     }
 }
