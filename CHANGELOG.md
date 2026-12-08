@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/noodlemind/blink/compare/v0.7.0...v0.8.0) (2026-12-08)
+
+
+### Features
+
+* scoped modes (/tasks, /links, /notes), keyboard task triage, and meeting /todo UX ([#95](https://github.com/noodlemind/blink/issues/95)) ([1e46bae](https://github.com/noodlemind/blink/commit/1e46baef67b021dba728d6491a21acfed56f7fcc))
+
 ## [0.7.0](https://github.com/noodlemind/blink/compare/v0.6.0...v0.7.0) (2026-12-05)
 
 
