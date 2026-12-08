@@ -5,6 +5,7 @@ pub mod dates;
 pub mod fallback;
 pub mod graph;
 pub mod maintenance;
+pub mod meeting;
 pub mod paths;
 pub mod ripgrep;
 pub mod session;

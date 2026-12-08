@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use crate::adapters::checkbox;
 use crate::adapters::dates::{self, DetectedDate, DetectedRecurrence};
 use crate::adapters::graph::{NodeKind, NodeSummary};
+use crate::adapters::meeting::{self, MeetingSection, MeetingSuggestion, MeetingSuggestionKind};
 
 mod scope;
 pub use scope::{ScopeEditTarget, ScopeKind, ScopePanelState};
@@ -72,8 +73,8 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "/meet",
-        usage: "[title]",
-        description: "start meeting session",
+        usage: "[title] [date] [time]",
+        description: "open, prep, or start a meeting",
         takes_args: false,
     },
     SlashSpec {
@@ -122,15 +123,15 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
 
 pub const MEET_SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
-        name: "/end",
+        name: "/notes",
         usage: "",
-        description: "save meeting session",
+        description: "switch to Notes section",
         takes_args: false,
     },
     SlashSpec {
-        name: "/cancel",
+        name: "/prep",
         usage: "",
-        description: "discard meeting session",
+        description: "switch to Prep section",
         takes_args: false,
     },
     SlashSpec {
@@ -161,6 +162,18 @@ pub const MEET_SLASH_COMMANDS: &[SlashSpec] = &[
         name: "/clear",
         usage: "",
         description: "clear screen & scrollback",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/end",
+        usage: "",
+        description: "exit meeting",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/cancel",
+        usage: "",
+        description: "discard newly created meeting",
         takes_args: false,
     },
     SlashSpec {
@@ -199,6 +212,9 @@ pub enum ComposerMode {
     },
     Meeting {
         title: String,
+        section: MeetingSection,
+        date_label: String,
+        time_label: Option<String>,
         indent_level: usize,
     },
 }
@@ -298,6 +314,11 @@ pub enum ComposerOutcome {
     OutdentFocus,
     OpenSearchHit(SearchPopupItem),
     EditSearchHit(SearchPopupItem),
+    OpenMeeting {
+        path: PathBuf,
+        meeting_line: u32,
+        section: MeetingSection,
+    },
     ExitScope,
     ScopeToggleTask {
         ref_id: String,
@@ -341,6 +362,7 @@ pub struct ComposerState {
     pub notice: Option<String>,
     pub live_matches: Vec<SearchPopupItem>,
     pub done_items: Vec<TodoSuggestion>,
+    pub meet_items: Vec<MeetingSuggestion>,
     pub wiki_items: Vec<WikiSuggestion>,
     pub picker_kind: Option<LinkPickerKind>,
     pub task_date: Option<DetectedDate>,
@@ -368,6 +390,9 @@ pub trait ComposerCallbacks {
     fn suggest_open_todos(&mut self, _query: &str) -> Vec<TodoSuggestion> {
         Vec::new()
     }
+    fn meet_suggestions(&mut self, _query: &str) -> Vec<MeetingSuggestion> {
+        Vec::new()
+    }
 }
 
 impl ComposerState {
@@ -383,6 +408,7 @@ impl ComposerState {
             notice: None,
             live_matches: Vec::new(),
             done_items: Vec::new(),
+            meet_items: Vec::new(),
             wiki_items: Vec::new(),
             picker_kind: None,
             task_date: None,
@@ -410,6 +436,7 @@ impl ComposerState {
         self.selected_idx = 0;
         self.selected_match = None;
         self.done_items.clear();
+        self.meet_items.clear();
         self.task_date = None;
         self.task_recurrence = None;
         self.task_date_dismissed = false;
@@ -435,6 +462,7 @@ impl ComposerState {
         self.selected_idx = 0;
         self.selected_match = None;
         self.done_items.clear();
+        self.meet_items.clear();
         self.task_date = None;
         self.task_recurrence = None;
         self.task_date_dismissed = false;
@@ -524,8 +552,63 @@ impl ComposerState {
         self.task_date_dismissed = false;
         self.notice = None;
         self.esc_empty_armed = false;
+        self.meet_items.clear();
         self.done_items = items;
         true
+    }
+
+    /// Populate and open the live `/meet ` picker. Returns `false` if no meetings exist.
+    pub fn open_meet_picker(&mut self, items: Vec<MeetingSuggestion>) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        self.buffer = "/meet ".to_string();
+        self.cursor = self.buffer.len();
+        self.menu_dismissed = false;
+        self.selected_idx = 0;
+        self.selected_match = None;
+        self.live_matches.clear();
+        self.done_items.clear();
+        self.meet_items.clear();
+        self.wiki_items.clear();
+        self.picker_kind = None;
+        self.task_date = None;
+        self.task_recurrence = None;
+        self.task_date_dismissed = false;
+        self.notice = None;
+        self.esc_empty_armed = false;
+        self.meet_items = items;
+        true
+    }
+
+    pub fn active_meet_query(&self) -> Option<String> {
+        if self.menu_dismissed
+            || self.is_inline_editing()
+            || self.is_deferring()
+            || matches!(self.mode, ComposerMode::Meeting { .. })
+            || self.buffer.contains('\n')
+        {
+            return None;
+        }
+        if self.active_wikilink_query().is_some()
+            || self.active_tag_query().is_some()
+            || self.active_mention_query().is_some()
+        {
+            return None;
+        }
+        let arg = self.buffer.strip_prefix("/meet ")?;
+        let trimmed = arg.trim();
+        if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            let today = chrono::Local::now().date_naive();
+            let spec = meeting::parse_meeting_spec(trimmed, today);
+            if spec.date.is_some() || spec.time.is_some() || spec.force_prep {
+                return None;
+            }
+        }
+        Some(trimmed.to_string())
     }
 
     pub fn active_done_query(&self) -> Option<String> {
@@ -634,7 +717,8 @@ impl ComposerState {
                 || self.buffer.starts_with("/c ")
                 || self.buffer.starts_with("/todo ")
                 || self.buffer.starts_with("/tag ")
-                || self.buffer.starts_with("/connect ");
+                || self.buffer.starts_with("/connect ")
+                || self.buffer.starts_with("/meet ");
             if !allowed {
                 return None;
             }
@@ -663,7 +747,8 @@ impl ComposerState {
         {
             let allowed = self.buffer.starts_with("/capture ")
                 || self.buffer.starts_with("/c ")
-                || self.buffer.starts_with("/todo ");
+                || self.buffer.starts_with("/todo ")
+                || self.buffer.starts_with("/meet ");
             if !allowed {
                 return None;
             }
@@ -766,24 +851,30 @@ impl ComposerState {
 
         let explicit_search = self.is_explicit_search();
         let done_open = !explicit_search && !self.menu_dismissed && !self.done_items.is_empty();
+        let meet_open =
+            !explicit_search && !done_open && !self.menu_dismissed && !self.meet_items.is_empty();
         let picker_open = !explicit_search
             && !done_open
+            && !meet_open
             && !self.menu_dismissed
             && self.picker_kind.is_some()
             && !self.wiki_items.is_empty();
-        let slash_matches = if !explicit_search && !done_open && !picker_open {
+        let slash_matches = if !explicit_search && !done_open && !meet_open && !picker_open {
             self.filtered_commands()
         } else {
             Vec::new()
         };
         let slash_open = !slash_matches.is_empty();
         let matches_visible = !done_open
+            && !meet_open
             && !picker_open
             && !slash_open
             && !self.live_matches.is_empty()
             && !self.menu_dismissed;
 
-        if let Some(outcome) = self.apply_scope_key(&key, done_open || picker_open || slash_open) {
+        if let Some(outcome) =
+            self.apply_scope_key(&key, done_open || meet_open || picker_open || slash_open)
+        {
             return outcome;
         }
 
@@ -863,6 +954,8 @@ impl ComposerState {
             KeyEvent::CtrlP => {
                 if done_open {
                     cycle_selected_idx(&mut self.selected_idx, self.done_items.len(), true);
+                } else if meet_open {
+                    cycle_selected_idx(&mut self.selected_idx, self.meet_items.len(), true);
                 } else if picker_open {
                     cycle_selected_idx(&mut self.selected_idx, self.wiki_items.len(), true);
                 } else if slash_open {
@@ -876,6 +969,8 @@ impl ComposerState {
             KeyEvent::CtrlN => {
                 if done_open {
                     cycle_selected_idx(&mut self.selected_idx, self.done_items.len(), false);
+                } else if meet_open {
+                    cycle_selected_idx(&mut self.selected_idx, self.meet_items.len(), false);
                 } else if picker_open {
                     cycle_selected_idx(&mut self.selected_idx, self.wiki_items.len(), false);
                 } else if slash_open {
@@ -917,7 +1012,7 @@ impl ComposerState {
                     self.clear_buffer();
                     return ComposerOutcome::Continue;
                 }
-                if picker_open || slash_open || done_open || matches_visible {
+                if picker_open || slash_open || done_open || meet_open || matches_visible {
                     self.menu_dismissed = true;
                     self.selected_match = None;
                     return ComposerOutcome::Continue;
@@ -948,7 +1043,10 @@ impl ComposerState {
                     self.clear_scope_query(cb);
                     return ComposerOutcome::Continue;
                 }
-                if matches!(self.mode, ComposerMode::Zoom { .. }) {
+                if matches!(
+                    self.mode,
+                    ComposerMode::Zoom { .. } | ComposerMode::Meeting { .. }
+                ) {
                     return ComposerOutcome::OutdentFocus;
                 }
                 if self.esc_empty_armed {
@@ -967,6 +1065,15 @@ impl ComposerState {
                     self.buffer = format!("/done #{short}");
                     self.cursor = self.buffer.len();
                     self.done_items.clear();
+                    self.menu_dismissed = true;
+                    return ComposerOutcome::Continue;
+                }
+                if meet_open {
+                    let chosen =
+                        &self.meet_items[self.selected_idx.min(self.meet_items.len() - 1)];
+                    self.buffer = format!("/meet {} ", chosen.raw_title);
+                    self.cursor = self.buffer.len();
+                    self.meet_items.clear();
                     self.menu_dismissed = true;
                     return ComposerOutcome::Continue;
                 }
@@ -1010,6 +1117,10 @@ impl ComposerState {
                     cycle_selected_idx(&mut self.selected_idx, self.done_items.len(), true);
                     return ComposerOutcome::Continue;
                 }
+                if meet_open {
+                    cycle_selected_idx(&mut self.selected_idx, self.meet_items.len(), true);
+                    return ComposerOutcome::Continue;
+                }
                 if picker_open {
                     cycle_selected_idx(&mut self.selected_idx, self.wiki_items.len(), true);
                     return ComposerOutcome::Continue;
@@ -1034,6 +1145,10 @@ impl ComposerState {
             KeyEvent::Up => {
                 if done_open {
                     cycle_selected_idx(&mut self.selected_idx, self.done_items.len(), true);
+                    return ComposerOutcome::Continue;
+                }
+                if meet_open {
+                    cycle_selected_idx(&mut self.selected_idx, self.meet_items.len(), true);
                     return ComposerOutcome::Continue;
                 }
                 if picker_open {
@@ -1077,6 +1192,10 @@ impl ComposerState {
             KeyEvent::Down => {
                 if done_open {
                     cycle_selected_idx(&mut self.selected_idx, self.done_items.len(), false);
+                    return ComposerOutcome::Continue;
+                }
+                if meet_open {
+                    cycle_selected_idx(&mut self.selected_idx, self.meet_items.len(), false);
                     return ComposerOutcome::Continue;
                 }
                 if picker_open {
@@ -1163,6 +1282,27 @@ impl ComposerState {
                         self.done_items[self.selected_idx.min(self.done_items.len() - 1)].clone();
                     self.clear_buffer();
                     return ComposerOutcome::Submit(format!("/done #{}", chosen.ref_id));
+                }
+
+                if meet_open {
+                    let chosen =
+                        self.meet_items[self.selected_idx.min(self.meet_items.len() - 1)].clone();
+                    self.clear_buffer();
+                    return match chosen.kind {
+                        MeetingSuggestionKind::Existing {
+                            path,
+                            meeting_line,
+                            section,
+                            ..
+                        } => ComposerOutcome::OpenMeeting {
+                            path,
+                            meeting_line,
+                            section,
+                        },
+                        MeetingSuggestionKind::RecurringTitle { .. } => {
+                            ComposerOutcome::Submit(format!("/meet {}", chosen.raw_title))
+                        }
+                    };
                 }
 
                 if slash_open {
@@ -1442,6 +1582,7 @@ impl ComposerState {
             self.live_matches.clear();
             self.selected_match = None;
             self.done_items.clear();
+            self.meet_items.clear();
             self.wiki_items.clear();
             self.picker_kind = None;
             self.task_date = None;
@@ -1464,6 +1605,8 @@ impl ComposerState {
             } else {
                 Some(0)
             };
+            self.done_items.clear();
+            self.meet_items.clear();
             self.wiki_items.clear();
             self.picker_kind = None;
             return;
@@ -1472,6 +1615,7 @@ impl ComposerState {
         if let Some(query) = self.active_done_query() {
             self.live_matches.clear();
             self.selected_match = None;
+            self.meet_items.clear();
             self.wiki_items.clear();
             self.picker_kind = None;
             self.task_date = None;
@@ -1479,6 +1623,18 @@ impl ComposerState {
             return;
         }
         self.done_items.clear();
+
+        if let Some(query) = self.active_meet_query() {
+            self.live_matches.clear();
+            self.selected_match = None;
+            self.wiki_items.clear();
+            self.picker_kind = None;
+            self.task_date = None;
+            self.task_recurrence = None;
+            self.meet_items = cb.meet_suggestions(&query);
+            return;
+        }
+        self.meet_items.clear();
 
         if let Some((_, query)) = self.active_wikilink_query() {
             self.live_matches.clear();
@@ -1654,6 +1810,7 @@ impl ComposerState {
         self.history_pos = None;
         self.live_matches.clear();
         self.done_items.clear();
+        self.meet_items.clear();
         self.wiki_items.clear();
         self.picker_kind = None;
         self.task_date = None;
@@ -1924,14 +2081,21 @@ impl FrameRenderer {
         let is_force_capture = !explicit_search && trimmed.starts_with("++");
         let is_cmd = !explicit_search && trimmed.starts_with('/') && !trimmed.starts_with("//");
         let done_open = !explicit_search && !state.menu_dismissed && !state.done_items.is_empty();
+        let meet_open =
+            !explicit_search && !done_open && !state.menu_dismissed && !state.meet_items.is_empty();
         let picker_open = !explicit_search
             && !done_open
+            && !meet_open
             && !state.menu_dismissed
             && state.picker_kind.is_some()
             && !state.wiki_items.is_empty();
-        let slash_open =
-            !explicit_search && !done_open && !picker_open && !state.filtered_commands().is_empty();
+        let slash_open = !explicit_search
+            && !done_open
+            && !meet_open
+            && !picker_open
+            && !state.filtered_commands().is_empty();
         let matches_visible = !done_open
+            && !meet_open
             && !picker_open
             && !slash_open
             && !state.live_matches.is_empty()
@@ -1997,6 +2161,8 @@ impl FrameRenderer {
             format!("task \u{00b7} {}", d.short_label)
         } else if done_open {
             "done".to_string()
+        } else if meet_open {
+            "meet".to_string()
         } else if is_task {
             "task".to_string()
         } else if is_force_capture {
@@ -2020,7 +2186,7 @@ impl FrameRenderer {
             match &state.mode {
                 ComposerMode::Zoom { .. } => "zoom".to_string(),
                 ComposerMode::Node { .. } => "node".to_string(),
-                ComposerMode::Meeting { .. } => "meet".to_string(),
+                ComposerMode::Meeting { section, .. } => section.label().to_string(),
                 ComposerMode::Day { .. } => "day".to_string(),
                 ComposerMode::Today { .. } => String::new(),
                 ComposerMode::Scope { .. } => String::new(),
@@ -2179,6 +2345,11 @@ impl FrameRenderer {
                 "\u{2191}\u{2193} select \u{00b7} \u{21b5} complete \u{00b7} esc cancel".into(),
                 format!("{} open", state.done_items.len()),
             )
+        } else if meet_open {
+            (
+                "\u{21b5} open \u{00b7} tab reuse title \u{00b7} esc dismiss".into(),
+                format!("{} meetings", state.meet_items.len()),
+            )
         } else if picker_open {
             let hint = match state.picker_kind {
                 Some(LinkPickerKind::Tag) => "#tag".into(),
@@ -2276,10 +2447,26 @@ impl FrameRenderer {
                     format!("day \u{00b7} {label} ({iso_date})"),
                     "\u{2191} edit \u{00b7} /today".into(),
                 ),
-                ComposerMode::Meeting { title, .. } => (
-                    format!("meeting \u{00b7} {title}"),
-                    "/end save \u{00b7} tab nest \u{00b7} \u{2191} edit".into(),
-                ),
+                ComposerMode::Meeting {
+                    title,
+                    section,
+                    date_label,
+                    time_label,
+                    ..
+                } => {
+                    let when = match time_label {
+                        Some(t) => format!("{date_label} {t}"),
+                        None => date_label.clone(),
+                    };
+                    let right = match section {
+                        MeetingSection::Prep => "/notes live \u{00b7} tab nest \u{00b7} esc exit",
+                        MeetingSection::Notes => "/prep \u{00b7} tab nest \u{00b7} esc exit",
+                    };
+                    (
+                        format!("{} \u{00b7} {title} \u{00b7} {when}", section.label()),
+                        right.into(),
+                    )
+                }
                 ComposerMode::Scope { .. } => (String::new(), String::new()),
             }
         };
@@ -2319,6 +2506,27 @@ impl FrameRenderer {
                     format!("  [ ] {}", item.text)
                 } else {
                     format!("  [ ] {}   {}", item.text, item.date_label)
+                };
+                append_menu_row(&mut frame, &row_text, width, is_sel, dim, cyan, rev, reset);
+                total_rows += 1;
+            }
+        } else if meet_open {
+            let (selected, window_start, window_end) =
+                menu_window(state.meet_items.len(), state.selected_idx);
+            for (i, item) in state.meet_items[window_start..window_end]
+                .iter()
+                .enumerate()
+                .take(available_rows)
+            {
+                let is_sel = (window_start + i) == selected;
+                frame.push('\n');
+                let row_text = if item.meta.is_empty() {
+                    format!("  {}   {}", item.date_label, item.display_title)
+                } else {
+                    format!(
+                        "  {}   {}   ({})",
+                        item.date_label, item.display_title, item.meta
+                    )
                 };
                 append_menu_row(&mut frame, &row_text, width, is_sel, dim, cyan, rev, reset);
                 total_rows += 1;
@@ -2919,6 +3127,7 @@ mod tests {
         nodes: Vec<NodeSummary>,
         search_hits: Vec<SearchPopupItem>,
         todos: Vec<TodoSuggestion>,
+        meetings: Vec<MeetingSuggestion>,
     }
 
     impl Default for MockCb {
@@ -2954,6 +3163,7 @@ mod tests {
                         date_label: "2026-12-05".into(),
                     },
                 ],
+                meetings: Vec::new(),
             }
         }
     }
@@ -2989,6 +3199,21 @@ mod tests {
                 .filter(|t| {
                     let lower = t.text.to_ascii_lowercase();
                     words.iter().all(|w| lower.contains(w))
+                })
+                .cloned()
+                .collect()
+        }
+
+        fn meet_suggestions(&mut self, query: &str) -> Vec<MeetingSuggestion> {
+            let words: Vec<String> = meeting::normalize_meeting_key(query)
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            self.meetings
+                .iter()
+                .filter(|m| {
+                    let key = meeting::normalize_meeting_key(&m.raw_title);
+                    words.iter().all(|w| key.contains(w))
                 })
                 .cloned()
                 .collect()
@@ -3764,13 +3989,20 @@ mod tests {
             ComposerOutcome::OutdentFocus
         );
 
-        // Meeting mode empty Enter outdents when indented.
+        // Meeting mode empty Enter outdents when indented, and Esc exits meeting.
         state.set_mode(ComposerMode::Meeting {
             title: "Standup".into(),
+            section: MeetingSection::Notes,
+            date_label: "Dec 5".into(),
+            time_label: Some("10:00".into()),
             indent_level: 1,
         });
         assert_eq!(
             state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::OutdentFocus
+        );
+        assert_eq!(
+            state.apply_key(KeyEvent::Esc, &mut cb),
             ComposerOutcome::OutdentFocus
         );
 
@@ -3951,6 +4183,9 @@ mod tests {
         // Meeting mode matches /todo and expands bare `/todo` + Tab or Enter to `[ ] `.
         state.set_mode(ComposerMode::Meeting {
             title: "Standup".into(),
+            section: MeetingSection::Prep,
+            date_label: "Dec 8".into(),
+            time_label: None,
             indent_level: 0,
         });
         for ch in "/todo".chars() {
@@ -4022,6 +4257,104 @@ mod tests {
         assert_eq!(
             state.apply_key(KeyEvent::Enter, &mut cb),
             ComposerOutcome::CommitEdit(format!("[ ] Follow up with Sarah [[{tomorrow}]]"))
+        );
+    }
+
+    #[test]
+    fn meet_picker_supports_existing_recurring_tab_reuse_and_wikilinks() {
+        let tomorrow = chrono::Local::now().date_naive().succ_opt().unwrap();
+        let past = chrono::Local::now().date_naive() - chrono::Duration::days(7);
+        let mut cb = MockCb {
+            meetings: vec![
+                MeetingSuggestion {
+                    kind: MeetingSuggestionKind::Existing {
+                        path: "2026-12-09.md".into(),
+                        date: tomorrow,
+                        meeting_line: 3,
+                        section: MeetingSection::Prep,
+                    },
+                    raw_title: "[[Handler Component]] Product Requirements Discussion".into(),
+                    display_title: "[[Handler Component]] Product Requirements Discussion".into(),
+                    date_label: "Tomorrow · 10:00".into(),
+                    meta: "2 prep".into(),
+                },
+                MeetingSuggestion {
+                    kind: MeetingSuggestionKind::RecurringTitle { last_date: past },
+                    raw_title: "[[Standup]]".into(),
+                    display_title: "Standup".into(),
+                    date_label: "\u{21bb}".into(),
+                    meta: "last: Dec 1".into(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut state = ComposerState::new("Dec 8".into());
+        assert!(state.open_meet_picker(cb.meet_suggestions("")));
+        assert_eq!(state.meet_items.len(), 2);
+
+        // Down selects recurring item, Enter submits `/meet [[Standup]]`.
+        state.apply_key(KeyEvent::Down, &mut cb);
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit("/meet [[Standup]]".into())
+        );
+
+        // Typing `/meet hand` filters to existing and Enter returns OpenMeeting.
+        for ch in "/meet hand".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.meet_items.len(), 1);
+        let mut out_frame = Vec::new();
+        FrameRenderer::with_color(false)
+            .render(&mut out_frame, &state, 80)
+            .unwrap();
+        let frame_str = String::from_utf8(out_frame).unwrap();
+        assert!(frame_str.contains("Tomorrow · 10:00"));
+        assert!(frame_str.contains("Handler Component"));
+
+        // Tab fills `/meet <raw_title> ` and closes the picker so user can append `next wed 10:00`.
+        assert_eq!(
+            state.apply_key(KeyEvent::Tab, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert_eq!(
+            state.buffer,
+            "/meet [[Handler Component]] Product Requirements Discussion "
+        );
+        assert!(state.meet_items.is_empty());
+
+        // Appending `tomorrow 10:00` suppresses the meet picker and submits directly.
+        for ch in "tomorrow 10:00".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert!(state.active_meet_query().is_none());
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit(
+                "/meet [[Handler Component]] Product Requirements Discussion tomorrow 10:00".into()
+            )
+        );
+
+        // `/meet [[Thi` keeps wikilink picker priority over meet picker.
+        for ch in "/meet [[Thi".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.picker_kind, Some(LinkPickerKind::Wikilink));
+        assert!(state.meet_items.is_empty());
+        state.clear_buffer();
+
+        // Enter on first match opens existing meeting directly.
+        for ch in "/meet hand".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::OpenMeeting {
+                path: "2026-12-09.md".into(),
+                meeting_line: 3,
+                section: MeetingSection::Prep,
+            }
         );
     }
 }

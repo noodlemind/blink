@@ -1,0 +1,839 @@
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use blink_core::markdown::{file_date, parse_entries};
+use blink_core::{Entry as ParsedEntry, ReadPort, ReadRequest};
+use chrono::NaiveDate;
+
+use crate::adapters::checkbox::hide_checkbox_ref;
+use crate::adapters::dates;
+use crate::adapters::graph::BacklinkHit;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeetingSection {
+    Prep,
+    Notes,
+}
+
+impl MeetingSection {
+    pub fn as_heading(self) -> &'static str {
+        match self {
+            Self::Prep => "Prep",
+            Self::Notes => "Notes",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prep => "prep",
+            Self::Notes => "notes",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedMeetingSpec {
+    pub title: String,
+    pub formatted_title: String,
+    pub display_title: String,
+    pub match_key: String,
+    pub date: Option<NaiveDate>,
+    pub time: Option<String>,
+    pub force_prep: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHeader {
+    pub raw_title: String,
+    pub display_title: String,
+    pub match_key: String,
+    pub scheduled_time: Option<String>,
+    pub has_end_time: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeetingRecord {
+    pub path: PathBuf,
+    pub date: NaiveDate,
+    pub meeting_line: u32,
+    pub docid: String,
+    pub raw_title: String,
+    pub display_title: String,
+    pub match_key: String,
+    pub scheduled_time: Option<String>,
+    pub has_end_time: bool,
+    pub prep_line: Option<u32>,
+    pub notes_line: Option<u32>,
+    pub prep_items: Vec<String>,
+    pub notes_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MeetingSuggestionKind {
+    Existing {
+        path: PathBuf,
+        date: NaiveDate,
+        meeting_line: u32,
+        section: MeetingSection,
+    },
+    RecurringTitle {
+        last_date: NaiveDate,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeetingSuggestion {
+    pub kind: MeetingSuggestionKind,
+    pub raw_title: String,
+    pub display_title: String,
+    pub date_label: String,
+    pub meta: String,
+}
+
+pub fn normalize_meeting_key(raw: &str) -> String {
+    raw.replace("[[", "")
+        .replace("]]", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+pub fn unwrap_display_title(raw_title: &str) -> String {
+    let trimmed = raw_title.trim();
+    if let Some(inner) = trimmed.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+        if !inner.contains("[[") && !inner.contains("]]") && !inner.trim().is_empty() {
+            return inner.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn has_existing_reference(title: &str) -> bool {
+    if let (Some(open), Some(close)) = (title.find("[["), title.rfind("]]")) {
+        if close > open + 2 {
+            return true;
+        }
+    }
+    let bytes = title.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'#' && b != b'@' {
+            continue;
+        }
+        let prev_ok = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'(' | b'[');
+        let next_ok = bytes
+            .get(i + 1)
+            .is_some_and(|n| n.is_ascii_alphabetic() || *n == b'[');
+        if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Keep titles that already contain `[[links]]`, `#tags`, or `@mentions` verbatim;
+/// otherwise wrap the plain title in `[[...]]` so every recurring meeting shares one Roam node.
+pub fn format_meeting_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if has_existing_reference(trimmed) {
+        trimmed.to_string()
+    } else {
+        format!("[[{trimmed}]]")
+    }
+}
+
+pub fn format_meeting_header(formatted_title: &str, time: Option<&str>) -> String {
+    match time.filter(|t| !t.trim().is_empty()) {
+        Some(t) => format!("- \u{1f4dd} {formatted_title} ({t})"),
+        None => format!("- \u{1f4dd} {formatted_title}"),
+    }
+}
+
+fn parse_time_token(token: &str) -> Option<String> {
+    let lower = token.trim().to_ascii_lowercase();
+    let (core, am_pm) = if let Some(s) = lower.strip_suffix("am") {
+        (s, Some(false))
+    } else if let Some(s) = lower.strip_suffix("pm") {
+        (s, Some(true))
+    } else {
+        if !lower.contains(':') {
+            return None;
+        }
+        (lower.as_str(), None)
+    };
+
+    if core.is_empty() {
+        return None;
+    }
+
+    let (hour_str, min_str) = match core.split_once(':') {
+        Some((h, m)) => (h, m),
+        None => (core, "00"),
+    };
+    if hour_str.is_empty()
+        || !hour_str.bytes().all(|b| b.is_ascii_digit())
+        || min_str.len() != 2
+        || !min_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let mut hour: u32 = hour_str.parse().ok()?;
+    let min: u32 = min_str.parse().ok()?;
+    if min >= 60 {
+        return None;
+    }
+
+    match am_pm {
+        Some(is_pm) => {
+            if hour == 0 || hour > 12 {
+                return None;
+            }
+            if is_pm && hour < 12 {
+                hour += 12;
+            } else if !is_pm && hour == 12 {
+                hour = 0;
+            }
+        }
+        None => {
+            if hour >= 24 {
+                return None;
+            }
+        }
+    }
+
+    Some(format!("{hour:02}:{min:02}"))
+}
+
+fn strip_trailing_time(tokens: &[&str]) -> (usize, Option<String>) {
+    if tokens.len() < 2 {
+        return (0, None);
+    }
+    let Some(parsed) = parse_time_token(tokens[tokens.len() - 1]) else {
+        return (0, None);
+    };
+    if tokens.len() >= 3 && tokens[tokens.len() - 2].eq_ignore_ascii_case("at") {
+        (2, Some(parsed))
+    } else {
+        (1, Some(parsed))
+    }
+}
+
+fn strip_trailing_date(tokens: &[&str], today: NaiveDate) -> (usize, Option<NaiveDate>) {
+    for n in [3usize, 2, 1] {
+        if n >= tokens.len() {
+            continue;
+        }
+        let start = tokens.len() - n;
+        let candidate = tokens[start..].join(" ");
+        if let Some(date) = dates::parse_date_expr(&candidate, today) {
+            if start >= 2 && tokens[start - 1].eq_ignore_ascii_case("on") {
+                return (n + 1, Some(date));
+            }
+            return (n, Some(date));
+        }
+    }
+    (0, None)
+}
+
+pub fn parse_meeting_spec(raw: &str, today: NaiveDate) -> ParsedMeetingSpec {
+    let trimmed = raw.trim();
+    let (force_prep, after_prep) = if let Some(rest) = trimmed
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("prep "))
+        .map(|_| trimmed[5..].trim())
+        .filter(|r| !r.is_empty())
+    {
+        (true, rest)
+    } else {
+        (false, trimmed)
+    };
+
+    let tokens: Vec<&str> = after_prep.split_whitespace().collect();
+    let mut end = tokens.len();
+
+    let (t1_used, mut time) = strip_trailing_time(&tokens[..end]);
+    end -= t1_used;
+
+    let (d_used, date) = strip_trailing_date(&tokens[..end], today);
+    end -= d_used;
+
+    if date.is_some() && time.is_none() {
+        let (t2_used, t2) = strip_trailing_time(&tokens[..end]);
+        end -= t2_used;
+        time = t2;
+    }
+
+    let raw_title = if end == tokens.len() {
+        after_prep.to_string()
+    } else {
+        tokens[..end].join(" ")
+    };
+
+    let (title, final_date, final_time) = if raw_title.trim().is_empty() {
+        (after_prep.to_string(), None, None)
+    } else {
+        (raw_title, date, time)
+    };
+
+    let formatted_title = format_meeting_title(&title);
+    let display_title = unwrap_display_title(&formatted_title);
+    let match_key = normalize_meeting_key(&formatted_title);
+
+    ParsedMeetingSpec {
+        title,
+        formatted_title,
+        display_title,
+        match_key,
+        date: final_date,
+        time: final_time,
+        force_prep,
+    }
+}
+
+fn parse_header_time_paren(inner: &str) -> Option<(Option<String>, bool)> {
+    let trimmed = inner.trim();
+    if let Some((start, end)) = trimmed.split_once('-') {
+        let s = parse_time_token(start.trim())?;
+        let e = parse_time_token(end.trim())?;
+        if !e.is_empty() {
+            return Some((Some(s), true));
+        }
+    }
+    let s = parse_time_token(trimmed)?;
+    Some((Some(s), false))
+}
+
+pub fn parse_meeting_header(first_line: &str) -> Option<ParsedHeader> {
+    let trimmed = first_line.trim();
+    let after_bullet = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+        .unwrap_or(trimmed)
+        .trim_start();
+    let after_icon = after_bullet.strip_prefix('\u{1f4dd}')?.trim_start();
+    if after_icon.is_empty() {
+        return None;
+    }
+
+    let mut raw_title = after_icon;
+    let mut scheduled_time = None;
+    let mut has_end_time = false;
+
+    if let Some(without_close) = after_icon.strip_suffix(')') {
+        if let Some(open_idx) = without_close.rfind(" (") {
+            let paren_inner = &without_close[open_idx + 2..];
+            if let Some((time_opt, ended)) = parse_header_time_paren(paren_inner) {
+                raw_title = without_close[..open_idx].trim();
+                scheduled_time = time_opt;
+                has_end_time = ended;
+            }
+        }
+    }
+
+    if raw_title.is_empty() {
+        return None;
+    }
+
+    let display_title = unwrap_display_title(raw_title);
+    let match_key = normalize_meeting_key(raw_title);
+
+    Some(ParsedHeader {
+        raw_title: raw_title.to_string(),
+        display_title,
+        match_key,
+        scheduled_time,
+        has_end_time,
+    })
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.bytes().take_while(|b| *b == b' ').count()
+}
+
+fn match_section_heading(line: &str) -> Option<MeetingSection> {
+    let trimmed = line.trim();
+    let after_bullet = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+        .unwrap_or(trimmed)
+        .trim();
+    let clean = after_bullet.trim_end_matches(':').trim();
+    if clean.eq_ignore_ascii_case("prep") {
+        Some(MeetingSection::Prep)
+    } else if clean.eq_ignore_ascii_case("notes") {
+        Some(MeetingSection::Notes)
+    } else {
+        None
+    }
+}
+
+pub fn inspect_meeting_entry(
+    content: &str,
+    path: &Path,
+    entry: &ParsedEntry,
+) -> Option<MeetingRecord> {
+    let date = file_date(path)?;
+    let lines: Vec<&str> = content.lines().collect();
+    let first_idx = entry.line_start.saturating_sub(1) as usize;
+    let end_idx = (entry.line_end as usize).min(lines.len());
+    let first_line = *lines.get(first_idx)?;
+    let header = parse_meeting_header(first_line)?;
+
+    let root_indent = leading_spaces(first_line);
+    let mut prep_line = None;
+    let mut notes_line = None;
+    let mut prep_items = Vec::new();
+    let mut notes_count = 0usize;
+    let mut current_section: Option<MeetingSection> = None;
+
+    for (idx, line) in lines
+        .iter()
+        .enumerate()
+        .take(end_idx)
+        .skip(first_idx + 1)
+    {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = leading_spaces(line);
+        if indent <= root_indent {
+            break;
+        }
+        if indent == root_indent + 2 {
+            current_section = match_section_heading(line);
+            match current_section {
+                Some(MeetingSection::Prep) if prep_line.is_none() => {
+                    prep_line = Some((idx + 1) as u32);
+                }
+                Some(MeetingSection::Notes) if notes_line.is_none() => {
+                    notes_line = Some((idx + 1) as u32);
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        match current_section {
+            Some(MeetingSection::Prep) => {
+                let rel_indent = " ".repeat(indent.saturating_sub(root_indent + 4));
+                let clean = hide_checkbox_ref(line.trim_start());
+                prep_items.push(format!("{rel_indent}{clean}"));
+            }
+            Some(MeetingSection::Notes) => {
+                notes_count += 1;
+            }
+            None => {}
+        }
+    }
+
+    Some(MeetingRecord {
+        path: path.to_path_buf(),
+        date,
+        meeting_line: entry.line_start,
+        docid: entry.docid.clone(),
+        raw_title: header.raw_title,
+        display_title: header.display_title,
+        match_key: header.match_key,
+        scheduled_time: header.scheduled_time,
+        has_end_time: header.has_end_time,
+        prep_line,
+        notes_line,
+        prep_items,
+        notes_count,
+    })
+}
+
+pub fn list_meeting_records(reader: &dyn ReadPort) -> io::Result<Vec<MeetingRecord>> {
+    let files = reader
+        .list_files(None)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let mut out = Vec::new();
+    for path in files {
+        if file_date(&path).is_none() {
+            continue;
+        }
+        let content = reader
+            .read(&ReadRequest::file(&path))
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .body;
+        for entry in parse_entries(&content, &path) {
+            if let Some(rec) = inspect_meeting_entry(&content, &path, &entry) {
+                out.push(rec);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn inspect_meeting_at(
+    reader: &dyn ReadPort,
+    path: &Path,
+    meeting_line: u32,
+) -> io::Result<Option<MeetingRecord>> {
+    let content = reader
+        .read(&ReadRequest::file(path))
+        .map_err(|e| io::Error::other(e.to_string()))?
+        .body;
+    for entry in parse_entries(&content, path) {
+        if entry.line_start == meeting_line {
+            return Ok(inspect_meeting_entry(&content, path, &entry));
+        }
+    }
+    Ok(None)
+}
+
+pub fn find_meeting_on_date(
+    reader: &dyn ReadPort,
+    date: NaiveDate,
+    title_or_key: &str,
+) -> io::Result<Option<MeetingRecord>> {
+    let needle = normalize_meeting_key(title_or_key);
+    let mut matches: Vec<MeetingRecord> = list_meeting_records(reader)?
+        .into_iter()
+        .filter(|m| m.date == date && m.match_key == needle)
+        .collect();
+    matches.sort_by_key(|m| m.meeting_line);
+    Ok(matches.pop())
+}
+
+pub fn find_next_upcoming_meeting(
+    reader: &dyn ReadPort,
+    today: NaiveDate,
+    title_or_key: &str,
+) -> io::Result<Option<MeetingRecord>> {
+    let needle = normalize_meeting_key(title_or_key);
+    let mut matches: Vec<MeetingRecord> = list_meeting_records(reader)?
+        .into_iter()
+        .filter(|m| m.date > today && m.match_key == needle)
+        .collect();
+    matches.sort_by(|a, b| {
+        a.date
+            .cmp(&b.date)
+            .then_with(|| a.scheduled_time.cmp(&b.scheduled_time))
+            .then_with(|| a.meeting_line.cmp(&b.meeting_line))
+    });
+    Ok(matches.into_iter().next())
+}
+
+pub fn format_relative_date_time(
+    date: NaiveDate,
+    today: NaiveDate,
+    time: Option<&str>,
+) -> String {
+    let day = if date == today {
+        "Today".to_string()
+    } else if today.succ_opt() == Some(date) {
+        "Tomorrow".to_string()
+    } else {
+        date.format("%a, %b %-d").to_string()
+    };
+    match time {
+        Some(t) => format!("{day} \u{00b7} {t}"),
+        None => day,
+    }
+}
+
+fn format_existing_meta(rec: &MeetingRecord, section: MeetingSection) -> String {
+    let prep_n = rec.prep_items.len();
+    match (prep_n, rec.notes_count) {
+        (0, 0) => section.label().to_string(),
+        (p, 0) => format!("{p} prep"),
+        (0, n) => format!("{n} notes"),
+        (p, n) => format!("{p} prep, {n} notes"),
+    }
+}
+
+pub fn list_meeting_suggestions(
+    reader: &dyn ReadPort,
+    query: &str,
+    today: NaiveDate,
+) -> Vec<MeetingSuggestion> {
+    let Ok(records) = list_meeting_records(reader) else {
+        return Vec::new();
+    };
+    let words: Vec<String> = normalize_meeting_key(query)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+
+    let matches_query = |rec: &MeetingRecord| -> bool {
+        words.iter().all(|w| rec.match_key.contains(w))
+    };
+
+    let mut bucket1: Vec<MeetingRecord> = Vec::new();
+    let mut bucket2: Vec<MeetingRecord> = Vec::new();
+    let mut active_keys: HashSet<String> = HashSet::new();
+    let mut past_by_key: HashMap<String, MeetingRecord> = HashMap::new();
+
+    for rec in records {
+        if !matches_query(&rec) {
+            continue;
+        }
+        if rec.date > today {
+            active_keys.insert(rec.match_key.clone());
+            bucket1.push(rec);
+        } else if rec.date == today {
+            active_keys.insert(rec.match_key.clone());
+            if rec.notes_count == 0 && !rec.has_end_time {
+                bucket1.push(rec);
+            } else {
+                bucket2.push(rec);
+            }
+        } else {
+            let replace = past_by_key
+                .get(&rec.match_key)
+                .is_none_or(|prev| (rec.date, rec.meeting_line) > (prev.date, prev.meeting_line));
+            if replace {
+                past_by_key.insert(rec.match_key.clone(), rec);
+            }
+        }
+    }
+
+    bucket1.sort_by(|a, b| {
+        a.date
+            .cmp(&b.date)
+            .then_with(|| a.scheduled_time.cmp(&b.scheduled_time))
+            .then_with(|| a.meeting_line.cmp(&b.meeting_line))
+    });
+    bucket2.sort_by(|a, b| {
+        a.scheduled_time
+            .cmp(&b.scheduled_time)
+            .then_with(|| a.meeting_line.cmp(&b.meeting_line))
+    });
+
+    let mut bucket3: Vec<MeetingRecord> = past_by_key
+        .into_values()
+        .filter(|rec| !active_keys.contains(&rec.match_key))
+        .collect();
+    bucket3.sort_by_key(|rec| (Reverse(rec.date), Reverse(rec.meeting_line)));
+
+    let mut suggestions = Vec::new();
+    for rec in bucket1 {
+        let section = if rec.date > today {
+            MeetingSection::Prep
+        } else {
+            MeetingSection::Notes
+        };
+        let date_label = format_relative_date_time(rec.date, today, rec.scheduled_time.as_deref());
+        let meta = format_existing_meta(&rec, section);
+        suggestions.push(MeetingSuggestion {
+            kind: MeetingSuggestionKind::Existing {
+                path: rec.path,
+                date: rec.date,
+                meeting_line: rec.meeting_line,
+                section,
+            },
+            raw_title: rec.raw_title,
+            display_title: rec.display_title,
+            date_label,
+            meta,
+        });
+    }
+    for rec in bucket2 {
+        let section = MeetingSection::Notes;
+        let date_label = format_relative_date_time(rec.date, today, rec.scheduled_time.as_deref());
+        let meta = format_existing_meta(&rec, section);
+        suggestions.push(MeetingSuggestion {
+            kind: MeetingSuggestionKind::Existing {
+                path: rec.path,
+                date: rec.date,
+                meeting_line: rec.meeting_line,
+                section,
+            },
+            raw_title: rec.raw_title,
+            display_title: rec.display_title,
+            date_label,
+            meta,
+        });
+    }
+    for rec in bucket3 {
+        suggestions.push(MeetingSuggestion {
+            kind: MeetingSuggestionKind::RecurringTitle {
+                last_date: rec.date,
+            },
+            raw_title: rec.raw_title,
+            display_title: rec.display_title,
+            date_label: "\u{21bb}".to_string(),
+            meta: format!("last: {}", rec.date.format("%b %-d")),
+        });
+    }
+
+    suggestions
+}
+
+/// Replace shallow immediate-only children on `📝` meeting backlink hits with the nested
+/// `Prep` / `Notes` tree (up to 12 lines) so `/page <Topic>` shows the full Roam rollup.
+pub fn enrich_meeting_backlink_children(reader: &dyn ReadPort, hit: &mut BacklinkHit) {
+    if !hit.line_text.trim_start().starts_with('\u{1f4dd}') {
+        return;
+    }
+    let Ok(res) = reader.read(&ReadRequest::file(&hit.source_path)) else {
+        return;
+    };
+    let lines: Vec<&str> = res.body.lines().collect();
+    let idx = hit.source_line.saturating_sub(1) as usize;
+    let Some(header_line) = lines.get(idx) else {
+        return;
+    };
+    let base_indent = leading_spaces(header_line);
+    let mut children = Vec::new();
+    for line in lines.iter().skip(idx + 1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = leading_spaces(line);
+        if indent <= base_indent {
+            break;
+        }
+        let rel_indent = " ".repeat(indent.saturating_sub(base_indent + 2));
+        let clean = hide_checkbox_ref(line.trim_start());
+        children.push(format!("{rel_indent}{clean}"));
+        if children.len() >= 12 {
+            break;
+        }
+    }
+    if !children.is_empty() {
+        hit.child_lines = children;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blink_core::paths::NotebookPaths;
+    use blink_core::{CapturePort, CaptureRequest, CaptureTarget, MarkdownSubstrate};
+
+    #[test]
+    fn parses_meeting_spec_with_dates_times_and_avoids_double_wrapping_links() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+
+        let plain = parse_meeting_spec("Product Requirements tomorrow 10:00", today);
+        assert_eq!(plain.title, "Product Requirements");
+        assert_eq!(plain.formatted_title, "[[Product Requirements]]");
+        assert_eq!(plain.display_title, "Product Requirements");
+        assert_eq!(plain.date, NaiveDate::from_ymd_opt(2026, 12, 9));
+        assert_eq!(plain.time.as_deref(), Some("10:00"));
+        assert!(!plain.force_prep);
+
+        let linked = parse_meeting_spec(
+            "[[Handler Component]] Product Requirements Discussion next wed 2pm",
+            today,
+        );
+        assert_eq!(
+            linked.formatted_title,
+            "[[Handler Component]] Product Requirements Discussion"
+        );
+        assert_eq!(
+            linked.display_title,
+            "[[Handler Component]] Product Requirements Discussion"
+        );
+        assert_eq!(linked.date, NaiveDate::from_ymd_opt(2026, 12, 16));
+        assert_eq!(linked.time.as_deref(), Some("14:00"));
+
+        let time_first = parse_meeting_spec("prep Architecture Sync at 9:30am on friday", today);
+        assert!(time_first.force_prep);
+        assert_eq!(time_first.title, "Architecture Sync");
+        assert_eq!(time_first.time.as_deref(), Some("09:30"));
+        assert_eq!(time_first.date, NaiveDate::from_ymd_opt(2026, 12, 11));
+
+        let mention = parse_meeting_spec("1:1 with @Sarah", today);
+        assert_eq!(mention.formatted_title, "1:1 with @Sarah");
+        assert_eq!(mention.date, None);
+        assert_eq!(mention.time, None);
+
+        // Plain word-only title ending with a non-time token does not get misparsed.
+        let numbered = parse_meeting_spec("Phase 2", today);
+        assert_eq!(numbered.title, "Phase 2");
+        assert_eq!(numbered.time, None);
+        assert_eq!(numbered.date, None);
+    }
+
+    #[test]
+    fn parses_headers_and_inspects_prep_notes_suggestions_and_backlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = MarkdownSubstrate::new(NotebookPaths::new(dir.path().to_path_buf()));
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let past = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let tomorrow = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+
+        sub.capture(
+            &CaptureRequest::raw(
+                "- 📝 [[Product Requirements]] (10:00-10:30)\n  - Prep\n    - Old agenda\n  - Notes\n    - Old outcome",
+            )
+            .with_target(CaptureTarget::Date(past)),
+        )
+        .unwrap();
+
+        sub.capture(
+            &CaptureRequest::raw(
+                "- 📝 [[Handler Component]] Product Requirements Discussion (10:00-10:30)\n  - Notes\n    - Past discussion",
+            )
+            .with_target(CaptureTarget::Date(past)),
+        )
+        .unwrap();
+
+        sub.capture(
+            &CaptureRequest::raw(
+                "- 📝 [[Handler Component]] Product Requirements Discussion (10:00)\n  - Prep\n    - Ask @X about Y\n    - [ ] Confirm SLA ^a1b2c3d4e5f60718",
+            )
+            .with_target(CaptureTarget::Date(tomorrow)),
+        )
+        .unwrap();
+
+        let suggestions = list_meeting_suggestions(&sub, "", today);
+        assert_eq!(suggestions.len(), 2);
+        assert!(matches!(
+            suggestions[0].kind,
+            MeetingSuggestionKind::Existing {
+                date,
+                section: MeetingSection::Prep,
+                ..
+            } if date == tomorrow
+        ));
+        assert_eq!(
+            suggestions[0].display_title,
+            "[[Handler Component]] Product Requirements Discussion"
+        );
+        assert_eq!(suggestions[0].meta, "2 prep");
+
+        // Past Product Requirements appears as recurring template (while Handler Component was active tomorrow).
+        assert!(matches!(
+            suggestions[1].kind,
+            MeetingSuggestionKind::RecurringTitle { last_date } if last_date == past
+        ));
+        assert_eq!(suggestions[1].display_title, "Product Requirements");
+        assert_eq!(suggestions[1].date_label, "\u{21bb}");
+
+        // Backlink enrichment surfaces nested Prep items without exposing ^ref.
+        let tomorrow_rec =
+            find_meeting_on_date(&sub, tomorrow, "Handler Component Product Requirements Discussion")
+                .unwrap()
+                .unwrap();
+        let mut hit = BacklinkHit {
+            source_docid: tomorrow_rec.docid.clone(),
+            source_path: tomorrow_rec.path.clone(),
+            source_label: "2026-12-09".into(),
+            source_line: tomorrow_rec.meeting_line,
+            parent_text: String::new(),
+            line_text: "📝 [[Handler Component]] Product Requirements Discussion (10:00)".into(),
+            child_lines: vec!["- Prep".into()],
+        };
+        enrich_meeting_backlink_children(&sub, &mut hit);
+        assert_eq!(
+            hit.child_lines,
+            vec![
+                "- Prep",
+                "  - Ask @X about Y",
+                "  - [ ] Confirm SLA",
+            ]
+        );
+    }
+}
