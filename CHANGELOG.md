@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/noodlemind/blink/compare/v0.8.0...v0.9.0) (2026-12-08)
+
+
+### Features
+
+* unify /meet on /zoom with Prep/Notes sections, future scheduling, and live picker ([#97](https://github.com/noodlemind/blink/issues/97)) ([536bdfd](https://github.com/noodlemind/blink/commit/536bdfda994e58afa1271cd15ab5a1a20044f123))
+
 ## [0.8.0](https://github.com/noodlemind/blink/compare/v0.7.0...v0.8.0) (2026-12-08)
 
 
