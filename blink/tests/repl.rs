@@ -784,3 +784,76 @@ fn repl_home_command_switches_store_and_resets() {
         .unwrap();
     assert_eq!(hits.len(), 1);
 }
+
+#[test]
+fn scoped_commands_list_matching_items_in_a_piped_repl() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let eng = Blink::with_home(root.clone());
+    eng.capture_raw_for_date(
+        chrono::NaiveDate::from_ymd_opt(2001, 1, 1).unwrap(),
+        "- [ ] archivedscope priority #p2 ^0011223344556677",
+    )
+    .unwrap();
+    eng.capture_raw("- [ ] unrelated task ^aabbccddeeff0000")
+        .unwrap();
+    eng.capture("reference https://example.com/scoped-link")
+        .unwrap();
+    eng.capture("scopednotes planning block").unwrap();
+    eng.create_note("Scopednotes page", "", Vec::new(), Vec::new())
+        .unwrap();
+
+    let input = b"/tasks archivedscope\n/links scoped-link\n/notes scopednotes\n/quit\n";
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input), &mut out, || Blink::with_home(root)).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("[1] [ ] archivedscope priority #p2"), "{out}");
+    assert!(out.contains("https://example.com/scoped-link"), "{out}");
+    assert!(out.contains("[[Scopednotes page]]"), "{out}");
+    assert!(out.contains("scopednotes planning block"), "{out}");
+    assert!(!out.contains("unrelated task"), "{out}");
+    assert!(!out.contains("unknown command"), "{out}");
+}
+
+#[test]
+fn done_by_docid_hash_index_zoom_unzoom_clear_and_bare_search_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let eng = Blink::with_home(root.clone());
+
+    let prev_day = chrono::Local::now().date_naive() - chrono::Duration::days(1);
+    let today = chrono::Local::now().date_naive();
+    let sched = eng
+        .capture_raw_for_date(
+            prev_day,
+            &format!(
+                "- [ ] Scheduled cross-day item [[{}]] ^1122334455667788",
+                today.format("%Y-%m-%d")
+            ),
+        )
+        .unwrap();
+    eng.capture_raw("- [ ] Second todo item ^9988776655443322")
+        .unwrap();
+
+    let input = format!(
+        "/today\n/done #{}\n/todo\n/done #1\nParent zoom note\n/zoom\n/unzoom\n/clear\n/search\n/quit\n",
+        sched.docid
+    );
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    assert!(text_out.contains("Scheduled cross-day item"), "{text_out}");
+    assert!(!text_out.contains("^1122334455667788"), "{text_out}");
+    assert!(!text_out.contains("error: no match"), "{text_out}");
+    assert!(text_out.contains("✓ Second todo item"), "{text_out}");
+    assert!(text_out.contains("outdented"), "{text_out}");
+    assert!(text_out.contains("usage: /search <query>"), "{text_out}");
+    assert!(Blink::with_home(root)
+        .list_all_open_checkboxes()
+        .unwrap()
+        .is_empty());
+}

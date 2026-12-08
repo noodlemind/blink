@@ -58,9 +58,11 @@ pub enum CaptureOutcome {
     Spooled { error: std::io::Error },
 }
 
-/// An open markdown checkbox item from a daily file.
+/// A Markdown checkbox in the active notebook.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckboxItem {
+    pub done: bool,
+    pub priority: Option<u8>,
     pub text: String,
     pub path: PathBuf,
     pub line: u32,

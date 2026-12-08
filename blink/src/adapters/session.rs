@@ -6,8 +6,8 @@ use blink_core::{CapturePort, CaptureRequest};
 use chrono::Local;
 
 use crate::adapters::checkbox::{
-    append_token_before_ref, create_checkbox_ref, ensure_checkbox_ref, extract_checkbox_ref,
-    hide_checkbox_ref, normalize_checkbox_capture, reattach_checkbox_ref,
+    append_token_before_ref, convert_trailing_todo, create_checkbox_ref, ensure_checkbox_ref,
+    extract_checkbox_ref, hide_checkbox_ref, normalize_checkbox_capture, reattach_checkbox_ref,
 };
 use crate::adapters::dates;
 
@@ -174,7 +174,9 @@ impl SessionContext {
             return None;
         }
         self.push_undo_snapshot();
-        let formatted = format_meeting_entry(new_text, indent_level, existing_ref, true, today);
+        let converted = convert_trailing_todo(new_text);
+        let effective = converted.as_deref().unwrap_or(new_text);
+        let formatted = format_meeting_entry(effective, indent_level, existing_ref, true, today);
         self.buffer[idx] = formatted;
         Some(hide_checkbox_ref(self.buffer[idx].trim_start()))
     }
@@ -292,7 +294,11 @@ pub fn apply_session_line(ctx: &mut SessionContext, line: &str) -> SessionAction
 
     if !trimmed.starts_with('/') {
         ctx.push_undo_snapshot();
-        let entry = format_meeting_entry(line, ctx.indent_level, None, false, today);
+        let entry = if let Some(converted) = convert_trailing_todo(line) {
+            format_meeting_entry(&converted, ctx.indent_level, None, true, today)
+        } else {
+            format_meeting_entry(line, ctx.indent_level, None, false, today)
+        };
         ctx.buffer.push(entry);
         return SessionAction::Continue;
     }
@@ -624,5 +630,43 @@ mod tests {
             .join(format!("{}.md", Local::now().format("%Y-%m-%d")));
         let saved = sub.read(&ReadRequest::file(&today_path)).unwrap().body;
         assert!(saved.contains("  - Top bullet\n    - Child bullet\n      - [ ] Send follow up #[Engineering Team] [[2026-12-07]] ^"));
+    }
+
+    #[test]
+    fn trailing_todo_converts_session_line_and_replace_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_home(dir.path().to_path_buf());
+        let mut ctx = SessionContext::new(&paths, "Sync".into()).unwrap();
+
+        assert_eq!(
+            apply_session_line(&mut ctx, "Plain note"),
+            SessionAction::Continue
+        );
+        assert_eq!(ctx.indent(), Some(1));
+        assert_eq!(
+            apply_session_line(&mut ctx, "Send contract tomorrow /todo"),
+            SessionAction::Continue
+        );
+        let tomorrow = (Local::now().date_naive() + chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        assert!(ctx.buffer[1].starts_with("  - [ ] Send contract "));
+        assert!(ctx.buffer[1].contains(&format!("[[{tomorrow}]]")));
+        assert!(extract_checkbox_ref(&ctx.buffer[1]).is_some());
+
+        // Converting a previously plain meeting line (e.g. recalled via Up arrow) preserves indent + adds ^ref.
+        assert_eq!(
+            apply_session_line(&mut ctx, "Plain subline"),
+            SessionAction::Continue
+        );
+        let (idx, lvl, clean, existing_ref) = ctx.last_editable_line().unwrap();
+        assert_eq!((idx, lvl, existing_ref), (2, 1, None));
+        let friday = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let preview = ctx
+            .replace_line(idx, lvl, &format!("{clean} next week /todo"), None, friday)
+            .unwrap();
+        assert!(preview.starts_with("- [ ] Plain subline [[2026-12-07]]"));
+        assert!(ctx.buffer[2].starts_with("  - [ ] Plain subline [[2026-12-07]] ^"));
+        assert!(extract_checkbox_ref(&ctx.buffer[2]).is_some());
     }
 }

@@ -2,8 +2,13 @@ use std::env;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
+use crate::adapters::checkbox;
 use crate::adapters::dates::{self, DetectedDate, DetectedRecurrence};
 use crate::adapters::graph::{NodeKind, NodeSummary};
+
+mod scope;
+pub use scope::{ScopeEditTarget, ScopeKind, ScopePanelState};
+pub(crate) use scope::{ScopeItemId, ScopeRows, ScopeTaskItem};
 
 const MAX_MENU_ITEMS: usize = 6;
 const MAX_LIVE_MATCHES: usize = 5;
@@ -37,20 +42,26 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "/search",
-        usage: "<query>",
-        description: "find blocks & notes",
-        takes_args: true,
+        usage: "[query]",
+        description: "live search or find blocks & notes",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/tasks",
+        usage: "[query]",
+        description: "enter tasks mode (search, add, triage)",
+        takes_args: false,
     },
     SlashSpec {
         name: "/links",
         usage: "[query]",
-        description: "list saved URLs & web links",
+        description: "enter links mode (search, save, open)",
         takes_args: false,
     },
     SlashSpec {
-        name: "/todo",
-        usage: "[text]",
-        description: "list or add a task",
+        name: "/notes",
+        usage: "[query]",
+        description: "enter notes mode (search, open, capture)",
         takes_args: false,
     },
     SlashSpec {
@@ -75,6 +86,24 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         name: "/undo",
         usage: "",
         description: "undo last capture or edit",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/back",
+        usage: "",
+        description: "return to the previous view",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/forward",
+        usage: "",
+        description: "return to the next view",
+        takes_args: false,
+    },
+    SlashSpec {
+        name: "/clear",
+        usage: "",
+        description: "clear screen & scrollback",
         takes_args: false,
     },
     SlashSpec {
@@ -107,7 +136,7 @@ pub const MEET_SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "/todo",
         usage: "[text]",
-        description: "add or mark line as task",
+        description: "insert [ ] task (or append /todo to a line)",
         takes_args: true,
     },
     SlashSpec {
@@ -129,6 +158,12 @@ pub const MEET_SLASH_COMMANDS: &[SlashSpec] = &[
         takes_args: false,
     },
     SlashSpec {
+        name: "/clear",
+        usage: "",
+        description: "clear screen & scrollback",
+        takes_args: false,
+    },
+    SlashSpec {
         name: "/help",
         usage: "",
         description: "show meeting commands",
@@ -138,6 +173,11 @@ pub const MEET_SLASH_COMMANDS: &[SlashSpec] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerMode {
+    Scope {
+        kind: ScopeKind,
+        total_count: usize,
+        visible_count: usize,
+    },
     Today {
         date: String,
     },
@@ -218,6 +258,12 @@ pub enum KeyEvent {
     WordRight,
     AltLeft,
     AltRight,
+    ShiftUp,
+    ShiftDown,
+    AltUp,
+    AltDown,
+    PageUp,
+    PageDown,
     Tab,
     BackTab,
     Esc,
@@ -232,8 +278,11 @@ pub enum KeyEvent {
     CtrlP,
     CtrlR,
     CtrlS,
+    CtrlT,
     CtrlU,
     CtrlW,
+    CtrlX,
+    TypeBurst(String),
     Paste(String),
 }
 
@@ -249,6 +298,29 @@ pub enum ComposerOutcome {
     OutdentFocus,
     OpenSearchHit(SearchPopupItem),
     EditSearchHit(SearchPopupItem),
+    ExitScope,
+    ScopeToggleTask {
+        ref_id: String,
+    },
+    ScopeDeferTask {
+        ref_id: String,
+        date: chrono::NaiveDate,
+    },
+    ScopeSetTaskPriority {
+        ref_id: String,
+        priority: Option<u8>,
+    },
+    ScopeMoveTask {
+        ref_id: String,
+        delta: isize,
+    },
+    ScopeToggleShowCompleted,
+    ScopeEditItem(ScopeEditTarget),
+    ScopeOpenLink(String),
+    ScopeCapture {
+        kind: ScopeKind,
+        text: String,
+    },
     OpenEditor(String),
     UndoLast,
     NavBack,
@@ -262,6 +334,7 @@ pub struct ComposerState {
     pub buffer: String,
     pub cursor: usize,
     pub mode: ComposerMode,
+    pub scope: Option<ScopePanelState>,
     pub selected_idx: usize,
     pub selected_match: Option<usize>,
     pub menu_dismissed: bool,
@@ -274,6 +347,7 @@ pub struct ComposerState {
     pub task_recurrence: Option<DetectedRecurrence>,
     pub editing_label: Option<String>,
     editing_is_task: bool,
+    pub deferring: Option<(String, String)>,
     task_date_dismissed: bool,
     pasted_literal: bool,
     history: Vec<String>,
@@ -281,11 +355,15 @@ pub struct ComposerState {
     history_pos: Option<usize>,
     draft_backup: String,
     esc_empty_armed: bool,
+    scope_edit_draft: Option<(String, usize)>,
 }
 
 pub trait ComposerCallbacks {
     fn load_history(&mut self) -> Vec<String>;
     fn live_search(&mut self, query: &str) -> Vec<SearchPopupItem>;
+    fn scope_note_search(&mut self, query: &str) -> Vec<SearchPopupItem> {
+        self.live_search(query)
+    }
     fn suggest_nodes(&mut self, query: &str) -> Vec<NodeSummary>;
     fn suggest_open_todos(&mut self, _query: &str) -> Vec<TodoSuggestion> {
         Vec::new()
@@ -298,6 +376,7 @@ impl ComposerState {
             buffer: String::new(),
             cursor: 0,
             mode: ComposerMode::Today { date: today_label },
+            scope: None,
             selected_idx: 0,
             selected_match: None,
             menu_dismissed: false,
@@ -310,6 +389,7 @@ impl ComposerState {
             task_recurrence: None,
             editing_label: None,
             editing_is_task: false,
+            deferring: None,
             task_date_dismissed: false,
             pasted_literal: false,
             history: Vec::new(),
@@ -317,10 +397,14 @@ impl ComposerState {
             history_pos: None,
             draft_backup: String::new(),
             esc_empty_armed: false,
+            scope_edit_draft: None,
         }
     }
 
     pub fn set_mode(&mut self, mode: ComposerMode) {
+        if !matches!(mode, ComposerMode::Scope { .. }) {
+            self.scope = None;
+        }
         self.mode = mode;
         self.menu_dismissed = false;
         self.selected_idx = 0;
@@ -362,6 +446,28 @@ impl ComposerState {
         self.editing_label.is_some()
     }
 
+    pub fn is_deferring(&self) -> bool {
+        self.deferring.is_some()
+    }
+
+    pub fn enter_scope_defer(&mut self, ref_id: String, label: String) {
+        if self.scope.is_some() {
+            self.scope_edit_draft = Some((std::mem::take(&mut self.buffer), self.cursor));
+        }
+        self.deferring = Some((ref_id, label));
+        self.notice = None;
+        self.history_pos = None;
+        self.clear_buffer();
+    }
+
+    pub fn exit_scope_defer(&mut self) {
+        self.deferring = None;
+        self.clear_buffer();
+        if let Some((draft, cursor)) = self.scope_edit_draft.take() {
+            self.set_draft_with_cursor(draft, Some(cursor));
+        }
+    }
+
     pub fn enter_inline_edit<C: ComposerCallbacks>(
         &mut self,
         label: String,
@@ -369,6 +475,9 @@ impl ComposerState {
         is_task: bool,
         cb: &mut C,
     ) {
+        if self.scope.is_some() {
+            self.scope_edit_draft = Some((std::mem::take(&mut self.buffer), self.cursor));
+        }
         self.editing_label = Some(label);
         self.editing_is_task = is_task;
         self.notice = None;
@@ -381,6 +490,20 @@ impl ComposerState {
         self.editing_label = None;
         self.editing_is_task = false;
         self.clear_buffer();
+        if let Some((draft, cursor)) = self.scope_edit_draft.take() {
+            self.set_draft_with_cursor(draft, Some(cursor));
+        }
+    }
+
+    pub fn open_live_search(&mut self) {
+        self.scope = None;
+        self.deferring = None;
+        self.scope_edit_draft = None;
+        self.clear_buffer();
+        self.notice = None;
+        self.esc_empty_armed = false;
+        self.buffer.push('?');
+        self.cursor = 1;
     }
 
     /// Populate and open the live `/done ` task completion picker. Returns `false` if no open items exist.
@@ -451,6 +574,8 @@ impl ComposerState {
 
     pub fn is_explicit_search(&self) -> bool {
         !self.is_inline_editing()
+            && !self.is_deferring()
+            && self.scope.is_none()
             && !matches!(self.mode, ComposerMode::Meeting { .. })
             && !self.buffer.contains('\n')
             && self.buffer.starts_with('?')
@@ -459,6 +584,7 @@ impl ComposerState {
     pub fn is_omnibar_lookup_eligible(&self) -> bool {
         if self.menu_dismissed
             || self.is_inline_editing()
+            || self.is_deferring()
             || !matches!(self.mode, ComposerMode::Today { .. })
             || self.buffer.contains('\n')
         {
@@ -513,9 +639,15 @@ impl ComposerState {
                 return None;
             }
         }
-        self.active_sigil_query('#', |b| {
+        let tag = self.active_sigil_query('#', |b| {
             b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/')
-        })
+        })?;
+        let is_priority = self
+            .scope
+            .as_ref()
+            .is_some_and(|s| s.kind() == ScopeKind::Tasks)
+            && matches!(tag.1.as_str(), "p1" | "p2" | "p3" | "P1" | "P2" | "P3");
+        (!is_priority).then_some(tag)
     }
 
     pub fn active_mention_query(&self) -> Option<(usize, String)> {
@@ -578,6 +710,7 @@ impl ComposerState {
     pub fn filtered_commands(&self) -> Vec<&'static SlashSpec> {
         if self.menu_dismissed
             || self.is_inline_editing()
+            || self.is_deferring()
             || self.buffer.contains('\n')
             || self.buffer.starts_with("//")
             || !self.buffer.starts_with('/')
@@ -587,11 +720,21 @@ impl ComposerState {
         }
 
         let needle = self.buffer.to_ascii_lowercase();
+        let needle = if matches!(self.mode, ComposerMode::Meeting { .. }) {
+            needle.as_str()
+        } else {
+            match needle.as_str() {
+                "/pages" => "/notes",
+                "/urls" => "/links",
+                "/todo" | "/todos" => "/tasks",
+                _ => &needle,
+            }
+        };
         let catalog = self.active_catalog();
 
         let mut prefix_matches: Vec<&'static SlashSpec> = catalog
             .iter()
-            .filter(|spec| spec.name.starts_with(&needle))
+            .filter(|spec| spec.name.starts_with(needle))
             .collect();
 
         if prefix_matches.is_empty() && needle.len() > 1 {
@@ -640,8 +783,17 @@ impl ComposerState {
             && !self.live_matches.is_empty()
             && !self.menu_dismissed;
 
+        if let Some(outcome) = self.apply_scope_key(&key, done_open || picker_open || slash_open) {
+            return outcome;
+        }
+
         match key {
             KeyEvent::CtrlC => {
+                if self.is_deferring() {
+                    self.exit_scope_defer();
+                    self.notice = Some("reschedule cancelled".into());
+                    return ComposerOutcome::Continue;
+                }
                 if self.is_inline_editing() {
                     self.exit_inline_edit();
                     self.notice = Some("edit cancelled".into());
@@ -650,12 +802,17 @@ impl ComposerState {
                 if self.buffer.is_empty() {
                     return ComposerOutcome::Exit;
                 }
-                self.clear_buffer();
+                self.clear_scope_query(cb);
                 self.notice = Some("cleared · ctrl+c again or ctrl+d to exit".into());
                 ComposerOutcome::Continue
             }
             KeyEvent::CtrlD => {
                 if self.buffer.is_empty() {
+                    if self.is_deferring() {
+                        self.exit_scope_defer();
+                        self.notice = Some("reschedule cancelled".into());
+                        return ComposerOutcome::Continue;
+                    }
                     if self.is_inline_editing() {
                         self.exit_inline_edit();
                         self.notice = Some("edit cancelled".into());
@@ -668,10 +825,14 @@ impl ComposerState {
                 ComposerOutcome::Continue
             }
             KeyEvent::CtrlS => {
+                if self.is_deferring() {
+                    return self.submit_scope_defer();
+                }
                 if self.buffer.trim().is_empty() {
                     return ComposerOutcome::Continue;
                 }
                 self.apply_detected_task_date_to_buffer();
+                self.apply_trailing_todo_in_buffer();
                 if self.is_inline_editing() {
                     let edited = std::mem::take(&mut self.buffer);
                     self.exit_inline_edit();
@@ -706,7 +867,7 @@ impl ComposerState {
                     cycle_selected_idx(&mut self.selected_idx, self.wiki_items.len(), true);
                 } else if slash_open {
                     cycle_selected_idx(&mut self.selected_idx, slash_matches.len(), true);
-                } else if !self.is_inline_editing() {
+                } else if !self.is_inline_editing() && !self.is_deferring() {
                     self.history_up(cb);
                     self.refresh_popups(cb);
                 }
@@ -719,7 +880,7 @@ impl ComposerState {
                     cycle_selected_idx(&mut self.selected_idx, self.wiki_items.len(), false);
                 } else if slash_open {
                     cycle_selected_idx(&mut self.selected_idx, slash_matches.len(), false);
-                } else if !self.is_inline_editing() {
+                } else if !self.is_inline_editing() && !self.is_deferring() {
                     self.history_down();
                     self.refresh_popups(cb);
                 }
@@ -728,6 +889,8 @@ impl ComposerState {
             KeyEvent::CtrlR => {
                 if self.buffer.is_empty()
                     && !self.is_inline_editing()
+                    && !self.is_deferring()
+                    && self.scope.is_none()
                     && !matches!(self.mode, ComposerMode::Meeting { .. })
                 {
                     self.buffer.push('?');
@@ -771,14 +934,22 @@ impl ComposerState {
                     self.notice = Some("kept date literal \u{00b7} press enter to save".into());
                     return ComposerOutcome::Continue;
                 }
+                if self.is_deferring() {
+                    self.exit_scope_defer();
+                    self.notice = Some("reschedule cancelled".into());
+                    return ComposerOutcome::Continue;
+                }
                 if self.is_inline_editing() {
                     self.exit_inline_edit();
                     self.notice = Some("edit cancelled".into());
                     return ComposerOutcome::CancelEdit;
                 }
                 if !self.buffer.is_empty() {
-                    self.clear_buffer();
+                    self.clear_scope_query(cb);
                     return ComposerOutcome::Continue;
+                }
+                if matches!(self.mode, ComposerMode::Zoom { .. }) {
+                    return ComposerOutcome::OutdentFocus;
                 }
                 if self.esc_empty_armed {
                     self.esc_empty_armed = false;
@@ -819,7 +990,11 @@ impl ComposerState {
                     self.after_edit(cb);
                     return ComposerOutcome::Continue;
                 }
-                if !self.is_inline_editing() && self.buffer.is_empty() {
+                if self.apply_trailing_todo_in_buffer() {
+                    self.after_edit(cb);
+                    return ComposerOutcome::Continue;
+                }
+                if !self.is_inline_editing() && !self.is_deferring() && self.buffer.is_empty() {
                     return ComposerOutcome::IndentLast;
                 }
                 if self.buffer.contains('\n') || self.is_inline_editing() {
@@ -843,7 +1018,7 @@ impl ComposerState {
                     cycle_selected_idx(&mut self.selected_idx, slash_matches.len(), true);
                     return ComposerOutcome::Continue;
                 }
-                if !self.is_inline_editing() && self.buffer.is_empty() {
+                if !self.is_inline_editing() && !self.is_deferring() && self.buffer.is_empty() {
                     return ComposerOutcome::OutdentFocus;
                 }
                 if self.buffer.contains('\n') || self.is_inline_editing() {
@@ -886,11 +1061,11 @@ impl ComposerState {
                         None => {}
                     }
                 }
-                if !self.is_inline_editing() && self.buffer.is_empty() {
+                if !self.is_inline_editing() && !self.is_deferring() && self.buffer.is_empty() {
                     return ComposerOutcome::EditLast;
                 }
                 if self.cursor_on_first_line() {
-                    if !self.is_inline_editing() {
+                    if !self.is_inline_editing() && !self.is_deferring() {
                         self.history_up(cb);
                         self.refresh_popups(cb);
                     }
@@ -921,7 +1096,7 @@ impl ComposerState {
                     return ComposerOutcome::Continue;
                 }
                 if self.cursor_on_last_line() {
-                    if !self.is_inline_editing() {
+                    if !self.is_inline_editing() && !self.is_deferring() {
                         self.history_down();
                         self.refresh_popups(cb);
                     }
@@ -954,8 +1129,13 @@ impl ComposerState {
                     return ComposerOutcome::Continue;
                 }
 
+                if self.is_deferring() {
+                    return self.submit_scope_defer();
+                }
+
                 if self.is_inline_editing() {
                     self.apply_detected_task_date_to_buffer();
+                    self.apply_trailing_todo_in_buffer();
                     let edited = std::mem::take(&mut self.buffer);
                     self.exit_inline_edit();
                     return ComposerOutcome::CommitEdit(edited);
@@ -987,6 +1167,13 @@ impl ComposerState {
 
                 if slash_open {
                     let chosen = slash_matches[self.selected_idx.min(slash_matches.len() - 1)];
+                    if matches!(self.mode, ComposerMode::Meeting { .. })
+                        && chosen.name == "/todo"
+                    {
+                        self.complete_command(chosen);
+                        self.after_edit(cb);
+                        return ComposerOutcome::Continue;
+                    }
                     let exact = self.buffer.eq_ignore_ascii_case(chosen.name);
                     if !exact && chosen.takes_args {
                         self.complete_command(chosen);
@@ -998,16 +1185,34 @@ impl ComposerState {
                     return ComposerOutcome::Submit(submitted);
                 }
 
+                if matches!(self.mode, ComposerMode::Meeting { .. })
+                    && self.buffer.trim().eq_ignore_ascii_case("/todo")
+                {
+                    self.buffer = "[ ] ".to_string();
+                    self.cursor = self.buffer.len();
+                    self.menu_dismissed = false;
+                    self.selected_idx = 0;
+                    self.after_edit(cb);
+                    return ComposerOutcome::Continue;
+                }
+
+                if matches!(self.buffer.trim(), "[ ]" | "[]" | "- [ ]" | "- []") {
+                    self.notice = Some("type task text \u{00b7} esc to cancel".into());
+                    return ComposerOutcome::Continue;
+                }
+
                 if self.buffer.is_empty()
-                    && matches!(
-                        self.mode,
-                        ComposerMode::Meeting { indent_level, .. } if indent_level > 0
-                    )
+                    && (matches!(self.mode, ComposerMode::Zoom { .. })
+                        || matches!(
+                            self.mode,
+                            ComposerMode::Meeting { indent_level, .. } if indent_level > 0
+                        ))
                 {
                     return ComposerOutcome::OutdentFocus;
                 }
 
                 self.apply_detected_task_date_to_buffer();
+                self.apply_trailing_todo_in_buffer();
                 let submitted = std::mem::take(&mut self.buffer);
                 self.clear_buffer();
                 ComposerOutcome::Submit(submitted)
@@ -1031,6 +1236,12 @@ impl ComposerState {
                     self.task_recurrence = None;
                     self.task_date_dismissed = true;
                 }
+                ComposerOutcome::Continue
+            }
+            KeyEvent::TypeBurst(text) => {
+                self.pasted_literal = false;
+                self.insert_str(&text);
+                self.after_edit(cb);
                 ComposerOutcome::Continue
             }
             KeyEvent::Char(ch) => {
@@ -1082,14 +1293,20 @@ impl ComposerState {
                 ComposerOutcome::Continue
             }
             KeyEvent::AltLeft => {
-                if self.buffer.is_empty() {
+                if !self.is_inline_editing()
+                    && !self.is_deferring()
+                    && (self.buffer.is_empty() || self.scope.is_some())
+                {
                     return ComposerOutcome::NavBack;
                 }
                 self.cursor = self.prev_word_boundary();
                 ComposerOutcome::Continue
             }
             KeyEvent::AltRight => {
-                if self.buffer.is_empty() {
+                if !self.is_inline_editing()
+                    && !self.is_deferring()
+                    && (self.buffer.is_empty() || self.scope.is_some())
+                {
                     return ComposerOutcome::NavForward;
                 }
                 self.cursor = self.next_word_boundary();
@@ -1121,6 +1338,14 @@ impl ComposerState {
                 }
                 ComposerOutcome::Continue
             }
+            KeyEvent::ShiftUp
+            | KeyEvent::ShiftDown
+            | KeyEvent::AltUp
+            | KeyEvent::AltDown
+            | KeyEvent::PageUp
+            | KeyEvent::PageDown
+            | KeyEvent::CtrlT
+            | KeyEvent::CtrlX => ComposerOutcome::Continue,
         }
     }
 
@@ -1189,12 +1414,40 @@ impl ComposerState {
 
     fn after_edit<C: ComposerCallbacks>(&mut self, cb: &mut C) {
         self.history_pos = None;
+        self.refresh_scope_filter(cb, false);
         self.refresh_popups(cb);
+    }
+
+    fn submit_scope_defer(&mut self) -> ComposerOutcome {
+        let today = chrono::Local::now().date_naive();
+        if let Some(date) = dates::parse_date_expr(&self.buffer, today) {
+            let ref_id = self
+                .deferring
+                .as_ref()
+                .map(|(id, _)| id.clone())
+                .unwrap_or_default();
+            self.exit_scope_defer();
+            ComposerOutcome::ScopeDeferTask { ref_id, date }
+        } else {
+            self.notice = Some("enter a date (e.g. tomorrow, fri, next week, +3d)".into());
+            ComposerOutcome::Continue
+        }
     }
 
     fn refresh_popups<C: ComposerCallbacks>(&mut self, cb: &mut C) {
         self.menu_dismissed = false;
         self.selected_idx = 0;
+
+        if self.is_deferring() {
+            self.live_matches.clear();
+            self.selected_match = None;
+            self.done_items.clear();
+            self.wiki_items.clear();
+            self.picker_kind = None;
+            self.task_date = None;
+            self.task_recurrence = None;
+            return;
+        }
 
         if self.is_explicit_search() {
             let q = self.buffer[1..].trim();
@@ -1293,7 +1546,14 @@ impl ComposerState {
         if !self.is_explicit_search()
             && self.picker_kind.is_none()
             && !self.pasted_literal
-            && (is_task_buffer(&self.buffer) || self.editing_is_task)
+            && (is_task_buffer(&self.buffer)
+                || self.editing_is_task
+                || (!self.is_inline_editing()
+                    && self
+                        .scope
+                        .as_ref()
+                        .is_some_and(|s| s.kind() == ScopeKind::Tasks)
+                    && !self.buffer.trim_start().starts_with('/')))
         {
             let first_line = self.buffer.split('\n').next().unwrap_or("");
             let today = chrono::Local::now().date_naive();
@@ -1349,15 +1609,32 @@ impl ComposerState {
         if let Some(d) = self.task_date.take() {
             let line1_end = self.buffer.find('\n').unwrap_or(self.buffer.len());
             if d.end <= line1_end {
-                self.buffer
-                    .replace_range(d.start..d.end, &format!("[[{}]]", d.iso));
+                let updated = dates::apply_reschedule_span(&self.buffer[..line1_end], &d);
+                self.buffer.replace_range(..line1_end, &updated);
                 self.cursor = self.buffer.len();
             }
         }
     }
 
+    fn apply_trailing_todo_in_buffer(&mut self) -> bool {
+        if self.pasted_literal {
+            return false;
+        }
+        let Some(converted) = checkbox::convert_trailing_todo(&self.buffer) else {
+            return false;
+        };
+        self.buffer = converted;
+        self.cursor = self.buffer.len();
+        if self.is_inline_editing() {
+            self.editing_is_task = true;
+        }
+        true
+    }
+
     fn complete_command(&mut self, spec: &SlashSpec) {
-        self.buffer = if spec.takes_args {
+        self.buffer = if matches!(self.mode, ComposerMode::Meeting { .. }) && spec.name == "/todo" {
+            "[ ] ".to_string()
+        } else if spec.takes_args {
             format!("{} ", spec.name)
         } else {
             spec.name.to_string()
@@ -1594,7 +1871,21 @@ impl FrameRenderer {
         state: &ComposerState,
         cols: usize,
     ) -> io::Result<()> {
-        let width = cols.max(32);
+        self.render_with_height(writer, state, cols, 24)
+    }
+
+    pub fn render_with_height<W: Write>(
+        &mut self,
+        writer: &mut W,
+        state: &ComposerState,
+        cols: usize,
+        term_rows: usize,
+    ) -> io::Result<()> {
+        let width = if state.scope.is_some() {
+            cols.max(12)
+        } else {
+            cols.max(32)
+        };
         let mut frame = String::with_capacity(768);
         frame.push_str("\x1b[?2026h");
 
@@ -1645,8 +1936,9 @@ impl FrameRenderer {
             && !slash_open
             && !state.live_matches.is_empty()
             && !state.menu_dismissed;
+        let scope = state.scope.as_ref().filter(|_| !state.is_inline_editing());
 
-        let glyph_color = if state.is_inline_editing() {
+        let glyph_color = if state.is_inline_editing() || state.is_deferring() {
             yellow
         } else if is_task || is_force_capture {
             green
@@ -1668,11 +1960,19 @@ impl FrameRenderer {
 
         let (prompt_glyph, prompt_cols) = if state.is_inline_editing() {
             ("  editing \u{203a} ".to_string(), 12usize)
+        } else if state.is_deferring() {
+            ("  defer \u{203a} ".to_string(), 10usize)
         } else if explicit_search {
             ("  ? ".to_string(), 4usize)
         } else if let ComposerMode::Meeting { indent_level, .. } = &state.mode {
             let indent = "  ".repeat(*indent_level);
-            (format!("  {indent}\u{1f4dd} \u{203a} "), 7 + indent_level * 2)
+            (
+                format!("  {indent}\u{1f4dd} \u{203a} "),
+                7 + indent_level * 2,
+            )
+        } else if let Some(scope) = scope {
+            let name = scope.kind().label();
+            (format!("  {name} › "), 5 + name.len())
         } else {
             ("  \u{203a} ".to_string(), 4usize)
         };
@@ -1686,6 +1986,11 @@ impl FrameRenderer {
             } else {
                 "edit".to_string()
             }
+        } else if state.is_deferring() {
+            let today = chrono::Local::now().date_naive();
+            dates::parse_date_expr(&state.buffer, today)
+                .map(|d| d.format("%b %-d").to_string())
+                .unwrap_or_else(|| "defer".to_string())
         } else if let Some(r) = &state.task_recurrence {
             format!("task \u{00b7} {}", r.short_label)
         } else if let Some(d) = &state.task_date {
@@ -1698,6 +2003,12 @@ impl FrameRenderer {
             "capture".to_string()
         } else if is_cmd {
             "cmd".to_string()
+        } else if let Some(scope) = scope {
+            if let Some(index) = scope.selected {
+                format!("{}/{}", index + 1, scope.filtered_indices.len())
+            } else {
+                scope.submit_hint(&state.buffer).to_string()
+            }
         } else if matches_visible {
             let n = state.live_matches.len();
             if n == 1 {
@@ -1712,6 +2023,7 @@ impl FrameRenderer {
                 ComposerMode::Meeting { .. } => "meet".to_string(),
                 ComposerMode::Day { .. } => "day".to_string(),
                 ComposerMode::Today { .. } => String::new(),
+                ComposerMode::Scope { .. } => String::new(),
             }
         };
 
@@ -1720,13 +2032,27 @@ impl FrameRenderer {
         } else {
             state.buffer.split('\n').collect()
         };
+        let (start_line, end_line) = if state.scope.is_some() {
+            let caret_line = state.buffer[..state.cursor]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count();
+            let draft_rows = term_rows.saturating_sub(4).max(1);
+            let start = (caret_line + 1).saturating_sub(draft_rows);
+            (start, (start + draft_rows).min(lines.len()))
+        } else {
+            (0, lines.len())
+        };
 
         let mut total_rows = 1usize; // top hairline
         let mut target_cursor_row = 1usize;
         let mut target_cursor_col = prompt_cols;
-        let mut offset = 0usize;
+        let mut offset = lines[..start_line]
+            .iter()
+            .map(|line| line.len() + 1)
+            .sum::<usize>();
 
-        for (idx, line) in lines.iter().enumerate() {
+        for (idx, line) in lines[start_line..end_line].iter().enumerate() {
             if idx == 0 {
                 frame.push_str(bold);
                 frame.push_str(glyph_color);
@@ -1736,12 +2062,38 @@ impl FrameRenderer {
                 frame.push_str(&cont_spaces);
             }
 
-            let visible_text = if idx == 0 && explicit_search {
-                line.strip_prefix('?').unwrap_or(line)
+            let line_start_offset = offset;
+            let line_end_offset = offset + line.len();
+            let cursor_in_line = (line_start_offset..=line_end_offset).contains(&state.cursor);
+            let (visible_text, hidden_bytes) = if state.scope.is_some() {
+                let capacity = width.saturating_sub(prompt_cols + 1);
+                let before_cursor = state
+                    .cursor
+                    .saturating_sub(line_start_offset)
+                    .min(line.len());
+                let start_col = if cursor_in_line {
+                    line[..before_cursor]
+                        .chars()
+                        .count()
+                        .saturating_sub(capacity)
+                } else {
+                    0
+                };
+                let start_byte = line
+                    .char_indices()
+                    .nth(start_col)
+                    .map_or(line.len(), |(i, _)| i);
+                let end_byte = line[start_byte..]
+                    .char_indices()
+                    .nth(capacity)
+                    .map_or(line.len(), |(i, _)| start_byte + i);
+                (&line[start_byte..end_byte], start_byte)
+            } else if idx == 0 && explicit_search {
+                (line.strip_prefix('?').unwrap_or(line), 0)
             } else {
-                line
+                (*line, 0)
             };
-            if idx == 0 && !explicit_search {
+            if idx == 0 && start_line == 0 && hidden_bytes == 0 && !explicit_search {
                 let highlight_span = state
                     .task_recurrence
                     .as_ref()
@@ -1766,19 +2118,22 @@ impl FrameRenderer {
             }
 
             let mut ghost_len = 0usize;
-            if idx == 0 && !explicit_search {
+            if idx == 0 && !explicit_search && visible_text.len() == line.len() {
                 if let Some(ghost) = state.slash_ghost_suffix() {
-                    ghost_len = ghost.chars().count();
-                    frame.push_str(dim);
-                    frame.push_str(ghost);
-                    frame.push_str(reset);
+                    let ghost_cols = ghost.chars().count();
+                    if state.scope.is_none()
+                        || prompt_cols + visible_text.chars().count() + ghost_cols < width
+                    {
+                        ghost_len = ghost_cols;
+                        frame.push_str(dim);
+                        frame.push_str(ghost);
+                        frame.push_str(reset);
+                    }
                 }
             }
 
-            let line_start_offset = offset;
-            let line_end_offset = offset + line.len();
-            if state.cursor >= line_start_offset && state.cursor <= line_end_offset {
-                let raw_rel = &state.buffer[line_start_offset..state.cursor];
+            if cursor_in_line {
+                let raw_rel = &state.buffer[line_start_offset + hidden_bytes..state.cursor];
                 let rel_chars = if idx == 0 && explicit_search {
                     raw_rel.strip_prefix('?').unwrap_or(raw_rel).chars().count()
                 } else {
@@ -1790,8 +2145,9 @@ impl FrameRenderer {
             }
 
             let used_cols = prompt_cols + visible_text.chars().count() + ghost_len;
-            if idx == 0 && !right_tag.is_empty() && used_cols + right_tag.len() + 3 <= width {
-                let pad = width - used_cols - right_tag.len() - 2;
+            let tag_cols = right_tag.chars().count();
+            if idx == 0 && !right_tag.is_empty() && used_cols + tag_cols + 3 <= width {
+                let pad = width - used_cols - tag_cols - 2;
                 frame.push_str(&" ".repeat(pad));
                 frame.push_str(dim);
                 frame.push_str(&right_tag);
@@ -1867,6 +2223,25 @@ impl FrameRenderer {
                 format!("editing \u{00b7} {label}"),
                 "enter save \u{00b7} esc cancel".into(),
             )
+        } else if let Some((_, label)) = &state.deferring {
+            let today = chrono::Local::now().date_naive();
+            if let Some(d) = dates::parse_date_expr(&state.buffer, today) {
+                (
+                    format!(
+                        "defer \u{2192} {} ({})",
+                        d.format("%a, %b %-d"),
+                        d.format("%Y-%m-%d")
+                    ),
+                    "enter save \u{00b7} esc cancel".into(),
+                )
+            } else {
+                (
+                    format!("defer \u{00b7} {label} \u{00b7} tomorrow, fri, next week, +3d"),
+                    "esc cancel".into(),
+                )
+            }
+        } else if let Some(scope) = scope {
+            scope.status(&state.buffer)
         } else {
             match &state.mode {
                 ComposerMode::Today { date } if state.buffer.is_empty() => (
@@ -1885,7 +2260,7 @@ impl FrameRenderer {
                     let short: String = parent_preview.chars().take(width.saturating_sub(44)).collect();
                     (
                         format!("zoom \u{00b7} {date_label} \u{203a} {short}"),
-                        "shift+tab outdent \u{00b7} /today".into(),
+                        "esc / shift+tab exit zoom".into(),
                     )
                 }
                 ComposerMode::Node {
@@ -1905,6 +2280,7 @@ impl FrameRenderer {
                     format!("meeting \u{00b7} {title}"),
                     "/end save \u{00b7} tab nest \u{00b7} \u{2191} edit".into(),
                 ),
+                ComposerMode::Scope { .. } => (String::new(), String::new()),
             }
         };
 
@@ -1923,11 +2299,20 @@ impl FrameRenderer {
         frame.push_str(reset);
         total_rows += 1;
 
+        let available_rows = if state.scope.is_some() {
+            term_rows.saturating_sub(total_rows)
+        } else {
+            usize::MAX
+        };
         // Live match / autocomplete rows below status bar (when active)
         if done_open {
             let (selected, window_start, window_end) =
                 menu_window(state.done_items.len(), state.selected_idx);
-            for (i, item) in state.done_items[window_start..window_end].iter().enumerate() {
+            for (i, item) in state.done_items[window_start..window_end]
+                .iter()
+                .enumerate()
+                .take(available_rows)
+            {
                 let is_sel = (window_start + i) == selected;
                 frame.push('\n');
                 let row_text = if item.date_label.is_empty() {
@@ -1947,7 +2332,11 @@ impl FrameRenderer {
                 0
             };
             let window_end = (window_start + MAX_MENU_ITEMS).min(total_matches);
-            for (i, item) in state.wiki_items[window_start..window_end].iter().enumerate() {
+            for (i, item) in state.wiki_items[window_start..window_end]
+                .iter()
+                .enumerate()
+                .take(available_rows)
+            {
                 let is_sel = (window_start + i) == selected;
                 frame.push('\n');
                 let meta = if let Some(custom) = &item.custom_meta {
@@ -1999,7 +2388,11 @@ impl FrameRenderer {
                 0
             };
             let window_end = (window_start + MAX_MENU_ITEMS).min(total_matches);
-            for (i, spec) in menu[window_start..window_end].iter().enumerate() {
+            for (i, spec) in menu[window_start..window_end]
+                .iter()
+                .enumerate()
+                .take(available_rows)
+            {
                 let is_sel = (window_start + i) == selected;
                 frame.push('\n');
                 let left = if spec.usage.is_empty() {
@@ -2012,7 +2405,7 @@ impl FrameRenderer {
                 total_rows += 1;
             }
         } else if matches_visible {
-            for (i, item) in state.live_matches.iter().enumerate() {
+            for (i, item) in state.live_matches.iter().enumerate().take(available_rows) {
                 let is_sel = state.selected_match == Some(i);
                 frame.push('\n');
                 let icon = match item.kind {
@@ -2025,6 +2418,59 @@ impl FrameRenderer {
                     format!("  {icon} {}  {}", item.label, item.preview)
                 };
                 append_menu_row(&mut frame, &row_text, width, is_sel, dim, cyan, rev, reset);
+                total_rows += 1;
+            }
+        } else if let Some(scope) = scope {
+            let size = scope::scope_page_size(term_rows).min(available_rows);
+            let start = scope.window_start(size);
+            for (position, index) in scope
+                .filtered_indices
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(size)
+            {
+                let (row, priority, done) = scope.row(*index);
+                let selected = scope.selected == Some(position);
+                let priority_color = if self.use_color {
+                    match priority {
+                        Some(1) => "\x1b[1;31m",
+                        Some(2) => yellow,
+                        Some(3) => cyan,
+                        _ => "",
+                    }
+                } else {
+                    ""
+                };
+                frame.push('\n');
+                if selected {
+                    frame.push_str(rev);
+                    frame.push_str(cyan);
+                    frame.push('▸');
+                } else {
+                    frame.push(' ');
+                }
+                frame.push_str(reset);
+                if selected {
+                    frame.push_str(rev);
+                }
+                frame.push(' ');
+                let row_width = if let Some(priority) = priority {
+                    frame.push_str(priority_color);
+                    frame.push_str(&format!("p{priority} "));
+                    frame.push_str(reset);
+                    if selected {
+                        frame.push_str(rev);
+                    }
+                    width.saturating_sub(5)
+                } else {
+                    width.saturating_sub(2)
+                };
+                if done {
+                    frame.push_str(dim);
+                }
+                frame.extend(row.chars().filter(|ch| !ch.is_control()).take(row_width));
+                frame.push_str(reset);
                 total_rows += 1;
             }
         }
@@ -2074,7 +2520,9 @@ fn menu_window(total_matches: usize, selected_idx: usize) -> (usize, usize, usiz
 
 fn is_task_buffer(buffer: &str) -> bool {
     let trimmed = buffer.trim_start();
-    is_task_prefix(trimmed) || trimmed.starts_with("/todo ")
+    is_task_prefix(trimmed)
+        || trimmed.starts_with("/todo ")
+        || checkbox::has_trailing_todo(buffer)
 }
 
 fn is_task_prefix(trimmed: &str) -> bool {
@@ -2201,7 +2649,7 @@ pub mod unix_tty {
             if !self.active {
                 return;
             }
-            let _ = io::stdout().write_all(b"\x1b[?2004l\x1b[?25h");
+            let _ = io::stdout().write_all(b"\x1b[>4;0m\x1b[?2004l\x1b[?25h");
             let _ = io::stdout().flush();
             unsafe {
                 libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
@@ -2226,7 +2674,7 @@ pub mod unix_tty {
             if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            let _ = io::stdout().write_all(b"\x1b[?2004h");
+            let _ = io::stdout().write_all(b"\x1b[?2004h\x1b[>4;1m");
             let _ = io::stdout().flush();
             self.active = true;
             Ok(())
@@ -2240,15 +2688,19 @@ pub mod unix_tty {
     }
 
     pub fn term_width() -> usize {
+        term_size().0
+    }
+
+    pub fn term_size() -> (usize, usize) {
         let mut ws = MaybeUninit::<libc::winsize>::zeroed();
         let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, ws.as_mut_ptr()) };
         if rc == 0 {
             let ws = unsafe { ws.assume_init() };
-            if ws.ws_col > 0 {
-                return ws.ws_col as usize;
+            if ws.ws_col > 0 && ws.ws_row > 0 {
+                return (ws.ws_col as usize, ws.ws_row as usize);
             }
         }
-        80
+        (80, 24)
     }
 
     pub fn read_key_event() -> io::Result<Option<KeyEvent>> {
@@ -2257,7 +2709,8 @@ pub mod unix_tty {
         };
 
         match first {
-            b'\r' | b'\n' => Ok(Some(KeyEvent::Enter)),
+            b'\r' => Ok(Some(KeyEvent::Enter)),
+            b'\n' => Ok(Some(KeyEvent::Newline)),
             0x01 => Ok(Some(KeyEvent::CtrlA)),
             0x03 => Ok(Some(KeyEvent::CtrlC)),
             0x04 => Ok(Some(KeyEvent::CtrlD)),
@@ -2271,8 +2724,10 @@ pub mod unix_tty {
             0x10 => Ok(Some(KeyEvent::CtrlP)),
             0x12 => Ok(Some(KeyEvent::CtrlR)),
             0x13 => Ok(Some(KeyEvent::CtrlS)),
+            0x14 => Ok(Some(KeyEvent::CtrlT)),
             0x15 => Ok(Some(KeyEvent::CtrlU)),
             0x17 => Ok(Some(KeyEvent::CtrlW)),
+            0x18 => Ok(Some(KeyEvent::CtrlX)),
             0x1b => decode_escape(),
             b if b < 0x20 => read_key_event(),
             b => decode_utf8_char(b).map(|c| Some(KeyEvent::Char(c))),
@@ -2333,12 +2788,26 @@ pub mod unix_tty {
             "H" | "1~" => KeyEvent::Home,
             "F" | "4~" => KeyEvent::End,
             "3~" => KeyEvent::Delete,
+            "5~" => KeyEvent::PageUp,
+            "6~" => KeyEvent::PageDown,
             "Z" => KeyEvent::BackTab,
+            "1;2A" => KeyEvent::ShiftUp,
+            "1;2B" => KeyEvent::ShiftDown,
+            "1;3A" => KeyEvent::AltUp,
+            "1;3B" => KeyEvent::AltDown,
             "1;3D" => KeyEvent::AltLeft,
             "1;3C" => KeyEvent::AltRight,
             "1;5D" | "1;9D" => KeyEvent::WordLeft,
             "1;5C" | "1;9C" => KeyEvent::WordRight,
-            "13;2u" | "13;3u" | "27;2;13~" | "27;3;13~" => KeyEvent::Newline,
+            "13u" => KeyEvent::Enter,
+            "27u" => KeyEvent::Esc,
+            "9u" => KeyEvent::Tab,
+            "9;2u" => KeyEvent::BackTab,
+            "127u" => KeyEvent::Backspace,
+            "27;2;32~" | "32;2u" => KeyEvent::Char(' '),
+            "13;2u" | "13;3u" | "13;5u" | "27;2;13~" | "27;3;13~" | "27;5;13~" => {
+                KeyEvent::Newline
+            }
             _ => return read_key_event(),
         };
         Ok(Some(ev))
@@ -2441,6 +2910,8 @@ pub mod unix_tty {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::graph::SavedLink;
+    use crate::engine::CheckboxItem;
 
     struct MockCb {
         history_loaded: bool,
@@ -2522,6 +2993,269 @@ mod tests {
                 .cloned()
                 .collect()
         }
+    }
+
+    fn scoped_tasks(count: usize) -> ScopePanelState {
+        ScopePanelState::new(ScopeRows::Tasks(
+            (0..count)
+                .map(|index| {
+                    let text = if index == 350 {
+                        "Buy oat milk".into()
+                    } else {
+                        format!("task {index:04}")
+                    };
+                    ScopeTaskItem::new(
+                        CheckboxItem {
+                            ref_id: index.to_string(),
+                            text,
+                            path: "2026-12-06.md".into(),
+                            line: index as u32 + 1,
+                            done: false,
+                            priority: None,
+                        },
+                        String::new(),
+                        None,
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    #[test]
+    fn scoped_task_navigation_filters_and_submits_without_using_history() {
+        let mut state = ComposerState::new("Dec 7".into());
+        let mut cb = MockCb::default();
+        state.enter_scope(scoped_tasks(1_500), String::new(), &mut cb);
+        let toggle = |ref_id: &str| ComposerOutcome::ScopeToggleTask {
+            ref_id: ref_id.into(),
+        };
+        assert_eq!(state.scope.as_ref().unwrap().selected, Some(0));
+        assert_eq!(state.apply_key(KeyEvent::Char(' '), &mut cb), toggle("0"));
+        for ch in "buy milk".chars() {
+            assert_eq!(
+                state.apply_key(KeyEvent::Char(ch), &mut cb),
+                ComposerOutcome::Continue
+            );
+        }
+        let panel = state.scope.as_ref().unwrap();
+        assert_eq!(state.buffer, "buy milk");
+        assert_eq!(panel.filtered_indices, [350]);
+        assert_eq!(panel.selected, None);
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::ScopeCapture {
+                kind: ScopeKind::Tasks,
+                text: "buy milk".into()
+            }
+        );
+        state.apply_key(KeyEvent::Down, &mut cb);
+        assert_eq!(state.apply_key(KeyEvent::Enter, &mut cb), toggle("350"));
+        assert_eq!(state.apply_key(KeyEvent::CtrlX, &mut cb), toggle("350"));
+        assert_eq!(
+            state.apply_key(KeyEvent::CtrlS, &mut cb),
+            ComposerOutcome::ScopeCapture {
+                kind: ScopeKind::Tasks,
+                text: "buy milk".into()
+            }
+        );
+        state.apply_key(KeyEvent::CtrlP, &mut cb);
+        assert_eq!(state.scope.as_ref().unwrap().selected, None);
+        assert!(!cb.history_loaded);
+        assert_eq!(
+            state.apply_key(KeyEvent::Esc, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert_eq!(state.scope.as_ref().unwrap().selected, Some(0));
+        assert_eq!(state.scope.as_ref().unwrap().filtered_indices.len(), 1_500);
+        assert_eq!(
+            state.apply_key(KeyEvent::Esc, &mut cb),
+            ComposerOutcome::ExitScope
+        );
+    }
+
+    #[test]
+    fn scoped_task_keys_set_priorities_move_edit_and_page() {
+        let mut state = ComposerState::new("Dec 7".into());
+        let mut cb = MockCb::default();
+        state.enter_scope(scoped_tasks(30), String::new(), &mut cb);
+        for (before, key, after) in [
+            (None, KeyEvent::Tab, Some(3)),
+            (Some(3), KeyEvent::Tab, Some(2)),
+            (Some(2), KeyEvent::Tab, Some(1)),
+            (Some(1), KeyEvent::BackTab, Some(2)),
+            (Some(2), KeyEvent::BackTab, Some(3)),
+            (Some(3), KeyEvent::BackTab, None),
+        ] {
+            if let ScopeRows::Tasks(rows) = &mut state.scope.as_mut().unwrap().rows {
+                rows[0].item.priority = before;
+            }
+            assert_eq!(
+                state.apply_key(key, &mut cb),
+                ComposerOutcome::ScopeSetTaskPriority {
+                    ref_id: "0".into(),
+                    priority: after,
+                }
+            );
+        }
+        for (key, delta) in [
+            (KeyEvent::ShiftUp, -1),
+            (KeyEvent::AltUp, -1),
+            (KeyEvent::ShiftDown, 1),
+            (KeyEvent::AltDown, 1),
+        ] {
+            assert_eq!(
+                state.apply_key(key, &mut cb),
+                ComposerOutcome::ScopeMoveTask {
+                    ref_id: "0".into(),
+                    delta,
+                }
+            );
+        }
+        assert!(matches!(
+            state.apply_key(KeyEvent::CtrlE, &mut cb),
+            ComposerOutcome::ScopeEditItem(_)
+        ));
+        assert_eq!(
+            state.apply_key(KeyEvent::CtrlT, &mut cb),
+            ComposerOutcome::ScopeToggleShowCompleted
+        );
+        state.set_terminal_height(10);
+        state.apply_key(KeyEvent::PageDown, &mut cb);
+        let panel = state.scope.as_ref().unwrap();
+        assert_eq!((panel.selected, panel.scroll_offset), (Some(4), 1));
+        let mut out = Vec::new();
+        FrameRenderer::with_color(false)
+            .render_with_height(&mut out, &state, 80, 10)
+            .unwrap();
+        let frame = String::from_utf8(out).unwrap();
+        assert_eq!(frame.matches("[ ] task").count(), 4);
+        assert!(frame.contains("▸ [ ] task 0004"));
+        assert!(frame.contains("5/30"));
+        state.apply_key(KeyEvent::PageUp, &mut cb);
+        assert_eq!(state.scope.as_ref().unwrap().selected, Some(0));
+    }
+
+    #[test]
+    fn scoped_drafts_keep_scheduling_and_popup_dismissal() {
+        let mut state = ComposerState::new("Dec 7".into());
+        let mut cb = MockCb::default();
+        state.enter_scope(
+            scoped_tasks(2),
+            "pick up groceries tomorrow".into(),
+            &mut cb,
+        );
+        let tomorrow = chrono::Local::now().date_naive().succ_opt().unwrap();
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::ScopeCapture {
+                kind: ScopeKind::Tasks,
+                text: format!("pick up groceries [[{tomorrow}]]"),
+            }
+        );
+        state.enter_scope(scoped_tasks(1), "call home every week".into(), &mut cb);
+        assert!(state.task_recurrence.is_some());
+        state.enter_scope(scoped_tasks(1), "read [[thin".into(), &mut cb);
+        assert!(!state.wiki_items.is_empty());
+        assert_eq!(
+            state.apply_key(KeyEvent::Esc, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert_eq!(state.buffer, "read [[thin");
+        state.apply_key(KeyEvent::Esc, &mut cb);
+        assert!(state.buffer.is_empty());
+    }
+
+    #[test]
+    fn scoped_slash_commands_work_when_keystrokes_are_batched() {
+        let mut state = ComposerState::new("Dec 7".into());
+        let mut cb = MockCb::default();
+        state.enter_scope(scoped_tasks(1), String::new(), &mut cb);
+        state.apply_key(KeyEvent::TypeBurst("/links".into()), &mut cb);
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit("/links".into())
+        );
+        state.apply_key(KeyEvent::Paste("/links".into()), &mut cb);
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::ScopeCapture { kind: ScopeKind::Tasks, text: "/links".into() }
+        );
+    }
+
+    #[test]
+    fn scoped_links_open_a_match_or_save_a_url() {
+        let url = "https://example.com/reference";
+        let panel = ScopePanelState::new(ScopeRows::Links(vec![SavedLink {
+            docid: "link-doc".into(),
+            source_label: "design notes".into(),
+            path: "2026-12-07.md".into(),
+            line: 5,
+            url: url.into(),
+            label: Some("Design reference".into()),
+            context: "for Alice".into(),
+        }
+        .into()]));
+        let mut state = ComposerState::new("Dec 7".into());
+        let mut cb = MockCb::default();
+        state.enter_scope(panel, "ALICE reference".into(), &mut cb);
+        assert_eq!(state.scope.as_ref().unwrap().filtered_indices, [0]);
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::ScopeOpenLink(url.into())
+        );
+        state.apply_key(KeyEvent::Down, &mut cb);
+        assert_eq!(
+            state.apply_key(KeyEvent::CtrlE, &mut cb),
+            ComposerOutcome::ScopeEditItem(ScopeEditTarget::Block("link-doc".into()))
+        );
+        state.clear_scope_query(&mut cb);
+        state.apply_key(
+            KeyEvent::Paste("read https://example.com/new".into()),
+            &mut cb,
+        );
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::ScopeCapture {
+                kind: ScopeKind::Links,
+                text: "read https://example.com/new".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn scoped_notes_open_search_hits_or_capture_the_draft() {
+        let mut state = ComposerState::new("Dec 7".into());
+        let mut cb = MockCb::default();
+        let cached = SearchPopupItem {
+            kind: SearchItemKind::Block,
+            docid: "recent".into(),
+            title: "recent block".into(),
+            label: "today".into(),
+            preview: "recent block".into(),
+        };
+        state.enter_scope(
+            ScopePanelState::new(ScopeRows::Notes(vec![cached.clone()])),
+            String::new(),
+            &mut cb,
+        );
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::OpenSearchHit(cached)
+        );
+        state.apply_key(KeyEvent::Paste("thin".into()), &mut cb);
+        assert_eq!(state.scope.as_ref().unwrap().selected, None);
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::ScopeCapture {
+                kind: ScopeKind::Notes,
+                text: "thin".into(),
+            }
+        );
+        state.apply_key(KeyEvent::Down, &mut cb);
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::OpenSearchHit(cb.search_hits[0].clone())
+        );
     }
 
     #[test]
@@ -3000,7 +3734,10 @@ mod tests {
 
     #[test]
     fn natural_gestures_inline_edit_and_meeting_indent_work_cleanly() {
-        assert_eq!(SLASH_COMMANDS.len(), 12);
+        for name in ["/tasks", "/links", "/notes", "/done", "/clear"] {
+            assert!(SLASH_COMMANDS.iter().any(|command| command.name == name));
+        }
+        assert!(!SLASH_COMMANDS.iter().any(|command| command.name == "/todo"));
         assert!(MEET_SLASH_COMMANDS.iter().any(|c| c.name == "/connect"));
         assert!(MEET_SLASH_COMMANDS.iter().any(|c| c.name == "/undo"));
         assert!(MEET_SLASH_COMMANDS.iter().any(|c| c.name == "/redo"));
@@ -3083,5 +3820,208 @@ mod tests {
             ComposerOutcome::CancelEdit
         );
         assert!(!state.is_inline_editing());
+    }
+
+    #[test]
+    fn zoom_exits_on_esc_or_empty_enter_and_clear_and_search_work() {
+        assert!(SLASH_COMMANDS.iter().any(|c| c.name == "/clear"));
+        assert!(MEET_SLASH_COMMANDS.iter().any(|c| c.name == "/clear"));
+        let search_spec = SLASH_COMMANDS.iter().find(|c| c.name == "/search").unwrap();
+        assert!(!search_spec.takes_args);
+
+        let mut state = ComposerState::new("Dec 8".into());
+        let mut cb = MockCb::default();
+
+        // Newline (Shift+Enter) nests a bullet on line 1.
+        for ch in "Meeting notes".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        state.apply_key(KeyEvent::Newline, &mut cb);
+        assert_eq!(state.buffer, "Meeting notes\n  - ");
+        state.clear_buffer();
+
+        // Zoom exits cleanly on Esc or empty Enter.
+        state.set_mode(ComposerMode::Zoom {
+            date_label: "2026-12-08".into(),
+            path: "2026-12-08.md".into(),
+            parent_line: 3,
+            parent_preview: "Parent".into(),
+        });
+        assert_eq!(
+            state.apply_key(KeyEvent::Esc, &mut cb),
+            ComposerOutcome::OutdentFocus
+        );
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::OutdentFocus
+        );
+
+        let mut renderer = FrameRenderer::with_color(false);
+        let mut zoom_out = Vec::new();
+        renderer.render(&mut zoom_out, &state, 80).unwrap();
+        assert!(String::from_utf8(zoom_out)
+            .unwrap()
+            .contains("esc / shift+tab exit zoom"));
+
+        // Bare /search activates explicit `?` live search.
+        state.set_mode(ComposerMode::Today {
+            date: "Dec 8".into(),
+        });
+        state.open_live_search();
+        assert!(state.is_explicit_search());
+        assert_eq!(state.buffer, "?");
+    }
+
+    #[test]
+    fn scope_defer_and_todo_alias_to_tasks_work() {
+        let mut state = ComposerState::new("Dec 8".into());
+        let mut cb = MockCb::default();
+
+        // Typing /todo highlights /tasks in the slash menu (no duplicate /todo entry).
+        for ch in "/todo".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        let cmds = state.filtered_commands();
+        assert_eq!(cmds.first().map(|s| s.name), Some("/tasks"));
+        state.clear_buffer();
+
+        // Ctrl+R inside tasks mode opens defer prompt, parses date, and restores filter.
+        state.enter_scope(scoped_tasks(3), "task".into(), &mut cb);
+        state.apply_key(KeyEvent::Down, &mut cb);
+        assert_eq!(state.scope.as_ref().unwrap().selected, Some(0));
+        assert_eq!(
+            state.apply_key(KeyEvent::CtrlR, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert!(state.is_deferring());
+        for ch in "tomorrow".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        let mut defer_out = Vec::new();
+        FrameRenderer::with_color(false)
+            .render(&mut defer_out, &state, 80)
+            .unwrap();
+        let defer_frame = String::from_utf8(defer_out).unwrap();
+        assert!(defer_frame.contains("  defer › tomorrow"), "{defer_frame}");
+        assert!(defer_frame.contains("defer → "), "{defer_frame}");
+
+        let tomorrow = chrono::Local::now().date_naive().succ_opt().unwrap();
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::ScopeDeferTask {
+                ref_id: "0".into(),
+                date: tomorrow,
+            }
+        );
+        assert!(!state.is_deferring());
+        assert_eq!(state.buffer, "task");
+
+        // Esc cancels defer cleanly.
+        assert_eq!(
+            state.apply_key(KeyEvent::CtrlR, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert!(state.is_deferring());
+        assert_eq!(
+            state.apply_key(KeyEvent::Esc, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert!(!state.is_deferring());
+        assert_eq!(state.buffer, "task");
+    }
+
+    #[test]
+    fn meeting_todo_bracket_expansion_and_trailing_todo_conversion() {
+        let mut state = ComposerState::new("Dec 8".into());
+        let mut cb = MockCb::default();
+        let tomorrow = (chrono::Local::now().date_naive() + chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        // Normal mode still resolves /todo -> /tasks.
+        for ch in "/todo".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(
+            state.filtered_commands().first().map(|s| s.name),
+            Some("/tasks")
+        );
+        state.clear_buffer();
+
+        // Meeting mode matches /todo and expands bare `/todo` + Tab or Enter to `[ ] `.
+        state.set_mode(ComposerMode::Meeting {
+            title: "Standup".into(),
+            indent_level: 0,
+        });
+        for ch in "/todo".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(
+            state.filtered_commands().first().map(|s| s.name),
+            Some("/todo")
+        );
+        assert_eq!(
+            state.apply_key(KeyEvent::Tab, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert_eq!(state.buffer, "[ ] ");
+        assert_eq!(state.cursor, 4);
+
+        // Empty `[ ] ` on Enter prompts for text rather than submitting an empty task.
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert!(state.notice.is_some());
+        state.clear_buffer();
+
+        for ch in "/todo".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert_eq!(state.buffer, "[ ] ");
+        assert_eq!(state.cursor, 4);
+        state.clear_buffer();
+
+        // Trailing `/todo` + Enter converts text and resolves natural dates cleanly.
+        for ch in "Follow up with Sarah tomorrow /todo".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert!(state.task_date.is_some());
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit(format!("[ ] Follow up with Sarah [[{tomorrow}]]"))
+        );
+
+        // Trailing `/todo` + Tab converts inline so the user can keep editing.
+        for ch in "Follow up with Sarah /todo".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(
+            state.apply_key(KeyEvent::Tab, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert_eq!(state.buffer, "[ ] Follow up with Sarah");
+        assert_eq!(state.cursor, state.buffer.len());
+        state.clear_buffer();
+
+        // Inline edit (via Up arrow on previous meeting line) + ` tomorrow /todo` + Enter converts it.
+        state.enter_inline_edit(
+            "meeting line 1".into(),
+            "Follow up with Sarah".into(),
+            false,
+            &mut cb,
+        );
+        for ch in " tomorrow /todo".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert!(state.task_date.is_some());
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::CommitEdit(format!("[ ] Follow up with Sarah [[{tomorrow}]]"))
+        );
     }
 }
