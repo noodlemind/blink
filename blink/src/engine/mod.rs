@@ -23,6 +23,7 @@ use crate::adapters::graph::{
     UnlinkedHit,
 };
 use crate::adapters::maintenance;
+use crate::adapters::meeting::{self, MeetingSection, MeetingSuggestion};
 use crate::adapters::paths::AppPaths;
 use crate::adapters::ripgrep;
 use crate::adapters::session::{self, SessionContext};
@@ -401,7 +402,10 @@ impl Blink {
             None
         };
 
-        let linked = self.linked_references_for(&node.title, &node.aliases)?;
+        let mut linked = self.linked_references_for(&node.title, &node.aliases)?;
+        for hit in &mut linked {
+            meeting::enrich_meeting_backlink_children(&self.substrate, hit);
+        }
 
         #[cfg(feature = "sqlite-index")]
         let unlinked: Vec<UnlinkedHit> = self
@@ -543,6 +547,33 @@ impl Blink {
 
     pub fn recover_sessions(&self) -> io::Result<u32> {
         session::recover_all(&self.paths, &self.substrate)
+    }
+
+    pub fn list_meeting_suggestions(
+        &self,
+        query: &str,
+        today: chrono::NaiveDate,
+    ) -> Vec<MeetingSuggestion> {
+        meeting::list_meeting_suggestions(&self.substrate, query, today)
+    }
+
+    pub fn ensure_meeting_section(
+        &self,
+        path: &Path,
+        meeting_line: u32,
+        section: MeetingSection,
+    ) -> io::Result<u32> {
+        if let Some(rec) = meeting::inspect_meeting_at(&self.substrate, path, meeting_line)? {
+            let existing = match section {
+                MeetingSection::Prep => rec.prep_line,
+                MeetingSection::Notes => rec.notes_line,
+            };
+            if let Some(line) = existing {
+                return Ok(line);
+            }
+        }
+        let note = self.capture_under(path, meeting_line, section.as_heading())?;
+        Ok(note.line_start)
     }
 
     pub fn list_open_checkboxes(

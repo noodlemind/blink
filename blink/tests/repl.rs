@@ -857,3 +857,70 @@ fn done_by_docid_hash_index_zoom_unzoom_clear_and_bare_search_work() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn future_meeting_prep_notes_recurring_and_nested_backlinks_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    let today = chrono::Local::now().date_naive();
+    let tomorrow = today + chrono::Duration::days(1);
+    let next_week_day = today + chrono::Duration::days(7);
+
+    let input = concat!(
+        "/meet [[Handler Component]] Product Requirements Discussion tomorrow 10:00\n",
+        "Ask @X about Y\n",
+        "/todo Confirm API deadline\n",
+        "/end\n",
+        "/meet [[Handler Component]] Product Requirements Discussion\n",
+        "Check migration path\n",
+        "/notes\n",
+        "X confirmed Q2 target\n",
+        "/end\n",
+        "/meet [[Handler Component]] Product Requirements Discussion in 7 days 10:00\n",
+        "Follow up on Q2 milestone\n",
+        "/end\n",
+        "/page Handler Component\n",
+        "/quit\n"
+    );
+
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    assert!(!text_out.contains("error:"), "{text_out}");
+    assert!(text_out.contains("session: [[Handler Component]] Product Requirements Discussion · prep"));
+    assert!(text_out.contains("Prep:"));
+    assert!(text_out.contains("Ask @X about Y"));
+    assert!(text_out.contains("Linked References (2)"), "{text_out}");
+    assert!(text_out.contains("- Prep"), "{text_out}");
+    assert!(text_out.contains("- Notes"), "{text_out}");
+    assert!(text_out.contains("X confirmed Q2 target"), "{text_out}");
+
+    let eng = Blink::with_home(root);
+    let today_day = eng.open_day(today).unwrap();
+    assert!(
+        today_day.entries.is_empty(),
+        "future meeting prep must not clutter today's file: {:?}",
+        today_day.entries
+    );
+
+    let tmr_day = eng.open_day(tomorrow).unwrap();
+    assert_eq!(tmr_day.entries.len(), 1, "resuming should not duplicate block");
+    let tmr_body = &tmr_day.entries[0].body;
+    assert!(tmr_body.contains("📝 [[Handler Component]] Product Requirements Discussion (10:00)"));
+    assert!(!tmr_body.contains("[[[["), "must never double-wrap existing links: {tmr_body}");
+    assert!(tmr_body.contains("  - Prep\n    - Ask @X about Y"));
+    assert!(tmr_body.contains("Confirm API deadline ^"));
+    assert!(tmr_body.contains("Check migration path"));
+    assert!(tmr_body.contains("  - Notes\n    - X confirmed Q2 target"));
+
+    let next_day = eng.open_day(next_week_day).unwrap();
+    assert_eq!(next_day.entries.len(), 1);
+    assert!(next_day.entries[0]
+        .body
+        .contains("  - Prep\n    - Follow up on Q2 milestone"));
+}

@@ -24,13 +24,12 @@ use crate::adapters::dates;
 use crate::adapters::graph::{DayView, NodeKind, NodeView, UnlinkedHit};
 #[cfg(unix)]
 use crate::adapters::graph::NodeSummary;
+use crate::adapters::meeting::{self, MeetingSection, MeetingSuggestion};
 #[cfg(unix)]
 use crate::adapters::paths::AppPaths;
-use crate::adapters::session::{self, SessionContext};
+use crate::adapters::session;
 use crate::adapters::templates;
-use crate::engine::{
-    apply_session_line, Blink, CheckboxListOptions, RecallOptions, SessionAction,
-};
+use crate::engine::{Blink, CheckboxListOptions, RecallOptions};
 
 #[cfg(unix)]
 use super::composer::unix_tty::{has_pending_input, read_key_event, term_size, term_width, RawTerminal};
@@ -95,7 +94,10 @@ pub enum ReplCommand {
     TodoAdd(String),
     TodoDonePicker,
     TodoDone(String),
-    Meet { title: String },
+    Meet(Option<String>),
+    MeetEnd,
+    MeetCancel,
+    MeetPrep,
     Reindex,
     Recover,
     HomeShow,
@@ -230,6 +232,12 @@ impl ReplCommand {
                     Self::LinkUnlinked(rest.to_string())
                 }
             }
+            "/tag" => {
+                let Some(token) = session::format_tag_token(rest) else {
+                    return Self::Usage("usage: /tag <name>".into());
+                };
+                Self::LinkUnlinked(token)
+            }
             "/backlinks" | "/bl" => {
                 if rest.is_empty() {
                     Self::Usage("usage: /backlinks <node>".into())
@@ -360,13 +368,15 @@ impl ReplCommand {
                 }
             }
             "/meet" => {
-                let title = if rest.is_empty() {
-                    "Session".to_string()
+                if rest.is_empty() {
+                    Self::Meet(None)
                 } else {
-                    rest.to_string()
-                };
-                Self::Meet { title }
+                    Self::Meet(Some(rest.to_string()))
+                }
             }
+            "/end" => Self::MeetEnd,
+            "/cancel" => Self::MeetCancel,
+            "/prep" => Self::MeetPrep,
             "/reindex" => Self::Reindex,
             "/recover" => Self::Recover,
             "/home" => {
@@ -427,6 +437,19 @@ fn parse_get(rest: &str) -> ReplCommand {
 }
 
 #[derive(Debug, Clone)]
+struct MeetingZoomContext {
+    title: String,
+    path: PathBuf,
+    date: NaiveDate,
+    meeting_line: u32,
+    section: MeetingSection,
+    date_label: String,
+    time_label: Option<String>,
+    nested_depth: usize,
+    created_in_session: bool,
+}
+
+#[derive(Debug, Clone)]
 enum ReplFocus {
     Today,
     Scope(ScopeKind),
@@ -439,6 +462,7 @@ enum ReplFocus {
         path: PathBuf,
         parent_line: u32,
         parent_preview: String,
+        meeting: Option<MeetingZoomContext>,
     },
     Node {
         title: String,
@@ -482,11 +506,6 @@ enum PendingInlineEdit {
         original_raw: String,
         base_indent: String,
         had_bullet: bool,
-        existing_ref: Option<String>,
-    },
-    MeetingLine {
-        index: usize,
-        indent_level: usize,
         existing_ref: Option<String>,
     },
 }
@@ -543,7 +562,6 @@ struct ReplState {
     redo_stack: Vec<UndoEntry>,
     nav_back: Vec<NavLocation>,
     nav_forward: Vec<NavLocation>,
-    meeting: Option<SessionContext>,
 }
 
 impl ReplState {
@@ -564,7 +582,19 @@ impl ReplState {
             redo_stack: Vec::new(),
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
-            meeting: None,
+        }
+    }
+
+    fn is_in_meeting(&self) -> bool {
+        matches!(self.focus, ReplFocus::Zoom { meeting: Some(_), .. })
+    }
+
+    fn meeting_indent(&self) -> Option<usize> {
+        match &self.focus {
+            ReplFocus::Zoom {
+                meeting: Some(m), ..
+            } => Some(m.nested_depth),
+            _ => None,
         }
     }
 
@@ -635,12 +665,6 @@ impl ReplState {
     }
 
     fn to_composer_mode(&self) -> ComposerMode {
-        if let Some(ctx) = self.meeting.as_ref() {
-            return ComposerMode::Meeting {
-                title: ctx.title.clone(),
-                indent_level: ctx.indent_level,
-            };
-        }
         match &self.focus {
             ReplFocus::Today => ComposerMode::Today {
                 date: self.today_date.clone(),
@@ -655,10 +679,20 @@ impl ReplState {
                 label: label.clone(),
             },
             ReplFocus::Zoom {
+                meeting: Some(m), ..
+            } => ComposerMode::Meeting {
+                title: m.title.clone(),
+                section: m.section,
+                date_label: m.date_label.clone(),
+                time_label: m.time_label.clone(),
+                indent_level: m.nested_depth,
+            },
+            ReplFocus::Zoom {
                 date_label,
                 path,
                 parent_line,
                 parent_preview,
+                meeting: None,
             } => ComposerMode::Zoom {
                 date_label: date_label.clone(),
                 path: path.clone(),
@@ -774,6 +808,11 @@ where
                 }
             })
             .collect()
+    }
+
+    fn meet_suggestions(&mut self, query: &str) -> Vec<MeetingSuggestion> {
+        let eng = get_or_init(self.engine, self.init_opt);
+        eng.list_meeting_suggestions(query, Local::now().date_naive())
     }
 }
 
@@ -942,6 +981,23 @@ where
                 }
                 render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
+            ComposerOutcome::OpenMeeting {
+                path,
+                meeting_line,
+                section,
+            } => {
+                renderer.clear(&mut stdout)?;
+                write!(stdout, "\x1b]133;C\x07")?;
+                let eng = get_or_init(&mut engine, &mut init_opt);
+                if let Err(err) =
+                    open_existing_meeting_at(&mut stdout, &mut state, eng, &path, meeting_line, section, use_color)
+                {
+                    writeln!(stdout, "error: {err}")?;
+                }
+                write!(stdout, "\x1b]133;D\x07")?;
+                composer.set_mode(state.to_composer_mode());
+                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
+            }
             ComposerOutcome::OpenSearchHit(item) => {
                 renderer.clear(&mut stdout)?;
                 match item.kind {
@@ -1104,19 +1160,6 @@ where
                 render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::UndoLast => {
-                if let Some(ctx) = state.meeting.as_mut() {
-                    let msg = match ctx.undo() {
-                        Some(m) => {
-                            let _ = ctx.persist_recovery();
-                            m
-                        }
-                        None => "nothing to undo".into(),
-                    };
-                    composer.set_mode(state.to_composer_mode());
-                    composer.notice = Some(msg);
-                    render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
-                    continue;
-                }
                 renderer.clear(&mut stdout)?;
                 let eng = get_or_init(&mut engine, &mut init_opt);
                 match perform_undo(&mut state, eng) {
@@ -1194,7 +1237,10 @@ where
                     let _ = append_history_if_new(&eng.paths().state().join("history"), &text);
                 }
                 write!(stdout, "\x1b]133;D\x07")?;
-                if composer.done_items.is_empty() && !composer.is_inline_editing() {
+                if composer.done_items.is_empty()
+                    && composer.meet_items.is_empty()
+                    && !composer.is_inline_editing()
+                {
                     composer.set_mode(state.to_composer_mode());
                 }
                 render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
@@ -1203,67 +1249,47 @@ where
                 renderer.clear(&mut stdout)?;
                 write!(stdout, "\x1b]133;C\x07")?;
 
-                let in_meeting = state.meeting.is_some();
-                let should_quit = if in_meeting {
-                    if matches!(line.trim(), "/clear" | "/cls") {
+                let parsed = match ReplCommand::parse(&line) {
+                    ReplCommand::TodoList => ReplCommand::EnterScope {
+                        kind: ScopeKind::Tasks,
+                        query: String::new(),
+                    },
+                    ReplCommand::Links(query) => ReplCommand::EnterScope {
+                        kind: ScopeKind::Links,
+                        query,
+                    },
+                    other => other,
+                };
+                if !matches!(
+                    parsed,
+                    ReplCommand::Noop | ReplCommand::Quit | ReplCommand::Clear
+                ) {
+                    composer.push_history(&line);
+                    if let Some(eng) = engine.as_ref() {
+                        let _ = append_history_file(&eng.paths().state().join("history"), &line);
+                    }
+                }
+                if !matches!(
+                    parsed,
+                    ReplCommand::Noop
+                        | ReplCommand::Capture(_)
+                        | ReplCommand::Omnibar(_)
+                        | ReplCommand::SearchInteractive
+                        | ReplCommand::Clear
+                        | ReplCommand::Quit
+                ) && !line.trim().is_empty()
+                {
+                    let meet_indent = state
+                        .meeting_indent()
+                        .map(|d| if line.trim_start().starts_with('/') { 0 } else { d });
+                    echo_submitted_command(&mut stdout, &line, meet_indent, use_color)?;
+                }
+                let should_quit = match parsed {
+                    ReplCommand::Clear => {
                         write!(stdout, "\x1b[3J\x1b[2J\x1b[H")?;
                         stdout.flush()?;
                         false
-                    } else {
-                        let indent_level = if line.trim_start().starts_with('/') {
-                            0
-                        } else {
-                            state.meeting.as_ref().map_or(0, |ctx| ctx.indent_level)
-                        };
-                        if !line.trim().is_empty() {
-                            echo_submitted_command(
-                                &mut stdout,
-                                &line,
-                                Some(indent_level),
-                                use_color,
-                            )?;
-                        }
-                        execute_meeting_line(&mut stdout, &mut state, &mut engine, &mut init_opt, &line)?
                     }
-                } else {
-                    let parsed = match ReplCommand::parse(&line) {
-                        ReplCommand::TodoList => ReplCommand::EnterScope {
-                            kind: ScopeKind::Tasks,
-                            query: String::new(),
-                        },
-                        ReplCommand::Links(query) => ReplCommand::EnterScope {
-                            kind: ScopeKind::Links,
-                            query,
-                        },
-                        other => other,
-                    };
-                    if !matches!(
-                        parsed,
-                        ReplCommand::Noop | ReplCommand::Quit | ReplCommand::Clear
-                    ) {
-                        composer.push_history(&line);
-                        if let Some(eng) = engine.as_ref() {
-                            let _ = append_history_file(&eng.paths().state().join("history"), &line);
-                        }
-                    }
-                    if !matches!(
-                        parsed,
-                        ReplCommand::Noop
-                            | ReplCommand::Capture(_)
-                            | ReplCommand::Omnibar(_)
-                            | ReplCommand::SearchInteractive
-                            | ReplCommand::Clear
-                            | ReplCommand::Quit
-                    ) && !line.trim().is_empty()
-                    {
-                        echo_submitted_command(&mut stdout, &line, None, use_color)?;
-                    }
-                    match parsed {
-                        ReplCommand::Clear => {
-                            write!(stdout, "\x1b[3J\x1b[2J\x1b[H")?;
-                            stdout.flush()?;
-                            false
-                        }
                         ReplCommand::SearchInteractive => {
                             if matches!(state.focus, ReplFocus::Scope(_)) {
                                 state.push_nav_before(&NavLocation::Today);
@@ -1275,6 +1301,23 @@ where
                         }
                         ReplCommand::Unzoom => {
                             outdent_current_focus(&mut state, &mut composer);
+                            false
+                        }
+                        ReplCommand::EnterScope { kind, query }
+                            if kind == ScopeKind::Notes
+                                && query.trim().is_empty()
+                                && state.is_in_meeting() =>
+                        {
+                            let eng = get_or_init(&mut engine, &mut init_opt);
+                            if let Err(err) = switch_meeting_section(
+                                &mut stdout,
+                                &mut state,
+                                eng,
+                                MeetingSection::Notes,
+                                use_color,
+                            ) {
+                                writeln!(stdout, "error: {err}")?;
+                            }
                             false
                         }
                         ReplCommand::EnterScope { kind, query } => {
@@ -1368,6 +1411,27 @@ where
                             }
                             false
                         }
+                        ReplCommand::Meet(None) => {
+                            let items = {
+                                let mut cb = InteractiveCallbacks {
+                                    engine: &mut engine,
+                                    init_opt: &mut init_opt,
+                                };
+                                cb.meet_suggestions("")
+                            };
+                            if !composer.open_meet_picker(items) {
+                                execute_normal_command(
+                                    &mut stdout,
+                                    &mut state,
+                                    &mut engine,
+                                    &mut init_opt,
+                                    ReplCommand::Meet(Some("Session".into())),
+                                    true,
+                                    use_color,
+                                )?;
+                            }
+                            false
+                        }
                         ReplCommand::TemplateNew(ref name) => {
                             let eng = get_or_init(&mut engine, &mut init_opt);
                             match eng.create_template(name) {
@@ -1443,7 +1507,6 @@ where
                             }
                             quit
                         }
-                    }
                 };
 
                 if should_quit {
@@ -1452,10 +1515,11 @@ where
 
                 write!(stdout, "\x1b]133;D\x07")?;
                 if composer.done_items.is_empty()
+                    && composer.meet_items.is_empty()
                     && !composer.is_inline_editing()
                     && !composer.is_explicit_search()
                 {
-                    if state.meeting.is_some() && composer.scope.is_some() {
+                    if state.is_in_meeting() && composer.scope.is_some() {
                         composer.set_mode(state.to_composer_mode());
                     } else {
                         scope::sync_focus(
@@ -1515,27 +1579,22 @@ where
 
     for line in reader.lines() {
         let line = line?;
-
-        let should_quit = if state.meeting.is_some() {
-            execute_meeting_line(&mut writer, &mut state, &mut engine, &mut init_opt, &line)?
-        } else {
-            let cmd = ReplCommand::parse(&line);
-            execute_normal_command(
-                &mut writer,
-                &mut state,
-                &mut engine,
-                &mut init_opt,
-                cmd,
-                false,
-                false,
-            )?
-        };
+        let cmd = ReplCommand::parse(&line);
+        let should_quit = execute_normal_command(
+            &mut writer,
+            &mut state,
+            &mut engine,
+            &mut init_opt,
+            cmd,
+            false,
+            false,
+        )?;
 
         if should_quit {
             break;
         }
 
-        let prompt = if state.meeting.is_some() {
+        let prompt = if state.is_in_meeting() {
             MEET_PROMPT_STR
         } else {
             PROMPT_STR
@@ -1545,58 +1604,6 @@ where
     }
 
     Ok(())
-}
-
-fn execute_meeting_line<W, F>(
-    writer: &mut W,
-    state: &mut ReplState,
-    engine: &mut Option<Blink>,
-    init_opt: &mut Option<F>,
-    line: &str,
-) -> Result<bool, Box<dyn std::error::Error>>
-where
-    W: Write,
-    F: FnOnce() -> Blink,
-{
-    let ctx = state.meeting.as_mut().expect("meeting context present");
-    match apply_session_line(ctx, line) {
-        SessionAction::Continue => {
-            if let Err(err) = ctx.persist_recovery() {
-                writeln!(writer, "error: {err}")?;
-            }
-        }
-        SessionAction::End => {
-            let finished = state.meeting.take().unwrap();
-            state.pending_edit = None;
-            if !finished.cancelled && !finished.buffer.is_empty() {
-                let eng = get_or_init(engine, init_opt);
-                if let Err(err) = eng.save_session(&finished) {
-                    writeln!(writer, "error: {err}")?;
-                } else {
-                    let _ = finished.clear_recovery();
-                    writeln!(writer, "\u{2713}")?;
-                }
-            } else {
-                let _ = finished.clear_recovery();
-            }
-        }
-        SessionAction::Cancel => {
-            let cancelled = state.meeting.take().unwrap();
-            state.pending_edit = None;
-            let _ = cancelled.clear_recovery();
-            writeln!(writer, "cancelled")?;
-        }
-        SessionAction::Updated(msg) => {
-            if let Err(err) = ctx.persist_recovery() {
-                writeln!(writer, "error: {err}")?;
-            }
-            writeln!(writer, "{msg}")?;
-        }
-        SessionAction::Message(msg) | SessionAction::Unknown(msg) => {
-            writeln!(writer, "{msg}")?;
-        }
-    }
-    Ok(false)
 }
 
 fn execute_normal_command<W, F>(
@@ -1766,7 +1773,10 @@ where
             }
         }
         ReplCommand::EnterScope { kind, query } => {
-            if interactive {
+            if kind == ScopeKind::Notes && query.trim().is_empty() && state.is_in_meeting() {
+                let eng = get_or_init(engine, init_opt);
+                switch_meeting_section(writer, state, eng, MeetingSection::Notes, use_color)?;
+            } else if interactive {
                 state.push_nav_before(&NavLocation::Scope(kind));
                 state.focus = ReplFocus::Scope(kind);
             } else {
@@ -1828,6 +1838,7 @@ where
                         path: res.path,
                         parent_line: res.line_start,
                         parent_preview: preview,
+                        meeting: None,
                     };
                 }
                 Err(err) => writeln!(writer, "error: {err}")?,
@@ -2256,43 +2267,8 @@ where
             }
         }
         ReplCommand::TodoAdd(text) => {
-            let eng = get_or_init(engine, init_opt);
-            let today = Local::now().date_naive();
             let raw_cb = normalize_checkbox_capture(&text).unwrap_or_else(|| format!("- [ ] {text}"));
-            let scheduled = if interactive {
-                raw_cb
-            } else {
-                dates::apply_task_scheduling(&raw_cb, today)
-            };
-            let checkbox = create_checkbox_ref(&scheduled);
-            match eng.capture_raw(&checkbox) {
-                Ok(note) => {
-                    record_daily_capture(state, &note);
-                    let entry_idx =
-                        if matches!(state.focus, ReplFocus::Today | ReplFocus::Day { .. }) {
-                            state.last_docids.push(note.docid.clone());
-                            Some(state.last_docids.len())
-                        } else {
-                            None
-                        };
-                    if interactive {
-                        echo_captured_block(
-                            writer,
-                            &note.docid,
-                            &note.note_text,
-                            entry_idx,
-                            use_color,
-                        )?;
-                    } else {
-                        writeln!(writer, "\u{2713} #{}", note.docid)?;
-                    }
-                }
-                Err(err) => writeln!(
-                    writer,
-                    "error: {}",
-                    super::app::format_store_write_error(&err, &eng.paths().root)
-                )?,
-            }
+            capture_into_focus(writer, state, engine, init_opt, &raw_cb, interactive, use_color)?;
         }
         ReplCommand::TodoDonePicker => {
             let eng = get_or_init(engine, init_opt);
@@ -2371,14 +2347,59 @@ where
                 }
             }
         }
-        ReplCommand::Meet { title } => {
+        ReplCommand::Meet(arg_opt) => {
             let eng = get_or_init(engine, init_opt);
-            match eng.begin_session(title.clone()) {
-                Ok(ctx) => {
-                    state.meeting = Some(ctx);
-                    writeln!(writer, "session: {title} · /end to save · /cancel to discard")?;
+            open_or_create_meeting(writer, state, eng, arg_opt.as_deref(), use_color)?;
+        }
+        ReplCommand::MeetPrep => {
+            if state.is_in_meeting() {
+                let eng = get_or_init(engine, init_opt);
+                switch_meeting_section(writer, state, eng, MeetingSection::Prep, use_color)?;
+            } else {
+                writeln!(
+                    writer,
+                    "start or open a meeting first (e.g. /meet <title> tomorrow)"
+                )?;
+            }
+        }
+        ReplCommand::MeetEnd => {
+            if state.is_in_meeting() {
+                pop_meeting_focus(state);
+                writeln!(writer, "\u{2713}")?;
+            } else {
+                writeln!(writer, "not inside a meeting (use /quit to exit blink)")?;
+            }
+        }
+        ReplCommand::MeetCancel => {
+            if let ReplFocus::Zoom {
+                meeting: Some(m), ..
+            } = state.focus.clone()
+            {
+                if m.created_in_session {
+                    let eng = get_or_init(engine, init_opt);
+                    if let Ok(res) = eng.substrate().read(&ReadRequest::file(&m.path)) {
+                        if let Some(entry) = parse_entries(&res.body, &m.path)
+                            .into_iter()
+                            .find(|e| e.line_start == m.meeting_line)
+                        {
+                            let _ = eng.mutate(&Mutation::DeleteEntry {
+                                docid: entry.docid,
+                                expected_body: entry.body,
+                            });
+                            eng.refresh_paths(std::slice::from_ref(&m.path));
+                        }
+                    }
+                    pop_meeting_focus(state);
+                    writeln!(writer, "cancelled")?;
+                } else {
+                    pop_meeting_focus(state);
+                    writeln!(
+                        writer,
+                        "meeting kept \u{00b7} use /undo to revert individual lines"
+                    )?;
                 }
-                Err(err) => writeln!(writer, "error: {err}")?,
+            } else {
+                writeln!(writer, "not inside a meeting")?;
             }
         }
         ReplCommand::Reindex => {
@@ -2539,6 +2560,12 @@ where
             } else {
                 text.to_string()
             };
+            if file_date(path).is_some() {
+                let (note, undo_replace) =
+                    capture_under_with_block_undo(eng, path, *parent_line, &payload)?;
+                record_zoom_capture(writer, state, &note, undo_replace, interactive, use_color)?;
+                return Ok(());
+            }
             eng.capture_under(path, *parent_line, &payload)
         }
         ReplFocus::Node { title, path, .. } => {
@@ -2634,6 +2661,350 @@ where
             super::app::format_store_write_error(&err, &eng.paths().root)
         )?,
     }
+    Ok(())
+}
+
+struct ZoomBlockUndo {
+    new_docid: String,
+    before_body: String,
+}
+
+fn capture_under_with_block_undo(
+    eng: &Blink,
+    path: &Path,
+    parent_line: u32,
+    payload: &str,
+) -> Result<(crate::engine::NoteRef, Option<ZoomBlockUndo>), Box<dyn std::error::Error>> {
+    let before = eng
+        .substrate()
+        .read(&ReadRequest::file(path))
+        .ok()
+        .and_then(|res| {
+            parse_entries(&res.body, path)
+                .into_iter()
+                .find(|e| e.line_start <= parent_line && parent_line <= e.line_end)
+                .map(|e| (e.line_start, e.body))
+        });
+
+    let note = eng.capture_under(path, parent_line, payload)?;
+
+    let undo_replace = before.and_then(|(entry_line_start, before_body)| {
+        let after_res = eng.substrate().read(&ReadRequest::file(path)).ok()?;
+        let after_entry = parse_entries(&after_res.body, path)
+            .into_iter()
+            .find(|e| e.line_start == entry_line_start)?;
+        Some(ZoomBlockUndo {
+            new_docid: after_entry.docid,
+            before_body,
+        })
+    });
+
+    Ok((note, undo_replace))
+}
+
+fn record_zoom_capture<W: Write>(
+    writer: &mut W,
+    state: &mut ReplState,
+    note: &crate::engine::NoteRef,
+    undo_replace: Option<ZoomBlockUndo>,
+    interactive: bool,
+    use_color: bool,
+) -> io::Result<()> {
+    state.last_captured = Some((note.docid.clone(), note.note_text.clone()));
+    state.last_capture = Some(LastCaptureTarget {
+        docid: note.docid.clone(),
+        path: note.filepath.clone(),
+        line_start: note.line_start,
+        line_end: note.line_end,
+        is_daily_entry: false,
+        raw_text: note.note_text.clone(),
+    });
+    if let Some(undo) = undo_replace {
+        state.record_undo(UndoEntry::ReplaceBlock {
+            new_docid: undo.new_docid,
+            before_body: undo.before_body,
+        });
+    } else {
+        state.record_undo(UndoEntry::Capture {
+            docid: note.docid.clone(),
+            body: note.note_text.clone(),
+            target_date: file_date(&note.filepath),
+        });
+    }
+    if interactive {
+        echo_captured_block(writer, &note.docid, &note.note_text, None, use_color)?;
+    } else {
+        writeln!(writer, "\u{2713} #{}", note.docid)?;
+    }
+    Ok(())
+}
+
+fn pop_meeting_focus(state: &mut ReplState) {
+    if let ReplFocus::Zoom {
+        meeting: Some(m), ..
+    } = &state.focus
+    {
+        let pops = m.nested_depth + 1;
+        let mut prev = ReplFocus::Today;
+        for _ in 0..pops {
+            prev = state.zoom_stack.pop().unwrap_or(ReplFocus::Today);
+        }
+        state.focus = prev;
+    }
+}
+
+fn print_meeting_banner<W: Write>(
+    writer: &mut W,
+    title: &str,
+    section: MeetingSection,
+    date_label: &str,
+    time_label: Option<&str>,
+    prep_items: &[String],
+    use_color: bool,
+) -> io::Result<()> {
+    let when = match time_label {
+        Some(t) => format!("{date_label} \u{00b7} {t}"),
+        None => date_label.to_string(),
+    };
+    writeln!(
+        writer,
+        "session: {title} \u{00b7} {} ({when}) \u{00b7} esc or /end to exit",
+        section.label()
+    )?;
+    if !prep_items.is_empty() {
+        let (dim, reset) = if use_color {
+            ("\x1b[2m", "\x1b[0m")
+        } else {
+            ("", "")
+        };
+        writeln!(writer, "  {dim}Prep:{reset}")?;
+        for item in prep_items {
+            writeln!(writer, "    {dim}{item}{reset}")?;
+        }
+    }
+    Ok(())
+}
+
+fn open_existing_meeting_at<W: Write>(
+    writer: &mut W,
+    state: &mut ReplState,
+    eng: &Blink,
+    path: &Path,
+    meeting_line: u32,
+    section: MeetingSection,
+    use_color: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(rec) = meeting::inspect_meeting_at(eng.substrate(), path, meeting_line)? else {
+        writeln!(writer, "meeting no longer exists")?;
+        return Ok(());
+    };
+    let section_line = eng.ensure_meeting_section(path, meeting_line, section)?;
+    pop_meeting_focus(state);
+
+    let today = Local::now().date_naive();
+    let date_label = meeting::format_relative_date_time(rec.date, today, None);
+    state.zoom_stack.push(state.focus.clone());
+    state.focus = ReplFocus::Zoom {
+        date_label: rec.date.format("%Y-%m-%d").to_string(),
+        path: rec.path.clone(),
+        parent_line: section_line,
+        parent_preview: format!("{} \u{00b7} {}", rec.display_title, section.label()),
+        meeting: Some(MeetingZoomContext {
+            title: rec.display_title.clone(),
+            path: rec.path.clone(),
+            date: rec.date,
+            meeting_line: rec.meeting_line,
+            section,
+            date_label: date_label.clone(),
+            time_label: rec.scheduled_time.clone(),
+            nested_depth: 0,
+            created_in_session: false,
+        }),
+    };
+    print_meeting_banner(
+        writer,
+        &rec.display_title,
+        section,
+        &date_label,
+        rec.scheduled_time.as_deref(),
+        &rec.prep_items,
+        use_color,
+    )?;
+    Ok(())
+}
+
+fn open_or_create_meeting<W: Write>(
+    writer: &mut W,
+    state: &mut ReplState,
+    eng: &Blink,
+    arg_opt: Option<&str>,
+    use_color: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let today = Local::now().date_naive();
+    let raw = arg_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Session");
+
+    if raw.chars().all(|c| c.is_ascii_digit()) {
+        let docid = state.resolve_target(raw);
+        if let Ok(read) = eng.substrate().read(&ReadRequest::docid(&docid, 0)) {
+            if let Some(rec) = meeting::inspect_meeting_at(eng.substrate(), &read.path, read.line_start)? {
+                let sec = if rec.date > today {
+                    MeetingSection::Prep
+                } else {
+                    MeetingSection::Notes
+                };
+                return open_existing_meeting_at(
+                    writer,
+                    state,
+                    eng,
+                    &rec.path,
+                    rec.meeting_line,
+                    sec,
+                    use_color,
+                );
+            }
+        }
+    }
+
+    let spec = meeting::parse_meeting_spec(raw, today);
+    let target_date = spec.date.unwrap_or(match &state.focus {
+        ReplFocus::Day { date, .. } => *date,
+        _ => today,
+    });
+    let desired_section = if spec.force_prep || target_date > today {
+        MeetingSection::Prep
+    } else {
+        MeetingSection::Notes
+    };
+
+    if let Some(rec) = meeting::find_meeting_on_date(eng.substrate(), target_date, &spec.title)? {
+        return open_existing_meeting_at(
+            writer,
+            state,
+            eng,
+            &rec.path,
+            rec.meeting_line,
+            desired_section,
+            use_color,
+        );
+    }
+
+    if spec.date.is_none() && target_date == today {
+        if let Some(rec) = meeting::find_next_upcoming_meeting(eng.substrate(), today, &spec.title)? {
+            let sec = if spec.force_prep || rec.date > today {
+                MeetingSection::Prep
+            } else {
+                MeetingSection::Notes
+            };
+            return open_existing_meeting_at(
+                writer,
+                state,
+                eng,
+                &rec.path,
+                rec.meeting_line,
+                sec,
+                use_color,
+            );
+        }
+    }
+
+    let time_opt = spec.time.clone().or_else(|| {
+        if desired_section == MeetingSection::Notes && target_date == today {
+            Some(Local::now().format("%H:%M").to_string())
+        } else {
+            None
+        }
+    });
+    let header = meeting::format_meeting_header(&spec.formatted_title, time_opt.as_deref());
+    let payload = format!("{header}\n  - {}", desired_section.as_heading());
+    let note = eng.capture_raw_for_date(target_date, &payload)?;
+    let meeting_line = note.line_start;
+    let section_line = note.line_start + 1;
+
+    pop_meeting_focus(state);
+    let date_label = meeting::format_relative_date_time(target_date, today, None);
+    state.zoom_stack.push(state.focus.clone());
+    state.focus = ReplFocus::Zoom {
+        date_label: target_date.format("%Y-%m-%d").to_string(),
+        path: note.filepath.clone(),
+        parent_line: section_line,
+        parent_preview: format!("{} \u{00b7} {}", spec.display_title, desired_section.label()),
+        meeting: Some(MeetingZoomContext {
+            title: spec.display_title.clone(),
+            path: note.filepath,
+            date: target_date,
+            meeting_line,
+            section: desired_section,
+            date_label: date_label.clone(),
+            time_label: time_opt.clone(),
+            nested_depth: 0,
+            created_in_session: true,
+        }),
+    };
+    print_meeting_banner(
+        writer,
+        &spec.display_title,
+        desired_section,
+        &date_label,
+        time_opt.as_deref(),
+        &[],
+        use_color,
+    )?;
+    Ok(())
+}
+
+fn switch_meeting_section<W: Write>(
+    writer: &mut W,
+    state: &mut ReplState,
+    eng: &Blink,
+    target_section: MeetingSection,
+    use_color: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ReplFocus::Zoom {
+        meeting: Some(ctx), ..
+    } = state.focus.clone()
+    else {
+        writeln!(writer, "not inside a meeting")?;
+        return Ok(());
+    };
+    if ctx.section == target_section && ctx.nested_depth == 0 {
+        writeln!(writer, "already in {} section", target_section.label())?;
+        return Ok(());
+    }
+    let section_line = eng.ensure_meeting_section(&ctx.path, ctx.meeting_line, target_section)?;
+    let prep_items = meeting::inspect_meeting_at(eng.substrate(), &ctx.path, ctx.meeting_line)?
+        .map(|r| r.prep_items)
+        .unwrap_or_default();
+
+    for _ in 0..ctx.nested_depth {
+        state.zoom_stack.pop();
+    }
+    let mut updated_ctx = ctx.clone();
+    updated_ctx.section = target_section;
+    updated_ctx.nested_depth = 0;
+    state.focus = ReplFocus::Zoom {
+        date_label: ctx.date.format("%Y-%m-%d").to_string(),
+        path: ctx.path,
+        parent_line: section_line,
+        parent_preview: format!("{} \u{00b7} {}", ctx.title, target_section.label()),
+        meeting: Some(updated_ctx),
+    };
+    let show_prep = if target_section == MeetingSection::Notes {
+        prep_items.as_slice()
+    } else {
+        &[]
+    };
+    print_meeting_banner(
+        writer,
+        &ctx.title,
+        target_section,
+        &ctx.date_label,
+        ctx.time_label.as_deref(),
+        show_prep,
+        use_color,
+    )?;
     Ok(())
 }
 
@@ -2822,6 +3193,7 @@ fn edit_node_in_editor<W: Write>(
     Ok(())
 }
 
+
 fn edit_target_in_editor<W, F>(
     writer: &mut W,
     state: &mut ReplState,
@@ -2943,6 +3315,7 @@ where
     Ok(())
 }
 
+
 fn resolve_zoom_docid(eng: &Blink, state: &ReplState, target_opt: Option<&str>) -> Option<String> {
     if let Some(raw) = target_opt {
         return Some(state.resolve_target(raw));
@@ -3015,6 +3388,7 @@ fn echo_captured_block<W: Write>(
     Ok(())
 }
 
+
 fn get_or_init<'a, F>(engine: &'a mut Option<Blink>, init_opt: &mut Option<F>) -> &'a Blink
 where
     F: FnOnce() -> Blink,
@@ -3084,6 +3458,7 @@ fn render_rollover_summary<W: Write>(
     Ok(())
 }
 
+
 #[cfg(any(unix, test))]
 fn has_markdown_entries(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -3142,6 +3517,7 @@ fn render_todo_list<W: Write>(
     }
     Ok(())
 }
+
 
 struct UndoResult {
     message: String,
@@ -3789,21 +4165,6 @@ fn open_inline_edit_last<F>(
 ) where
     F: FnOnce() -> Blink,
 {
-    if let Some(ctx) = state.meeting.as_ref() {
-        let Some((index, indent_level, clean_text, existing_ref)) = ctx.last_editable_line() else {
-            composer.notice = Some("nothing in meeting buffer to edit yet".into());
-            return;
-        };
-        let is_task = existing_ref.is_some() || is_task_text(&clean_text);
-        state.pending_edit = Some(PendingInlineEdit::MeetingLine {
-            index,
-            indent_level,
-            existing_ref,
-        });
-        composer.enter_inline_edit(format!("meeting line {}", index + 1), clean_text, is_task, cb);
-        return;
-    }
-
     if let Some(last) = state.last_capture.clone() {
         if last.is_daily_entry {
             let read_res = {
@@ -3884,21 +4245,6 @@ where
     };
 
     match pending {
-        PendingInlineEdit::MeetingLine {
-            index,
-            indent_level,
-            existing_ref,
-        } => {
-            if let Some(ctx) = state.meeting.as_mut() {
-                if let Some(preview) =
-                    ctx.replace_line(index, indent_level, trimmed, existing_ref.as_deref(), today)
-                {
-                    let _ = ctx.persist_recovery();
-                    writeln!(writer, "  {dim}\u{21b3} {preview}{reset}")?;
-                }
-            }
-            Ok(None)
-        }
         PendingInlineEdit::DailyEntry {
             docid,
             original_body,
@@ -4015,13 +4361,34 @@ fn indent_last_target<F>(
 ) where
     F: FnOnce() -> Blink,
 {
-    if let Some(ctx) = state.meeting.as_mut() {
-        let notice = match ctx.indent() {
-            Some(lvl) => format!("nesting at level {lvl} \u{00b7} shift+tab or enter to outdent"),
-            None => "add a meeting line first before nesting".into(),
+    if let ReplFocus::Zoom {
+        meeting: Some(m), ..
+    } = state.focus.clone()
+    {
+        let Some(last) = state
+            .last_capture
+            .clone()
+            .filter(|lc| lc.path == m.path && lc.line_start > m.meeting_line && !lc.is_daily_entry)
+        else {
+            composer.notice = Some("capture a meeting line first before nesting".into());
+            return;
+        };
+        let preview = extract_title(&hide_checkbox_ref(&last.raw_text));
+        let mut next_m = m.clone();
+        next_m.nested_depth = (next_m.nested_depth + 1).min(6);
+        let lvl = next_m.nested_depth;
+        state.zoom_stack.push(state.focus.clone());
+        state.focus = ReplFocus::Zoom {
+            date_label: m.date.format("%Y-%m-%d").to_string(),
+            path: last.path,
+            parent_line: last.line_start,
+            parent_preview: preview,
+            meeting: Some(next_m),
         };
         composer.set_mode(state.to_composer_mode());
-        composer.notice = Some(notice);
+        composer.notice = Some(format!(
+            "nesting at level {lvl} \u{00b7} shift+tab or esc to outdent"
+        ));
         return;
     }
 
@@ -4062,6 +4429,7 @@ fn indent_last_target<F>(
         path: target_path,
         parent_line: target_line,
         parent_preview: preview.clone(),
+        meeting: None,
     };
     composer.set_mode(state.to_composer_mode());
     composer.notice = Some(format!("nesting under: {preview} \u{00b7} shift+tab outdent"));
@@ -4069,25 +4437,18 @@ fn indent_last_target<F>(
 
 #[cfg(unix)]
 fn outdent_current_focus(state: &mut ReplState, composer: &mut ComposerState) {
-    if let Some(ctx) = state.meeting.as_mut() {
-        if ctx.outdent() {
-            let lvl = ctx.indent_level;
-            composer.set_mode(state.to_composer_mode());
-            composer.notice = Some(if lvl == 0 {
-                "back to meeting top level".into()
-            } else {
-                format!("outdented to level {lvl}")
-            });
-        } else {
-            composer.notice = Some("already at meeting top level".into());
-        }
-        return;
-    }
-
     if matches!(state.focus, ReplFocus::Zoom { .. }) {
         state.focus = state.zoom_stack.pop().unwrap_or(ReplFocus::Today);
         composer.set_mode(state.to_composer_mode());
-        composer.notice = Some("outdented".into());
+        composer.notice = Some(match &state.focus {
+            ReplFocus::Zoom {
+                meeting: Some(m), ..
+            } if m.nested_depth > 0 => format!("outdented to level {}", m.nested_depth),
+            ReplFocus::Zoom {
+                meeting: Some(_), ..
+            } => "back to meeting top level".into(),
+            _ => "outdented".into(),
+        });
     } else {
         composer.notice = Some("not inside a nested block".into());
     }
@@ -4118,6 +4479,7 @@ fn open_and_focus_node<W: Write>(
     }
     Ok(())
 }
+
 
 fn navigate_to_location<W: Write>(
     writer: &mut W,
@@ -4161,6 +4523,7 @@ fn navigate_to_location<W: Write>(
                         path: path.clone(),
                         parent_line: entry.line_start,
                         parent_preview: preview,
+                        meeting: None,
                     };
                     return Ok(());
                 }
@@ -4265,6 +4628,7 @@ fn print_repl_matches<W: Write>(
     Ok(())
 }
 
+
 fn echo_submitted_command<W: Write>(
     writer: &mut W,
     line: &str,
@@ -4293,6 +4657,7 @@ fn echo_submitted_command<W: Write>(
     }
     Ok(())
 }
+
 
 #[cfg(unix)]
 fn clip_chars(s: &str, max_chars: usize) -> String {
@@ -4400,6 +4765,7 @@ fn print_interactive_help<W: Write>(writer: &mut W, use_color: bool, width: usiz
     Ok(())
 }
 
+
 fn focus_and_render_day<W: Write>(
     writer: &mut W,
     state: &mut ReplState,
@@ -4423,6 +4789,7 @@ fn focus_and_render_day<W: Write>(
     }
     Ok(())
 }
+
 
 fn render_day_view<W: Write>(
     writer: &mut W,
@@ -4503,6 +4870,7 @@ fn render_day_view<W: Write>(
     }
     Ok(())
 }
+
 
 fn open_url_in_browser(url: &str) -> io::Result<()> {
     #[cfg(target_os = "macos")]
