@@ -924,3 +924,52 @@ fn future_meeting_prep_notes_recurring_and_nested_backlinks_work_end_to_end() {
         .body
         .contains("  - Prep\n    - Follow up on Q2 milestone"));
 }
+
+#[test]
+fn trailing_meet_with_date_and_time_range_schedules_prep_on_target_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let today = chrono::Local::now().date_naive();
+    let tomorrow = today.succ_opt().unwrap();
+
+    let input = concat!(
+        "Product Requirement Discussion tomorrow 10:00 \u{2013} 13:00 /meet\n",
+        "Confirm scope\n",
+        "/end\n",
+        "/quit\n"
+    );
+    let mut out = Vec::new();
+    run_repl_with_io(
+        std::io::Cursor::new(input.as_bytes()),
+        &mut out,
+        || Blink::with_home(root.to_path_buf()),
+    )
+    .unwrap();
+
+    let text_out = String::from_utf8(out).unwrap();
+    assert!(!text_out.contains("error:"), "{text_out}");
+    assert!(
+        text_out.contains("session: Product Requirement Discussion · prep (Tomorrow · 10:00-13:00)"),
+        "{text_out}"
+    );
+
+    let eng = Blink::with_home(root.to_path_buf());
+    let today_day = eng.open_day(today).unwrap();
+    assert!(
+        today_day.entries.is_empty(),
+        "trailing /meet must not capture into today's file: {:?}",
+        today_day.entries
+    );
+
+    let tmr_day = eng.open_day(tomorrow).unwrap();
+    assert_eq!(tmr_day.entries.len(), 1);
+    let tmr_body = &tmr_day.entries[0].body;
+    assert!(
+        tmr_body.contains("- 📝 [[Product Requirement Discussion]] (10:00-13:00)"),
+        "{tmr_body}"
+    );
+    assert!(
+        tmr_body.contains("  - Prep\n    - Confirm scope"),
+        "{tmr_body}"
+    );
+}

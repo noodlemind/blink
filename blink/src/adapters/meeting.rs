@@ -210,17 +210,95 @@ fn parse_time_token(token: &str) -> Option<String> {
     Some(format!("{hour:02}:{min:02}"))
 }
 
+pub fn strip_trailing_meet(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("++")
+        || trimmed.len() <= 5
+    {
+        return None;
+    }
+    let split_at = trimmed.len() - 5;
+    if !trimmed.is_char_boundary(split_at) {
+        return None;
+    }
+    let (before, suffix) = trimmed.split_at(split_at);
+    if !suffix.eq_ignore_ascii_case("/meet") {
+        return None;
+    }
+    if !before.chars().last().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let args = before.trim();
+    if args.is_empty() {
+        None
+    } else {
+        Some(args.to_string())
+    }
+}
+
+fn strip_single_time(tokens: &[&str]) -> Option<(usize, String)> {
+    let last = *tokens.last()?;
+    if tokens.len() >= 2 && (last.eq_ignore_ascii_case("am") || last.eq_ignore_ascii_case("pm")) {
+        let combined = format!("{}{}", tokens[tokens.len() - 2], last);
+        if let Some(parsed) = parse_time_token(&combined) {
+            return Some((2, parsed));
+        }
+    }
+    parse_time_token(last).map(|parsed| (1, parsed))
+}
+
+fn parse_compact_time_range(token: &str) -> Option<String> {
+    let (start, end) = token.trim().split_once(['-', '\u{2013}', '\u{2014}'])?;
+    let s = parse_time_token(start.trim())?;
+    let e = parse_time_token(end.trim())?;
+    Some(format!("{s}-{e}"))
+}
+
+fn is_time_range_separator(tok: &str) -> bool {
+    matches!(tok, "-" | "\u{2013}" | "\u{2014}") || tok.eq_ignore_ascii_case("to")
+}
+
+fn optional_time_prefix(tokens: &[&str], idx: usize) -> usize {
+    if idx >= 2
+        && (tokens[idx - 1].eq_ignore_ascii_case("at")
+            || tokens[idx - 1].eq_ignore_ascii_case("from"))
+    {
+        1
+    } else {
+        0
+    }
+}
+
 fn strip_trailing_time(tokens: &[&str]) -> (usize, Option<String>) {
     if tokens.len() < 2 {
         return (0, None);
     }
-    let Some(parsed) = parse_time_token(tokens[tokens.len() - 1]) else {
+    if let Some(range) = parse_compact_time_range(tokens[tokens.len() - 1]) {
+        let prefix = optional_time_prefix(tokens, tokens.len() - 1);
+        return (1 + prefix, Some(range));
+    }
+    let Some((end_used, end_time)) = strip_single_time(tokens) else {
         return (0, None);
     };
-    if tokens.len() >= 3 && tokens[tokens.len() - 2].eq_ignore_ascii_case("at") {
-        (2, Some(parsed))
+    if tokens.len() > end_used + 1 && is_time_range_separator(tokens[tokens.len() - end_used - 1]) {
+        if let Some((start_used, start_time)) =
+            strip_single_time(&tokens[..tokens.len() - end_used - 1])
+        {
+            let total_used = start_used + 1 + end_used;
+            if total_used < tokens.len() {
+                let prefix = optional_time_prefix(tokens, tokens.len() - total_used);
+                return (total_used + prefix, Some(format!("{start_time}-{end_time}")));
+            }
+        }
+    }
+    if end_used < tokens.len() {
+        let prefix = optional_time_prefix(tokens, tokens.len() - end_used);
+        (end_used + prefix, Some(end_time))
     } else {
-        (1, Some(parsed))
+        (0, None)
     }
 }
 
@@ -298,11 +376,11 @@ pub fn parse_meeting_spec(raw: &str, today: NaiveDate) -> ParsedMeetingSpec {
 
 fn parse_header_time_paren(inner: &str) -> Option<(Option<String>, bool)> {
     let trimmed = inner.trim();
-    if let Some((start, end)) = trimmed.split_once('-') {
+    if let Some((start, end)) = trimmed.split_once(['-', '\u{2013}', '\u{2014}']) {
         let s = parse_time_token(start.trim())?;
         let e = parse_time_token(end.trim())?;
         if !e.is_empty() {
-            return Some((Some(s), true));
+            return Some((Some(format!("{s}-{e}")), true));
         }
     }
     let s = parse_time_token(trimmed)?;
@@ -582,7 +660,7 @@ pub fn list_meeting_suggestions(
             bucket1.push(rec);
         } else if rec.date == today {
             active_keys.insert(rec.match_key.clone());
-            if rec.notes_count == 0 && !rec.has_end_time {
+            if rec.notes_count == 0 {
                 bucket1.push(rec);
             } else {
                 bucket2.push(rec);
@@ -835,5 +913,104 @@ mod tests {
                 "  - [ ] Confirm SLA",
             ]
         );
+    }
+
+    #[test]
+    fn strip_trailing_meet_and_time_ranges_work_cleanly() {
+        assert_eq!(
+            strip_trailing_meet("Product Requirement Discussion tomorrow 10:00 \u{2013} 13:00 /meet"),
+            Some("Product Requirement Discussion tomorrow 10:00 \u{2013} 13:00".into())
+        );
+        assert_eq!(
+            strip_trailing_meet("  Standup tomorrow 10:00 /MEET  "),
+            Some("Standup tomorrow 10:00".into())
+        );
+        assert_eq!(strip_trailing_meet("/meet foo"), None);
+        assert_eq!(strip_trailing_meet("//foo /meet"), None);
+        assert_eq!(strip_trailing_meet("++ foo /meet"), None);
+        assert_eq!(strip_trailing_meet("https://example.com/meet"), None);
+        assert_eq!(strip_trailing_meet("docs/meet"), None);
+        assert_eq!(strip_trailing_meet("line1\nline2 /meet"), None);
+        assert_eq!(strip_trailing_meet("/meet"), None);
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let tomorrow = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+
+        let en_dash = parse_meeting_spec(
+            "Product Requirement Discussion tomorrow 10:00 \u{2013} 13:00",
+            today,
+        );
+        assert_eq!(en_dash.title, "Product Requirement Discussion");
+        assert_eq!(en_dash.date, Some(tomorrow));
+        assert_eq!(en_dash.time.as_deref(), Some("10:00-13:00"));
+
+        let hyphen = parse_meeting_spec("Product Requirement Discussion tomorrow 10:00 - 13:00", today);
+        assert_eq!(hyphen.title, "Product Requirement Discussion");
+        assert_eq!(hyphen.date, Some(tomorrow));
+        assert_eq!(hyphen.time.as_deref(), Some("10:00-13:00"));
+
+        let compact = parse_meeting_spec("Sync tomorrow 10:00-13:00", today);
+        assert_eq!(compact.title, "Sync");
+        assert_eq!(compact.date, Some(tomorrow));
+        assert_eq!(compact.time.as_deref(), Some("10:00-13:00"));
+
+        let compact_ampm = parse_meeting_spec("Sync tomorrow 10am-1pm", today);
+        assert_eq!(compact_ampm.title, "Sync");
+        assert_eq!(compact_ampm.date, Some(tomorrow));
+        assert_eq!(compact_ampm.time.as_deref(), Some("10:00-13:00"));
+
+        let to_kw = parse_meeting_spec("Sync tomorrow from 10am to 1pm", today);
+        assert_eq!(to_kw.title, "Sync");
+        assert_eq!(to_kw.date, Some(tomorrow));
+        assert_eq!(to_kw.time.as_deref(), Some("10:00-13:00"));
+
+        let split_ampm = parse_meeting_spec("Sync tomorrow 10:00 am - 1:30 pm", today);
+        assert_eq!(split_ampm.title, "Sync");
+        assert_eq!(split_ampm.date, Some(tomorrow));
+        assert_eq!(split_ampm.time.as_deref(), Some("10:00-13:30"));
+
+        let single_ampm = parse_meeting_spec("Sync tomorrow at 2:30 pm", today);
+        assert_eq!(single_ampm.title, "Sync");
+        assert_eq!(single_ampm.date, Some(tomorrow));
+        assert_eq!(single_ampm.time.as_deref(), Some("14:30"));
+
+        let hdr = parse_meeting_header(
+            "- 📝 [[Product Requirement Discussion]] (10:00-13:00)",
+        )
+        .unwrap();
+        assert_eq!(hdr.scheduled_time.as_deref(), Some("10:00-13:00"));
+        assert!(hdr.has_end_time);
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = MarkdownSubstrate::new(NotebookPaths::new(dir.path().to_path_buf()));
+        let past = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        sub.capture(
+            &CaptureRequest::raw("- 📝 [[Old Topic]] (09:00)\n  - Notes\n    - done")
+                .with_target(CaptureTarget::Date(past)),
+        )
+        .unwrap();
+        sub.capture(
+            &CaptureRequest::raw(
+                "- 📝 [[Product Requirement Discussion]] (10:00-13:00)\n  - Prep\n    - Agenda",
+            )
+            .with_target(CaptureTarget::Date(today)),
+        )
+        .unwrap();
+
+        let suggestions = list_meeting_suggestions(&sub, "", today);
+        assert_eq!(suggestions.len(), 2);
+        assert!(matches!(
+            suggestions[0].kind,
+            MeetingSuggestionKind::Existing {
+                date,
+                section: MeetingSection::Notes,
+                ..
+            } if date == today
+        ));
+        assert_eq!(suggestions[0].date_label, "Today · 10:00-13:00");
+        assert!(matches!(
+            suggestions[1].kind,
+            MeetingSuggestionKind::RecurringTitle { last_date } if last_date == past
+        ));
     }
 }

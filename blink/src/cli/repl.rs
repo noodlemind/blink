@@ -137,6 +137,9 @@ impl ReplCommand {
             if let Some(converted) = convert_trailing_todo(trimmed) {
                 return Self::Capture(converted);
             }
+            if let Some(meet_args) = meeting::strip_trailing_meet(trimmed) {
+                return Self::Meet(Some(meet_args));
+            }
         }
 
         // Pasted multiline text stays literal capture (never parsed as a slash command).
