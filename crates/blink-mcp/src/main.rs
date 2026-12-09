@@ -173,14 +173,45 @@ fn call_tool(
     default_nb: Option<&str>,
     engines: &mut HashMap<String, Blink>,
 ) -> Result<Value, Value> {
-    let nb_key = args
-        .get("notebook")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(default_nb)
-        .unwrap_or("")
-        .to_string();
+    let nb_key = if let Some(raw_val) = args.get("notebook") {
+        if raw_val.is_null() {
+            default_nb.unwrap_or("").to_string()
+        } else {
+            let raw_nb = raw_val.as_str().map(str::trim).ok_or_else(|| {
+                tool_error("E_INVALID_INPUT", "", "`notebook` must be a string")
+            })?;
+            if raw_nb.is_empty() {
+                return Err(tool_error(
+                    "E_INVALID_INPUT",
+                    "",
+                    "`notebook` cannot be empty",
+                ));
+            }
+            let allow_paths = std::env::var("BLINK_MCP_ALLOW_PATH_NOTEBOOK")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+            if !allow_paths {
+                if blink::adapters::paths::looks_like_filesystem_path(raw_nb) {
+                    return Err(tool_error(
+                        "E_INVALID_INPUT",
+                        raw_nb,
+                        "filesystem notebook paths are disallowed over MCP unless BLINK_MCP_ALLOW_PATH_NOTEBOOK=1",
+                    ));
+                }
+                blink::adapters::config::validate_notebook_name(raw_nb).map_err(|msg| {
+                    tool_error(
+                        "E_INVALID_INPUT",
+                        raw_nb,
+                        format!(
+                            "filesystem notebook paths are disallowed over MCP unless BLINK_MCP_ALLOW_PATH_NOTEBOOK=1: {msg}"
+                        ),
+                    )
+                })?;
+            }
+            raw_nb.to_string()
+        }
+    } else {
+        default_nb.unwrap_or("").to_string()
+    };
 
     if !engines.contains_key(&nb_key) {
         if engines.len() >= 64 {
@@ -403,7 +434,10 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "notebook": { "type": "string" },
+                    "notebook": {
+                        "type": "string",
+                        "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)"
+                    },
                     "path": { "type": "string" },
                     "content": { "type": "string" },
                     "expect_rev": { "type": "string" },
@@ -418,7 +452,10 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "notebook": { "type": "string" },
+                    "notebook": {
+                        "type": "string",
+                        "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)"
+                    },
                     "target": { "type": "string" },
                     "backlinks": { "type": "boolean" }
                 },
@@ -431,7 +468,10 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "notebook": { "type": "string" },
+                    "notebook": {
+                        "type": "string",
+                        "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)"
+                    },
                     "target": { "type": "string" },
                     "expect_rev": { "type": "string" },
                     "prop_ops": { "type": "array" },
@@ -446,7 +486,10 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "notebook": { "type": "string" },
+                    "notebook": {
+                        "type": "string",
+                        "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)"
+                    },
                     "target": { "type": "string" },
                     "expect_rev": { "type": "string" },
                     "new_path": { "type": "string" },
@@ -465,7 +508,10 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "notebook": { "type": "string" },
+                    "notebook": {
+                        "type": "string",
+                        "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)"
+                    },
                     "target": { "type": "string" },
                     "expect_rev": { "type": "string" },
                     "reason": { "type": "string" },
@@ -480,7 +526,10 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "notebook": { "type": "string" },
+                    "notebook": {
+                        "type": "string",
+                        "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)"
+                    },
                     "where": { "type": "object" },
                     "prefix": { "type": "string" },
                     "limit": { "type": "integer" }
@@ -493,7 +542,10 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "notebook": { "type": "string" },
+                    "notebook": {
+                        "type": "string",
+                        "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)"
+                    },
                     "query": { "type": "string" },
                     "where": { "type": "object" },
                     "prefix": { "type": "string" },
@@ -507,7 +559,10 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "notebook": { "type": "string" },
+                    "notebook": {
+                        "type": "string",
+                        "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)"
+                    },
                     "target": { "type": "string" },
                     "depth": { "type": "integer" }
                 },
@@ -520,7 +575,10 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "notebook": { "type": "string" },
+                    "notebook": {
+                        "type": "string",
+                        "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)"
+                    },
                     "target": { "type": "string" },
                     "op": { "type": "string" },
                     "actor": { "type": "string" },
@@ -538,7 +596,10 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "notebook": { "type": "string" },
+                    "notebook": {
+                        "type": "string",
+                        "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)"
+                    },
                     "target": { "type": "string" }
                 }
             }
@@ -549,7 +610,10 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "notebook": { "type": "string" }
+                    "notebook": {
+                        "type": "string",
+                        "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)"
+                    }
                 }
             }
         }
@@ -589,6 +653,7 @@ fn tool_error(code: &str, nb: &str, message: impl Into<String>) -> Value {
     json!({
         "ok": false,
         "notebook": nb,
+        "content_trust": "untrusted",
         "error": {
             "code": code,
             "message": message.into()

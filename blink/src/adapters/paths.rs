@@ -172,7 +172,7 @@ pub fn resolve_registry_target(home: &Path, raw: &Path) -> io::Result<PathBuf> {
     Ok(normalize_path_lexical(&abs))
 }
 
-fn looks_like_filesystem_path(raw: &str) -> bool {
+pub fn looks_like_filesystem_path(raw: &str) -> bool {
     if raw == "~"
         || raw.starts_with("~/")
         || raw.starts_with("~\\")

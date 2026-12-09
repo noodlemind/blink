@@ -420,3 +420,121 @@ fn unix_hard_link_append_and_find_symlink_guards() {
         assert!(matches!(cap_err, CoreError::InvalidInput(_)));
     }
 }
+
+#[test]
+fn cross_platform_hard_link_reserved_names_append_caps_and_plain_scalars() {
+    let (sub, _guard) = temp_substrate();
+
+    // 1. Cross-platform hard-link refusal on daily append (covers Unix + Windows)
+    fs::create_dir_all(&sub.paths().notebook_dir).unwrap();
+    let today_name = Local::now().format("%Y-%m-%d").to_string();
+    let today_file = sub.paths().notebook_dir.join(format!("{today_name}.md"));
+    let extra_link = sub.paths().notebook_dir.join("notes/hardlink-target.md");
+    fs::create_dir_all(extra_link.parent().unwrap()).unwrap();
+    fs::write(&extra_link, format!("# {today_name}\n\n")).unwrap();
+    if fs::hard_link(&extra_link, &today_file).is_ok() {
+        let cap_err = sub
+            .capture(&CaptureRequest::timestamped("hardlink capture blocked"))
+            .unwrap_err();
+        assert!(matches!(cap_err, CoreError::InvalidInput(_)));
+        fs::remove_file(&today_file).unwrap();
+    }
+
+    // 2. Windows reserved DOS device names & trailing dot/space rejected
+    for bad in [
+        "notes/nul.md",
+        "notes/CON",
+        "notes/aux.txt",
+        "notes/com1.md",
+        "notes/a.md.",
+        "notes/a.md ",
+    ] {
+        let err = sub
+            .mutate(&Mutation::PutFile {
+                path: PathBuf::from(bad),
+                content: "nope\n".into(),
+                expect_rev: None,
+                create_only: true,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::InvalidInput(_)),
+            "expected InvalidInput for `{bad}`, got {err:?}"
+        );
+    }
+
+    // 3. Plain YAML scalar spelling (`0123`, `0x10`, `0o17`) preserved without colliding with `123`
+    sub.mutate(&Mutation::PutFile {
+        path: PathBuf::from("notes/lead-zero.md"),
+        content: "---\nid: 0123\nhex_code: 0x10\noct_code: 0o17\ntags:\n  - a\n---\n\nbody\n"
+            .into(),
+        expect_rev: None,
+        create_only: true,
+    })
+    .unwrap();
+    let dup = sub
+        .mutate(&Mutation::PutFile {
+            path: PathBuf::from("notes/dec-123.md"),
+            content: "---\nid: 123\n---\n\nbody\n".into(),
+            expect_rev: None,
+            create_only: true,
+        })
+        .unwrap();
+    assert_eq!(dup.stable_id.as_deref(), Some("123"));
+    let dup_0123 = sub
+        .mutate(&Mutation::PutFile {
+            path: PathBuf::from("notes/dup-lead-zero.md"),
+            content: "---\nid: 0123\n---\n\nbody\n".into(),
+            expect_rev: None,
+            create_only: true,
+        })
+        .unwrap_err();
+    assert!(matches!(dup_0123, CoreError::Conflict(_)));
+
+    let lead_read = sub
+        .read(&ReadRequest::file(
+            sub.paths().notebook_dir.join("notes/lead-zero.md"),
+        ))
+        .unwrap();
+    assert_eq!(lead_read.stable_id.as_deref(), Some("0123"));
+    let amend_rec = sub
+        .mutate(&Mutation::AmendFile {
+            path: PathBuf::from("notes/lead-zero.md"),
+            expect_rev: lead_read.rev,
+            prop_ops: vec![PropOp::AddToList {
+                key: "tags".into(),
+                values: vec![YamlValue::String("b".into())],
+            }],
+            replace_body: None,
+        })
+        .unwrap();
+    let after_amend = sub
+        .read(&ReadRequest::file(&amend_rec.path))
+        .unwrap();
+    let fm = parse_yaml_frontmatter_strict(&after_amend.body).unwrap();
+    assert_eq!(fm.id().as_deref(), Some("0123"));
+    assert_eq!(fm.get("hex_code"), Some(&YamlValue::String("0x10".into())));
+    assert_eq!(fm.get("oct_code"), Some(&YamlValue::String("0o17".into())));
+
+    // 4. Append near 16 MiB cap refuses before overflowing & uniqueness scan fails closed on >16 MiB file
+    let near_limit = "a".repeat((blink_core::fs_safe::MAX_NOTE_BYTES as usize) - 10);
+    fs::write(&today_file, &near_limit).unwrap();
+    let cap_err = sub
+        .capture(&CaptureRequest::timestamped("this pushes past 16 MiB cap"))
+        .unwrap_err();
+    assert!(matches!(cap_err, CoreError::InvalidInput(_)));
+    assert_eq!(fs::metadata(&today_file).unwrap().len(), near_limit.len() as u64);
+
+    let oversize = "b".repeat((blink_core::fs_safe::MAX_NOTE_BYTES as usize) + 32);
+    let big_path = sub.paths().notebook_dir.join("notes/oversize.md");
+    fs::write(&big_path, oversize).unwrap();
+    let fail_closed = sub
+        .mutate(&Mutation::PutFile {
+            path: PathBuf::from("notes/another-id.md"),
+            content: "---\nid: unique-check\n---\n\nhi\n".into(),
+            expect_rev: None,
+            create_only: true,
+        })
+        .unwrap_err();
+    assert!(matches!(fail_closed, CoreError::InvalidInput(_)));
+}

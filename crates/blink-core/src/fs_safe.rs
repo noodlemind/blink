@@ -52,7 +52,7 @@ fn extract_relative_components(
         for comp in stripped.components() {
             match comp {
                 Component::Normal(part) => {
-                    reject_windows_dot_alias(part, target)?;
+                    reject_unsafe_path_component(part, target)?;
                     rel_parts.push(part.to_os_string());
                 }
                 Component::CurDir => {}
@@ -68,7 +68,7 @@ fn extract_relative_components(
         for comp in target.components() {
             match comp {
                 Component::Normal(part) => {
-                    reject_windows_dot_alias(part, target)?;
+                    reject_unsafe_path_component(part, target)?;
                     rel_parts.push(part.to_os_string());
                 }
                 Component::CurDir => {}
@@ -168,7 +168,7 @@ pub fn read_file_contained(notebook_dir: &Path, path: &Path) -> Result<Vec<u8>, 
         )));
     }
 
-    let mut file = open_readonly_nofollow(&resolved)?;
+    let file = open_readonly_nofollow(&resolved)?;
     let fstat_meta = file.metadata()?;
     if !fstat_meta.file_type().is_file() {
         return Err(CoreError::InvalidInput(format!(
@@ -194,8 +194,17 @@ pub fn read_file_contained(notebook_dir: &Path, path: &Path) -> Result<Vec<u8>, 
         )));
     }
 
-    let mut buf = Vec::with_capacity(fstat_meta.len() as usize);
-    file.read_to_end(&mut buf)?;
+    let cap = (fstat_meta.len() as usize).min(MAX_NOTE_BYTES as usize);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(MAX_NOTE_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_NOTE_BYTES {
+        return Err(CoreError::InvalidInput(format!(
+            "file exceeds maximum size ({} bytes > {}): {}",
+            buf.len(),
+            MAX_NOTE_BYTES,
+            resolved.display()
+        )));
+    }
     Ok(buf)
 }
 
@@ -207,8 +216,18 @@ pub fn read_to_string_contained(notebook_dir: &Path, path: &Path) -> Result<Stri
 }
 
 /// Open an existing contained file for append (`O_NOFOLLOW` on Unix) after validating all
-/// ancestors and `(dev, ino)` parity.
+/// ancestors, link count, and `(dev, ino)` parity.
 pub fn open_append_contained(notebook_dir: &Path, path: &Path) -> Result<File, CoreError> {
+    open_append_contained_capped(notebook_dir, path, 0)
+}
+
+/// Open an existing contained file for append, checking that `current_len + append_bytes` does
+/// not exceed `MAX_NOTE_BYTES` and refusing symlinks or hard-linked files.
+pub fn open_append_contained_capped(
+    notebook_dir: &Path,
+    path: &Path,
+    append_bytes: u64,
+) -> Result<File, CoreError> {
     let resolved = validate_and_resolve_contained(notebook_dir, path)?;
     let lstat_meta = fs::symlink_metadata(&resolved)?;
     if lstat_meta.file_type().is_symlink() || !lstat_meta.file_type().is_file() {
@@ -233,6 +252,14 @@ pub fn open_append_contained(notebook_dir: &Path, path: &Path) -> Result<File, C
             resolved.display()
         )));
     }
+    if fstat_meta.len().saturating_add(append_bytes) > MAX_NOTE_BYTES {
+        return Err(CoreError::InvalidInput(format!(
+            "append would exceed maximum file size ({} bytes > {}): {}",
+            fstat_meta.len().saturating_add(append_bytes),
+            MAX_NOTE_BYTES,
+            resolved.display()
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -243,6 +270,16 @@ pub fn open_append_contained(notebook_dir: &Path, path: &Path) -> Result<File, C
             )));
         }
         if fstat_meta.nlink() > 1 {
+            return Err(CoreError::InvalidInput(format!(
+                "refusing to append to hard-linked file: {}",
+                resolved.display()
+            )));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let info = win_fs::file_info(&file)?;
+        if info.n_number_of_links > 1 {
             return Err(CoreError::InvalidInput(format!(
                 "refusing to append to hard-linked file: {}",
                 resolved.display()
@@ -373,16 +410,119 @@ fn open_readonly_nofollow(path: &Path) -> Result<File, CoreError> {
     }
 }
 
-fn reject_windows_dot_alias(part: &std::ffi::OsStr, target: &Path) -> Result<(), CoreError> {
+fn reject_unsafe_path_component(part: &std::ffi::OsStr, target: &Path) -> Result<(), CoreError> {
     let s = part.to_string_lossy();
-    let stripped = s.trim_end_matches([' ', '.']);
-    if matches!(stripped, "" | "." | "..") {
+    if s.is_empty() || s == "." || s == ".." || s.ends_with([' ', '.']) {
         return Err(CoreError::InvalidInput(format!(
             "unsafe path component in notebook path: {}",
             target.display()
         )));
     }
+    let stem = s
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    if is_windows_reserved_device_name(&stem) {
+        return Err(CoreError::InvalidInput(format!(
+            "reserved device name in notebook path: {}",
+            target.display()
+        )));
+    }
     Ok(())
+}
+
+fn is_windows_reserved_device_name(upper_stem: &str) -> bool {
+    matches!(
+        upper_stem,
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+#[cfg(windows)]
+pub(crate) mod win_fs {
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct ByHandleFileInformation {
+        pub dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        pub dw_volume_serial_number: u32,
+        pub n_file_size_high: u32,
+        pub n_file_size_low: u32,
+        pub n_number_of_links: u32,
+        pub n_file_index_high: u32,
+        pub n_file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            h_file: *mut core::ffi::c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn FlushFileBuffers(h_file: *mut core::ffi::c_void) -> i32;
+    }
+
+    pub(crate) fn file_info(file: &File) -> io::Result<ByHandleFileInformation> {
+        let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+        // SAFETY: `file` owns a valid Windows HANDLE for this call and `info` is properly aligned.
+        let ok = unsafe {
+            GetFileInformationByHandle(file.as_raw_handle() as *mut _, info.as_mut_ptr())
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: `GetFileInformationByHandle` succeeded and initialized the entire struct.
+            Ok(unsafe { info.assume_init() })
+        }
+    }
+
+    pub(crate) fn flush_handle(file: &File) -> io::Result<()> {
+        // SAFETY: `file` owns a valid Windows HANDLE for this call.
+        let ok = unsafe { FlushFileBuffers(file.as_raw_handle() as *mut _) };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
 }
 
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -404,7 +544,47 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
             Err(err) => Err(err),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let dir_handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir);
+        match dir_handle {
+            Ok(d) => match win_fs::flush_handle(&d) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    let raw = err.raw_os_error();
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::InvalidInput
+                            | io::ErrorKind::Unsupported
+                    ) || matches!(raw, Some(1 | 5 | 6 | 50 | 87))
+                    {
+                        Ok(())
+                    } else {
+                        Err(err)
+                    }
+                }
+            },
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = dir;
         Ok(())

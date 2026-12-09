@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::Local;
@@ -12,14 +12,13 @@ use crate::frontmatter::{
     split_frontmatter_span, PropOp, YamlValue,
 };
 use crate::fs_safe::{
-    compute_rev, open_append_contained, read_file_contained, read_to_string_contained,
+    compute_rev, open_append_contained_capped, read_file_contained, read_to_string_contained,
     write_file_atomic_contained, MAX_NOTE_BYTES,
 };
 use crate::lock::FileLock;
 use crate::markdown::{
     compute_docid, file_date, file_within_days, is_bullet_line, leading_spaces, parse_entries,
-    read_line_count_and_len_with_sidecar, slugify, strip_bullet_prefix,
-    write_line_count_and_len_to_sidecar,
+    slugify, strip_bullet_prefix, write_line_count_and_len_to_sidecar,
 };
 use crate::paths::NotebookPaths;
 use crate::ports::{CapturePort, FindPort, MutatePort, ReadPort};
@@ -82,14 +81,14 @@ impl MarkdownSubstrate {
         let mut all_docs = Vec::new();
         collect_non_trail_markdown_files(&self.paths.notebook_dir, true, &mut all_docs)?;
         for file in all_docs {
-            let Ok(rel) = self.paths.rel_path(&file) else {
-                continue;
-            };
+            let rel = self.paths.rel_path(&file)?;
             if rel_path_matches(&rel, self_rel_path) {
                 continue;
             }
-            let Ok(content) = read_to_string_contained(&self.paths.notebook_dir, &file) else {
-                continue;
+            let content = match read_to_string_contained(&self.paths.notebook_dir, &file) {
+                Ok(c) => c,
+                Err(CoreError::NotFound(_)) => continue,
+                Err(err) => return Err(err),
             };
             if doc_claims_stable_id(&content, trimmed) {
                 return Err(CoreError::Conflict(format!(
@@ -151,6 +150,29 @@ impl MarkdownSubstrate {
 
         if let Some(ref sid) = stable_id {
             self.ensure_unique_stable_id(sid, &rel_path)?;
+            match (&prev_rev, fs::symlink_metadata(&validated)) {
+                (Some(expected), Ok(_)) => {
+                    let latest_bytes = read_file_contained(&self.paths.notebook_dir, &validated)?;
+                    let latest_rev = compute_rev(&latest_bytes);
+                    if latest_rev != *expected {
+                        return Err(CoreError::Conflict(format!(
+                            "rev mismatch on {rel_path} after uniqueness scan: expected {expected}, actual {latest_rev}"
+                        )));
+                    }
+                }
+                (Some(_), Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(CoreError::Conflict(format!(
+                        "file removed concurrently during uniqueness scan: {rel_path}"
+                    )));
+                }
+                (None, Ok(_)) => {
+                    return Err(CoreError::Conflict(format!(
+                        "file created concurrently during uniqueness scan: {rel_path}"
+                    )));
+                }
+                (None, Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+                (_, Err(err)) => return Err(CoreError::Io(err)),
+            }
         }
 
         write_file_atomic_contained(
@@ -238,6 +260,13 @@ impl MarkdownSubstrate {
         let stable_id = parsed_fm.id();
         if let Some(ref sid) = stable_id {
             self.ensure_unique_stable_id(sid, &rel_path)?;
+            let latest_bytes = read_file_contained(&self.paths.notebook_dir, &validated)?;
+            let latest_rev = compute_rev(&latest_bytes);
+            if latest_rev != prev_rev {
+                return Err(CoreError::Conflict(format!(
+                    "rev mismatch on {rel_path} after uniqueness scan: expected {prev_rev}, actual {latest_rev}"
+                )));
+            }
         }
 
         write_file_atomic_contained(
@@ -278,36 +307,62 @@ impl MarkdownSubstrate {
         timestamp: &str,
     ) -> Result<CaptureRecord, CoreError> {
         let note_text = format_daily_block(trimmed, mode, hhmm);
-        let filepath = self
-            .paths
-            .validate_notebook_path(&self.paths.daily_file_for(date))?;
+        let daily_target = self.paths.daily_file_for(date);
         let lock_path = self.paths.lock_file();
 
         with_notebook_lock(&lock_path, || -> Result<CaptureRecord, CoreError> {
+            let filepath = self.paths.validate_notebook_path(&daily_target)?;
             let sidecar = self.paths.sidecar_path(&filepath);
-            let (existing_lines, mut byte_len, sidecar_matched) = if filepath.exists() {
-                read_line_count_and_len_with_sidecar(&filepath, &sidecar)?
-            } else {
-                let header = format!("# {}\n\n", date.format("%Y-%m-%d"));
-                write_file_atomic_contained(
-                    &self.paths.notebook_dir,
-                    &filepath,
-                    header.as_bytes(),
-                    true,
-                )?;
-                (2, header.len() as u64, true)
-            };
-
-            let mut needs_leading_newline = false;
-            if !sidecar_matched && byte_len > 0 {
-                let mut f = fs::File::open(&filepath)?;
-                f.seek(SeekFrom::End(-1))?;
-                let mut last = [0u8; 1];
-                f.read_exact(&mut last)?;
-                if last[0] != b'\n' {
-                    needs_leading_newline = true;
-                }
-            }
+            let (existing_lines, mut byte_len, needs_leading_newline) =
+                match fs::symlink_metadata(&filepath) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                            return Err(CoreError::InvalidInput(format!(
+                                "refusing to append to symlink or non-regular file: {}",
+                                filepath.display()
+                            )));
+                        }
+                        if meta.len() > MAX_NOTE_BYTES {
+                            return Err(CoreError::InvalidInput(format!(
+                                "file exceeds maximum size ({} bytes > {MAX_NOTE_BYTES}): {}",
+                                meta.len(),
+                                filepath.display()
+                            )));
+                        }
+                        let mut matched_lines = None;
+                        if let Ok(raw) = fs::read_to_string(&sidecar) {
+                            if let Some((len_str, count_str)) = raw.trim().split_once(':') {
+                                if let (Ok(saved_len), Ok(saved_lines)) =
+                                    (len_str.parse::<u64>(), count_str.parse::<u32>())
+                                {
+                                    if saved_len == meta.len() {
+                                        matched_lines = Some(saved_lines);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(lines) = matched_lines {
+                            (lines, meta.len(), false)
+                        } else {
+                            let content =
+                                read_to_string_contained(&self.paths.notebook_dir, &filepath)?;
+                            let lines = content.lines().count() as u32;
+                            let needs_nl = !content.is_empty() && !content.ends_with('\n');
+                            (lines, content.len() as u64, needs_nl)
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        let header = format!("# {}\n\n", date.format("%Y-%m-%d"));
+                        write_file_atomic_contained(
+                            &self.paths.notebook_dir,
+                            &filepath,
+                            header.as_bytes(),
+                            true,
+                        )?;
+                        (2, header.len() as u64, false)
+                    }
+                    Err(err) => return Err(CoreError::Io(err)),
+                };
 
             let payload = if needs_leading_newline {
                 format!("\n{note_text}\n")
@@ -315,14 +370,26 @@ impl MarkdownSubstrate {
                 format!("{note_text}\n")
             };
 
+            let new_len = byte_len.saturating_add(payload.len() as u64);
+            if new_len > MAX_NOTE_BYTES {
+                return Err(CoreError::InvalidInput(format!(
+                    "append would exceed maximum file size ({new_len} bytes > {MAX_NOTE_BYTES}): {}",
+                    filepath.display()
+                )));
+            }
+
             let line_start = existing_lines + 1;
             let body_lines = note_text.lines().count().max(1) as u32;
             let line_end = existing_lines + body_lines;
 
-            let mut file = open_append_contained(&self.paths.notebook_dir, &filepath)?;
+            let mut file = open_append_contained_capped(
+                &self.paths.notebook_dir,
+                &filepath,
+                payload.len() as u64,
+            )?;
             file.write_all(payload.as_bytes())?;
 
-            byte_len += payload.len() as u64;
+            byte_len = new_len;
             let _ = write_line_count_and_len_to_sidecar(&sidecar, byte_len, line_end);
             let post_bytes = read_file_contained(&self.paths.notebook_dir, &filepath)?;
             let rev = compute_rev(&post_bytes);
@@ -488,7 +555,19 @@ impl CapturePort for MarkdownSubstrate {
                         (false, false) => format!("{note_text}\n"),
                     };
 
-                    let mut file = open_append_contained(&self.paths.notebook_dir, &validated)?;
+                    let new_len = (content.len() as u64).saturating_add(payload.len() as u64);
+                    if new_len > MAX_NOTE_BYTES {
+                        return Err(CoreError::InvalidInput(format!(
+                            "append would exceed maximum file size ({new_len} bytes > {MAX_NOTE_BYTES}): {}",
+                            validated.display()
+                        )));
+                    }
+
+                    let mut file = open_append_contained_capped(
+                        &self.paths.notebook_dir,
+                        &validated,
+                        payload.len() as u64,
+                    )?;
                     file.write_all(payload.as_bytes())?;
 
                     let new_bytes = read_file_contained(&self.paths.notebook_dir, &validated)?;

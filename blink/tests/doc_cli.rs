@@ -587,7 +587,8 @@ fn open_conflict_guard_saves_edits_to_recovery_without_clobbering_disk() {
 
     let prev_visual = std::env::var_os("VISUAL");
     let prev_editor = std::env::var_os("EDITOR");
-    std::env::set_var("VISUAL", &editor_script);
+    let visual_cmd = format!("sh \"{}\"", editor_script.display());
+    std::env::set_var("VISUAL", &visual_cmd);
     std::env::remove_var("EDITOR");
 
     let res = open_file_conflict_safe(&engine, &file_path, 1);
@@ -766,4 +767,207 @@ fn cli_hardening_sealed_trails_flags_batch_utf8_and_registry() {
         parse_stdout_json(&sup1_retry)["data"]["new_rev"],
         parse_stdout_json(&sup1)["data"]["new_rev"]
     );
+
+    // 7. NewWritten WAL recovery aborts cleanly if new target file is missing or tampered on disk
+    let sup_crash_md = "---\nid: s/3\ntitle: \"S3\"\n---\n\nv3\n";
+    let s2_rev = parse_stdout_json(&sup1)["data"]["new_rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sup2 = run_blink(
+        home.path(),
+        &[
+            "--json",
+            "doc",
+            "supersede",
+            "s/2",
+            "--expect-rev",
+            &s2_rev,
+            "--to",
+            "notes/s3.md",
+            "--op-id",
+            "op-wal-missing-new",
+        ],
+        Some(sup_crash_md),
+    );
+    assert_eq!(sup2.status.code(), Some(0));
+    let cache_dir = blink_core::paths::NotebookPaths::new(home.path().join("notebooks/active"))
+        .cache_dir()
+        .to_path_buf();
+    let wal_path = cache_dir.join("ops_wal.json");
+    let mut wal_json: Value = serde_json::from_str(&fs::read_to_string(&wal_path).unwrap()).unwrap();
+    for entry in wal_json.as_array_mut().unwrap() {
+        if entry["op_id"] == "op-wal-missing-new" {
+            entry["state"] = Value::String("new_written".into());
+        }
+    }
+    fs::write(&wal_path, serde_json::to_string_pretty(&wal_json).unwrap()).unwrap();
+    fs::remove_file(home.path().join("notebooks/active/notes/s3.md")).unwrap();
+    let recovered_fail = run_blink(
+        home.path(),
+        &[
+            "--json",
+            "doc",
+            "supersede",
+            "s/2",
+            "--expect-rev",
+            &s2_rev,
+            "--to",
+            "notes/s3.md",
+            "--op-id",
+            "op-wal-missing-new",
+        ],
+        Some(sup_crash_md),
+    );
+    assert_eq!(recovered_fail.status.code(), Some(4));
+    let err_env = parse_stdout_json(&recovered_fail);
+    assert_eq!(err_env["error"]["code"], "E_CONFLICT");
+    assert_eq!(err_env["content_trust"], "untrusted");
+
+    // 8. trails/ cannot be overwritten directly via doc put/amend/retire
+    let trail_list = parse_stdout_json(&shown)["data"]["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let first_trail_rel = trail_list[0]["rel_path"].as_str().unwrap().to_string();
+    let trail_bytes = fs::read(home.path().join("notebooks/active").join(&first_trail_rel)).unwrap();
+    let trail_rev = blink_core::fs_safe::compute_rev(&trail_bytes);
+    let trail_put = run_blink(
+        home.path(),
+        &[
+            "--json",
+            "doc",
+            "put",
+            &first_trail_rel,
+            "--expect-rev",
+            &trail_rev,
+        ],
+        Some("tampered"),
+    );
+    assert_eq!(trail_put.status.code(), Some(5));
+    assert_eq!(
+        parse_stdout_json(&trail_put)["error"]["code"],
+        "E_INVALID_INPUT"
+    );
+
+    // 9. Non-UTF-8 existing file fails closed on doc put (does not bypass sealed check)
+    let bad_utf8_path = home.path().join("notebooks/active/notes/nonutf8.md");
+    let raw_non_utf8 = b"---\nsealed: true\n---\n\xff\xfe\n";
+    fs::write(&bad_utf8_path, raw_non_utf8).unwrap();
+    let nonutf8_rev = blink_core::fs_safe::compute_rev(raw_non_utf8);
+    let nonutf8_put = run_blink(
+        home.path(),
+        &[
+            "--json",
+            "doc",
+            "put",
+            "notes/nonutf8.md",
+            "--expect-rev",
+            &nonutf8_rev,
+        ],
+        Some("overwrite"),
+    );
+    assert_eq!(nonutf8_put.status.code(), Some(5));
+    fs::remove_file(&bad_utf8_path).unwrap();
+
+    // 10. Bare recall with key=value text searches daily bullet text instead of switching to query_docs
+    let cap_kv = run_blink(
+        home.path(),
+        &["++", "error=ENOENT", "in", "the", "indexer"],
+        None,
+    );
+    assert_eq!(cap_kv.status.code(), Some(0));
+    let kv_recall = run_blink(
+        home.path(),
+        &["search", "error=ENOENT", "in", "the", "indexer"],
+        None,
+    );
+    assert_eq!(kv_recall.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&kv_recall.stdout).contains("error=ENOENT"),
+        "expected bare key=value recall to match daily bullet, got: {}",
+        String::from_utf8_lossy(&kv_recall.stdout)
+    );
+
+    // 11. Empty --expect-rev= and --where= without '=' rejected in strict doc mode
+    let empty_rev_eq = run_blink(
+        home.path(),
+        &["--json", "doc", "put", "notes/s1.md", "--expect-rev="],
+        Some("overwrite"),
+    );
+    assert_eq!(empty_rev_eq.status.code(), Some(2));
+    assert_eq!(parse_stdout_json(&empty_rev_eq)["error"]["code"], "E_USAGE");
+
+    let bad_where_eq = run_blink(
+        home.path(),
+        &["--json", "doc", "list", "--where=status"],
+        None,
+    );
+    assert_eq!(bad_where_eq.status.code(), Some(2));
+    assert_eq!(parse_stdout_json(&bad_where_eq)["error"]["code"], "E_USAGE");
+
+    // 12. FTS parity: phrase order ("rotation status") and token boundaries ("auth" != "reauthorize")
+    let p_rot_ok = run_blink(
+        home.path(),
+        &["--json", "doc", "put", "notes/rot-ok.md", "--expect-rev", "none"],
+        Some("---\nid: parity/ok\ntitle: \"Token Guide\"\n---\n\nrotation status check\n"),
+    );
+    assert_eq!(p_rot_ok.status.code(), Some(0));
+    let p_rot_sep = run_blink(
+        home.path(),
+        &["--json", "doc", "put", "notes/rot-sep.md", "--expect-rev", "none"],
+        Some("---\nid: parity/sep\ntitle: \"Reauthorize\"\n---\n\nstatus and later rotation\n"),
+    );
+    assert_eq!(p_rot_sep.status.code(), Some(0));
+
+    let phrase_hit = run_blink(
+        home.path(),
+        &["--json", "doc", "search", "rotation status"],
+        None,
+    );
+    assert_eq!(phrase_hit.status.code(), Some(0));
+    let phrase_results = parse_stdout_json(&phrase_hit)["data"]["results"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(phrase_results.len(), 1);
+    assert_eq!(phrase_results[0]["rel_path"], "notes/rot-ok.md");
+
+    let tok_hit = run_blink(home.path(), &["--json", "doc", "search", "auth"], None);
+    assert_eq!(tok_hit.status.code(), Some(0));
+    assert!(parse_stdout_json(&tok_hit)["data"]["results"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // 13. `blink --notebook <alias> ext ...` forwards mapped notebook name in BLINK_NOTEBOOK
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = tempfile::tempdir().unwrap();
+        let out_file = bin_dir.path().join("seen_env.txt");
+        let ext_bin = bin_dir.path().join("blink-echoenv");
+        fs::write(
+            &ext_bin,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$BLINK_NOTEBOOK\" > \"{}\"\n",
+                out_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&ext_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&ext_bin, perms).unwrap();
+
+        let prev_path = std::env::var_os("PATH").unwrap_or_default();
+        let joined_path = format!("{}:{}", bin_dir.path().display(), prev_path.to_string_lossy());
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_blink"));
+        cmd.env("BLINK_HOME", home.path())
+            .env_remove("BLINK_NOTEBOOK")
+            .env("PATH", joined_path)
+            .args(["--notebook", "project/api", "ext", "echoenv"]);
+        let ext_out = cmd.output().unwrap();
+        assert!(ext_out.status.success());
+        assert_eq!(fs::read_to_string(&out_file).unwrap(), "project/api");
+    }
 }

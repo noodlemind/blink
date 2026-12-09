@@ -166,6 +166,7 @@ struct ErrEnvelope<'a> {
     notebook: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<&'a Value>,
+    content_trust: &'static str,
     error: ErrDetail<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     data: Option<&'a Value>,
@@ -196,6 +197,7 @@ pub fn format_json_err(err: &CliError, id: Option<&Value>) -> String {
         command: &err.0.command,
         notebook: &err.0.notebook,
         id,
+        content_trust: "untrusted",
         error: ErrDetail {
             code: err.0.code,
             message: &err.0.message,
@@ -1279,8 +1281,13 @@ fn resolve_put_rev(
     json_rev: Option<&str>,
     json_create: bool,
 ) -> Result<(Option<String>, bool), CliError> {
-    let f = flag_rev.map(str::trim).filter(|s| !s.is_empty());
-    let j = json_rev.map(str::trim).filter(|s| !s.is_empty());
+    if flag_rev.is_some_and(|s| s.trim().is_empty())
+        || json_rev.is_some_and(|s| s.trim().is_empty())
+    {
+        return Err(CliError::usage(cmd, nb, "expect_rev cannot be empty"));
+    }
+    let f = flag_rev.map(str::trim);
+    let j = json_rev.map(str::trim);
     if let (Some(fv), Some(jv)) = (f, j) {
         if fv != jv {
             return Err(CliError::invalid_input(
@@ -1310,8 +1317,13 @@ fn merge_required_rev(
     flag_rev: Option<&str>,
     json_rev: Option<&str>,
 ) -> Result<String, CliError> {
-    let f = flag_rev.map(str::trim).filter(|s| !s.is_empty());
-    let j = json_rev.map(str::trim).filter(|s| !s.is_empty());
+    if flag_rev.is_some_and(|s| s.trim().is_empty())
+        || json_rev.is_some_and(|s| s.trim().is_empty())
+    {
+        return Err(CliError::usage(cmd, nb, "expect_rev cannot be empty"));
+    }
+    let f = flag_rev.map(str::trim);
+    let j = json_rev.map(str::trim);
     match (f, j) {
         (Some(fv), Some(jv)) if fv != jv => Err(CliError::invalid_input(
             cmd,

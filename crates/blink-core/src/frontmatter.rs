@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::parser::{Event, EventReceiver, Parser};
+use yaml_rust2::scanner::TScalarStyle;
 
 use crate::error::CoreError;
 
@@ -274,66 +276,241 @@ pub fn parse_yaml_frontmatter_strict(content: &str) -> Result<ParsedFrontmatter,
     })
 }
 
+const MAX_YAML_NODES: usize = 16_384;
+
 fn parse_yaml_mapping(raw: &str) -> Result<Vec<(String, YamlValue)>, CoreError> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let docs = YamlLoader::load_from_str(raw)
+    let mut builder = YamlTreeBuilder::default();
+    let mut parser = Parser::new_from_str(raw);
+    parser
+        .load(&mut builder, true)
         .map_err(|err| CoreError::InvalidInput(format!("invalid YAML frontmatter: {err}")))?;
-    if docs.len() > 1 {
+
+    if builder.multi_doc {
         return Err(CoreError::InvalidInput(
             "multi-document YAML frontmatter is not allowed".into(),
         ));
     }
-    let Some(first) = docs.into_iter().next() else {
-        return Ok(Vec::new());
-    };
-    match first {
-        Yaml::Null => Ok(Vec::new()),
-        Yaml::Hash(map) => {
-            let mut entries = Vec::with_capacity(map.len());
-            for (k, v) in map {
-                let key = yaml_key_to_string(&k)?;
-                entries.push((key, convert_yaml(v)));
-            }
-            Ok(entries)
-        }
+    if builder.too_large {
+        return Err(CoreError::InvalidInput(
+            "YAML frontmatter exceeds maximum node limit".into(),
+        ));
+    }
+    if builder.non_scalar_key {
+        return Err(CoreError::InvalidInput(
+            "YAML frontmatter keys must be scalars".into(),
+        ));
+    }
+
+    match builder.root.unwrap_or(YamlValue::Null) {
+        YamlValue::Null => Ok(Vec::new()),
+        YamlValue::Map(entries) => Ok(entries),
         _ => Err(CoreError::InvalidInput(
             "YAML frontmatter root must be a mapping".into(),
         )),
     }
 }
 
-fn yaml_key_to_string(k: &Yaml) -> Result<String, CoreError> {
-    match k {
-        Yaml::String(s) => Ok(s.clone()),
-        Yaml::Integer(i) => Ok(i.to_string()),
-        Yaml::Real(r) => Ok(r.clone()),
-        Yaml::Boolean(b) => Ok(b.to_string()),
-        _ => Err(CoreError::InvalidInput(
-            "YAML frontmatter keys must be scalars".into(),
-        )),
+enum ContainerFrame {
+    Seq {
+        items: Vec<YamlValue>,
+        anchor: usize,
+    },
+    Map {
+        entries: Vec<(String, YamlValue)>,
+        pending_key: Option<String>,
+        anchor: usize,
+    },
+}
+
+#[derive(Default)]
+struct YamlTreeBuilder {
+    stack: Vec<ContainerFrame>,
+    anchors: HashMap<usize, YamlValue>,
+    root: Option<YamlValue>,
+    doc_count: usize,
+    node_count: usize,
+    multi_doc: bool,
+    too_large: bool,
+    non_scalar_key: bool,
+}
+
+impl YamlTreeBuilder {
+    fn bump_nodes(&mut self, delta: usize) -> bool {
+        self.node_count = self.node_count.saturating_add(delta);
+        if self.node_count > MAX_YAML_NODES {
+            self.too_large = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    fn record_anchor(&mut self, anchor: usize, val: &YamlValue) {
+        if anchor > 0 {
+            self.anchors.insert(anchor, val.clone());
+        }
+    }
+
+    fn attach_value(&mut self, val: YamlValue) {
+        match self.stack.last_mut() {
+            Some(ContainerFrame::Seq { items, .. }) => items.push(val),
+            Some(ContainerFrame::Map {
+                entries,
+                pending_key,
+                ..
+            }) => {
+                if let Some(key) = pending_key.take() {
+                    if let Some(pos) = entries.iter().position(|(k, _)| k == &key) {
+                        entries[pos].1 = val;
+                    } else {
+                        entries.push((key, val));
+                    }
+                } else {
+                    self.non_scalar_key = true;
+                }
+            }
+            None => {
+                if self.root.is_none() {
+                    self.root = Some(val);
+                }
+            }
+        }
     }
 }
 
-fn convert_yaml(y: Yaml) -> YamlValue {
-    match y {
-        Yaml::Null | Yaml::BadValue | Yaml::Alias(_) => YamlValue::Null,
-        Yaml::Boolean(b) => YamlValue::Bool(b),
-        Yaml::Integer(i) => YamlValue::Int(i),
-        Yaml::Real(s) => YamlValue::Float(s),
-        Yaml::String(s) => YamlValue::String(s),
-        Yaml::Array(arr) => YamlValue::Seq(arr.into_iter().map(convert_yaml).collect()),
-        Yaml::Hash(map) => {
-            let mut out = Vec::with_capacity(map.len());
-            for (k, v) in map {
-                if let Ok(ks) = yaml_key_to_string(&k) {
-                    out.push((ks, convert_yaml(v)));
+impl EventReceiver for YamlTreeBuilder {
+    fn on_event(&mut self, ev: Event) {
+        if self.multi_doc || self.too_large || self.non_scalar_key {
+            return;
+        }
+        match ev {
+            Event::Nothing | Event::StreamStart | Event::StreamEnd | Event::DocumentEnd => {}
+            Event::DocumentStart => {
+                self.doc_count += 1;
+                if self.doc_count > 1 {
+                    self.multi_doc = true;
                 }
             }
-            YamlValue::Map(out)
+            Event::SequenceStart(anchor, _tag) => {
+                if self.bump_nodes(1) {
+                    self.stack.push(ContainerFrame::Seq {
+                        items: Vec::new(),
+                        anchor,
+                    });
+                }
+            }
+            Event::SequenceEnd => {
+                if let Some(ContainerFrame::Seq { items, anchor }) = self.stack.pop() {
+                    let val = YamlValue::Seq(items);
+                    self.record_anchor(anchor, &val);
+                    self.attach_value(val);
+                }
+            }
+            Event::MappingStart(anchor, _tag) => {
+                if self.bump_nodes(1) {
+                    self.stack.push(ContainerFrame::Map {
+                        entries: Vec::new(),
+                        pending_key: None,
+                        anchor,
+                    });
+                }
+            }
+            Event::MappingEnd => {
+                if let Some(ContainerFrame::Map {
+                    entries,
+                    pending_key,
+                    anchor,
+                }) = self.stack.pop()
+                {
+                    let _ = pending_key;
+                    let val = YamlValue::Map(entries);
+                    self.record_anchor(anchor, &val);
+                    self.attach_value(val);
+                }
+            }
+            Event::Scalar(v, style, anchor, tag) => {
+                if !self.bump_nodes(1) {
+                    return;
+                }
+                if let Some(ContainerFrame::Map { pending_key, .. }) = self.stack.last_mut() {
+                    if pending_key.is_none() {
+                        if anchor > 0 {
+                            self.anchors.insert(anchor, YamlValue::String(v.clone()));
+                        }
+                        *pending_key = Some(v);
+                        return;
+                    }
+                }
+                let val = classify_scalar(v, style, tag.as_ref());
+                self.record_anchor(anchor, &val);
+                self.attach_value(val);
+            }
+            Event::Alias(anchor) => {
+                let val = self.anchors.get(&anchor).cloned().unwrap_or(YamlValue::Null);
+                let cost = count_yaml_nodes(&val);
+                if self.bump_nodes(cost) {
+                    self.attach_value(val);
+                }
+            }
         }
     }
+}
+
+fn count_yaml_nodes(val: &YamlValue) -> usize {
+    match val {
+        YamlValue::Seq(items) => 1 + items.iter().map(count_yaml_nodes).sum::<usize>(),
+        YamlValue::Map(entries) => {
+            1 + entries
+                .iter()
+                .map(|(_, v)| count_yaml_nodes(v))
+                .sum::<usize>()
+        }
+        _ => 1,
+    }
+}
+
+fn classify_scalar(
+    raw: String,
+    style: TScalarStyle,
+    tag: Option<&yaml_rust2::parser::Tag>,
+) -> YamlValue {
+    if style != TScalarStyle::Plain || tag.is_some_and(|t| t.suffix == "str") {
+        return YamlValue::String(raw);
+    }
+    match raw.as_str() {
+        "" | "~" | "null" | "Null" | "NULL" => YamlValue::Null,
+        "true" | "True" | "TRUE" => YamlValue::Bool(true),
+        "false" | "False" | "FALSE" => YamlValue::Bool(false),
+        s => {
+            if let Ok(n) = s.parse::<i64>() {
+                // Only canonical base-10 integer spellings become Int so `0123`, `0x10`, `0o17`, `+123` preserve exact spelling.
+                if n.to_string() == s {
+                    return YamlValue::Int(n);
+                }
+                return YamlValue::String(raw);
+            }
+            if looks_like_canonical_float(s) && s.parse::<f64>().is_ok_and(f64::is_finite) {
+                return YamlValue::Float(raw);
+            }
+            YamlValue::String(raw)
+        }
+    }
+}
+
+fn looks_like_canonical_float(s: &str) -> bool {
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if unsigned.starts_with('0')
+        && unsigned
+            .as_bytes()
+            .get(1)
+            .is_some_and(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    s.contains('.') || s.contains('e') || s.contains('E')
 }
 
 /// Encode a YAML scalar safely (double-quoting any ambiguous/special strings, wikilinks, keywords,

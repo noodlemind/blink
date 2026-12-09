@@ -20,12 +20,16 @@ fn mcp_stdio_initialize_tools_and_untrusted_doc_roundtrip() {
         r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"blink_doc_trail_show","arguments":{"notebook":"project/mcp","target":"mcp/a"}}}"#,
         r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"blink_doc_links","arguments":{"notebook":"project/mcp","target":"mcp/a"}}}"#,
         r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"blink_doc_notebooks","arguments":{"notebook":"project/mcp"}}}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"blink_doc_put","arguments":{"notebook":"/","path":"tmp/pwn.md","content":"x","create_only":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"blink_doc_get","arguments":{"notebook":"./../../tmp","target":"foo"}}}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"blink_doc_list","arguments":{"notebook":"~/escape"}}}"#,
     ];
 
     let stdin_payload = format!("{}\n", requests.join("\n"));
     let mut child = Command::new(bin)
         .env("BLINK_HOME", home.path())
         .env_remove("BLINK_NOTEBOOK")
+        .env_remove("BLINK_MCP_ALLOW_PATH_NOTEBOOK")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -48,8 +52,8 @@ fn mcp_stdio_initialize_tools_and_untrusted_doc_roundtrip() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    // 10 requests with ids; notification must not emit a response.
-    assert_eq!(responses.len(), 10);
+    // 13 requests with ids; notification must not emit a response.
+    assert_eq!(responses.len(), 13);
 
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(responses[0]["result"]["serverInfo"]["name"], "blink-mcp");
@@ -80,7 +84,7 @@ fn mcp_stdio_initialize_tools_and_untrusted_doc_roundtrip() {
     assert_eq!(get_payload["content_trust"], "untrusted");
     assert_eq!(get_payload["data"]["frontmatter"]["title"], "MCP Doc");
 
-    // Stale CAS amend returns isError=true + E_CONFLICT
+    // Stale CAS amend returns isError=true + E_CONFLICT + content_trust=untrusted
     assert_eq!(responses[4]["result"]["isError"], true);
     let conflict_payload: Value = serde_json::from_str(
         responses[4]["result"]["content"][0]["text"]
@@ -89,6 +93,7 @@ fn mcp_stdio_initialize_tools_and_untrusted_doc_roundtrip() {
     )
     .unwrap();
     assert_eq!(conflict_payload["error"]["code"], "E_CONFLICT");
+    assert_eq!(conflict_payload["content_trust"], "untrusted");
 
     let search_payload: Value = serde_json::from_str(
         responses[5]["result"]["content"][0]["text"]
@@ -125,4 +130,17 @@ fn mcp_stdio_initialize_tools_and_untrusted_doc_roundtrip() {
         .unwrap()
         .iter()
         .any(|n| n["name"] == "project/mcp"));
+
+    // Untrusted filesystem notebook paths rejected by default
+    for idx in [10usize, 11, 12] {
+        assert_eq!(responses[idx]["result"]["isError"], true);
+        let err_payload: Value = serde_json::from_str(
+            responses[idx]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_payload["error"]["code"], "E_INVALID_INPUT");
+        assert_eq!(err_payload["content_trust"], "untrusted");
+    }
 }

@@ -13,11 +13,8 @@ use crate::bench;
 use crate::engine::{Blink, CaptureOutcome, CompleteError, RecallOptions};
 
 use super::block::{capture_from_editor, capture_from_stdin};
-use super::doc::{
-    format_json_err, parse_kv_filter_token, run_batch, run_doc_command,
-    split_query_and_kv_filters, CliError,
-};
-use super::ext::run_external;
+use super::doc::{format_json_err, run_batch, run_doc_command, CliError};
+use super::ext::run_external_with_context;
 use super::io::is_stdin_tty;
 use super::open::open_top_result;
 use super::output::{
@@ -171,7 +168,8 @@ fn run_inner(args: Vec<String>) -> Result<i32, CliError> {
             Ok(0)
         }
         RouteAction::Ext { name, args } => {
-            run_external(&name, &args).map_err(|e| CliError::from_boxed("ext", nb_label, e))?;
+            run_external_with_context(&name, &args, opts.home.as_deref(), opts.notebook.as_deref())
+                .map_err(|e| CliError::from_boxed("ext", nb_label, e))?;
             Ok(0)
         }
         RouteAction::Doc(sub_args) => {
@@ -319,27 +317,38 @@ fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             break;
         }
         if let Some(raw_home) = a.strip_prefix("--home=") {
-            if !raw_home.trim().is_empty() {
+            if raw_home.trim().is_empty() {
+                opts.unknown_flags.push(a);
+            } else {
                 opts.home = Some(expand_tilde(raw_home));
             }
             continue;
         }
         if let Some(raw_nb) = a.strip_prefix("--notebook=") {
-            if !raw_nb.trim().is_empty() {
+            if raw_nb.trim().is_empty() {
+                opts.unknown_flags.push(a);
+            } else {
                 opts.notebook = Some(raw_nb.to_string());
             }
             continue;
         }
         if let Some(raw_rev) = a.strip_prefix("--expect-rev=") {
-            if !raw_rev.trim().is_empty() {
+            if raw_rev.trim().is_empty() {
+                opts.unknown_flags.push(a);
+            } else {
                 opts.expect_rev = Some(raw_rev.to_string());
             }
             continue;
         }
         if let Some(raw_where) = a.strip_prefix("--where=") {
-            if let Some((k, v)) = raw_where.split_once('=') {
-                opts.where_filters
-                    .push((k.trim().to_string(), v.trim().to_string()));
+            match raw_where.split_once('=') {
+                Some((k, v)) if !k.trim().is_empty() => {
+                    opts.where_filters
+                        .push((k.trim().to_string(), v.trim().to_string()));
+                }
+                _ => {
+                    opts.unknown_flags.push(a);
+                }
             }
             continue;
         }
@@ -372,7 +381,9 @@ fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             continue;
         }
         if let Some(v) = a.strip_prefix("--to=") {
-            if !v.trim().is_empty() {
+            if v.trim().is_empty() {
+                opts.unknown_flags.push(a);
+            } else {
                 opts.to = Some(PathBuf::from(v));
             }
             continue;
@@ -484,12 +495,12 @@ fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             "--where" => {
                 if let Some(next_val) = iter
                     .peek()
-                    .filter(|v| !v.starts_with("--") && v.contains('='))
+                    .filter(|v| !v.starts_with("--"))
+                    .and_then(|v| v.split_once('='))
+                    .filter(|(k, _)| !k.trim().is_empty())
                 {
-                    if let Some((k, v)) = next_val.split_once('=') {
-                        opts.where_filters
-                            .push((k.trim().to_string(), v.trim().to_string()));
-                    }
+                    opts.where_filters
+                        .push((next_val.0.trim().to_string(), next_val.1.trim().to_string()));
                     iter.next();
                 } else {
                     opts.unknown_flags.push(a);
@@ -641,13 +652,11 @@ fn dispatch(
                 open_top_result(engine, &query)?;
                 return Ok(());
             }
-            let tokens: Vec<String> = query.split_whitespace().map(str::to_string).collect();
-            let has_kv = tokens.len() > 1 && tokens.iter().any(|t| parse_kv_filter_token(t).is_some());
-            if !opts.where_filters.is_empty() || opts.prefix.is_some() || has_kv {
-                let (query_opt, filters) = split_query_and_kv_filters(&tokens, &opts.where_filters);
+            if !opts.where_filters.is_empty() || opts.prefix.is_some() {
+                let query_opt = Some(query.as_str()).filter(|s| !s.trim().is_empty());
                 let docs = engine.query_docs(
-                    query_opt.as_deref(),
-                    &filters,
+                    query_opt,
+                    &opts.where_filters,
                     opts.prefix.as_deref(),
                     opts.limit.unwrap_or(10),
                 )?;

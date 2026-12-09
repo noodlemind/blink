@@ -34,18 +34,15 @@ pub fn open_file_conflict_safe(
     let original_text = read_res.body;
 
     let editor = resolve_editor_command("vi");
+    let (program, args) =
+        prepare_blocking_editor_command(&editor, Path::new("placeholder.md"), line)?;
+    let _ = (program, args);
+
     let mut tmp = tempfile::Builder::new().suffix(".md").tempfile()?;
     tmp.write_all(original_text.as_bytes())?;
     tmp.as_file_mut().flush()?;
 
-    let (program, mut args) = editor_invocation(&editor, tmp.path(), line)?;
-    if matches!(
-        editor_basename(&program).as_str(),
-        "code" | "code-insiders" | "cursor" | "windsurf"
-    ) && !args.iter().any(|a| a == "--wait" || a == "-w")
-    {
-        args.insert(0, "--wait".into());
-    }
+    let (program, args) = prepare_blocking_editor_command(&editor, tmp.path(), line)?;
 
     let status = match Command::new(&program).args(&args).status() {
         Ok(status) => status,
@@ -233,6 +230,73 @@ fn editor_invocation(
     Ok((program, parts))
 }
 
+pub(crate) fn prepare_blocking_editor_command(
+    editor: &str,
+    path: &Path,
+    line: u32,
+) -> Result<(String, Vec<String>), String> {
+    let (program, mut args) = editor_invocation(editor, path, line)?;
+    ensure_blocking_editor(&program, &mut args)?;
+    Ok((program, args))
+}
+
+fn ensure_blocking_editor(program: &str, args: &mut Vec<String>) -> Result<(), String> {
+    let base = editor_basename(program);
+    let has_any_wait_flag = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--wait" | "-w" | "-W" | "--wait-apps" | "--block" | "-b" | "-f" | "--nofork"
+        )
+    });
+    match base.as_str() {
+        "code" | "code-insiders" | "cursor" | "windsurf" | "zed" | "atom" | "pulsar"
+        | "bbedit" | "gedit" | "gnome-text-editor" => {
+            if !args.iter().any(|a| a == "--wait" || a == "-w") {
+                args.insert(0, "--wait".into());
+            }
+            Ok(())
+        }
+        "subl" | "sublime_text" | "mate" => {
+            if !args.iter().any(|a| a == "-w" || a == "--wait") {
+                args.insert(0, "-w".into());
+            }
+            Ok(())
+        }
+        "kate" => {
+            if !args.iter().any(|a| a == "--block" || a == "-b") {
+                args.insert(0, "--block".into());
+            }
+            Ok(())
+        }
+        "gvim" | "mvim" => {
+            if !args.iter().any(|a| a == "-f" || a == "--nofork") {
+                args.insert(0, "-f".into());
+            }
+            Ok(())
+        }
+        "open" => {
+            if !args.iter().any(|a| a == "-W" || a == "--wait-apps") {
+                args.insert(0, "-W".into());
+            }
+            Ok(())
+        }
+        "vi" | "vim" | "nvim" | "nano" | "hx" | "helix" | "emacs" | "emacsclient" | "micro"
+        | "joe" | "ed" | "pico" | "kak" | "mg" | "ne" | "jed" | "vis" | "amp" | "notepad"
+        | "notepad++" | "edit" | "sh" | "bash" | "zsh" => Ok(()),
+        _ => {
+            let env_blocks = std::env::var("BLINK_EDITOR_BLOCKS")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+            if has_any_wait_flag || env_blocks {
+                Ok(())
+            } else {
+                Err(format!(
+                    "editor `{base}` may return immediately and drop temp-file edits; add a blocking flag (e.g. `--wait` or `-w`) to $VISUAL/$EDITOR or set BLINK_EDITOR_BLOCKS=1"
+                ))
+            }
+        }
+    }
+}
+
 fn line_jump_args(program: &str, path: &Path, line: u32) -> Vec<String> {
     let path_s = path.display().to_string();
     match editor_basename(program).as_str() {
@@ -335,5 +399,31 @@ mod tests {
             assert_eq!(program, command, "{command}");
             assert_eq!(args, expected, "{command}");
         }
+    }
+
+    #[test]
+    fn blocking_editor_preparation_adds_wait_flags_and_rejects_unverified_editors() {
+        let path = Path::new("/tmp/note.md");
+
+        let (p, a) = prepare_blocking_editor_command("zed", path, 7).unwrap();
+        assert_eq!(p, "zed");
+        assert_eq!(a, vec!["--wait", "/tmp/note.md:7"]);
+
+        let (p, a) = prepare_blocking_editor_command("subl", path, 7).unwrap();
+        assert_eq!(p, "subl");
+        assert_eq!(a, vec!["-w", "/tmp/note.md:7"]);
+
+        let (p, a) = prepare_blocking_editor_command("kate", path, 7).unwrap();
+        assert_eq!(p, "kate");
+        assert_eq!(a, vec!["--block", "/tmp/note.md"]);
+
+        let (p, a) = prepare_blocking_editor_command("gvim", path, 7).unwrap();
+        assert_eq!(p, "gvim");
+        assert_eq!(a, vec!["-f", "/tmp/note.md"]);
+
+        assert!(prepare_blocking_editor_command("unknown-gui-editor", path, 1).is_err());
+        let (p, a) = prepare_blocking_editor_command("unknown-gui-editor --wait", path, 1).unwrap();
+        assert_eq!(p, "unknown-gui-editor");
+        assert_eq!(a, vec!["--wait", "/tmp/note.md"]);
     }
 }

@@ -1,13 +1,24 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use blink_core::paths::resolve_blink_home;
+use blink_core::paths::resolve_blink_home_info;
 
 use crate::adapters::config::load_config;
 
 /// Execute an external `blink-<name>` binary if installed alongside `blink` or on `PATH`.
 pub fn run_external(name: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    run_external_with_context(name, args, None, None)
+}
+
+/// Execute an external `blink-<name>` binary, forwarding resolved `BLINK_HOME` and
+/// `BLINK_NOTEBOOK` (honoring `--home` and `--notebook` overrides and `notebooks.json` names).
+pub fn run_external_with_context(
+    name: &str,
+    args: &[String],
+    home_override: Option<&Path>,
+    notebook_override: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let trimmed = name.trim();
     if trimmed.is_empty()
         || !trimmed
@@ -26,17 +37,19 @@ pub fn run_external(name: &str, args: &[String]) -> Result<(), Box<dyn std::erro
     let exe_path = find_external_binary(&bin_name)
         .ok_or_else(|| format!("extension `{bin_name}` not found alongside blink or in PATH"))?;
 
-    let home = resolve_blink_home();
+    let (home, _) = resolve_blink_home_info(home_override);
     let config = load_config(&home.join("config.json"));
-    let notebook = env::var("BLINK_NOTEBOOK")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| {
-            home.join("notebooks")
-                .join(&config.active_notebook)
-                .to_string_lossy()
-                .into_owned()
-        });
+    let notebook = notebook_override
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            env::var("BLINK_NOTEBOOK")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| config.active_notebook.clone());
 
     let status = Command::new(&exe_path)
         .args(args)

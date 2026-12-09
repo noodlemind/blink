@@ -2404,8 +2404,28 @@ impl Store {
             .unwrap_or(0);
 
         if version != SCHEMA_VERSION {
-            if version != 0 {
-                // Derived index: drop legacy/incompatible schema cleanly.
+            let has_existing_tables: bool = if version != 0 {
+                true
+            } else {
+                self.conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master
+                         WHERE type IN ('table', 'trigger')
+                           AND name IN (
+                             'documents', 'files', 'fm_scalar', 'edges', 'indexed_files',
+                             'nodes', 'links', 'tasks', 'meetings', 'urls',
+                             'documents_fts', 'files_fts',
+                             'documents_ai', 'documents_ad', 'documents_au',
+                             'files_ai', 'files_ad', 'files_au'
+                           )",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    > 0
+            };
+            if has_existing_tables {
+                // Derived index: drop legacy, incompatible, or partially rebuilt schema cleanly.
                 self.conn.execute_batch(
                     "DROP TRIGGER IF EXISTS documents_ai;
                      DROP TRIGGER IF EXISTS documents_ad;

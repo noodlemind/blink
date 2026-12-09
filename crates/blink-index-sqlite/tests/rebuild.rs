@@ -691,4 +691,23 @@ fn hardening_prefix_boundary_case_insensitive_supersedes_delete_cleanup_and_trig
         .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].rel_path, "learnings-other/b.md");
+
+    // Simulated interrupted rebuild: populated files/documents/indexed_files with user_version=0 and empty files_fts
+    {
+        let conn = rusqlite::Connection::open(idx_reopened.db_path()).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS files_ai;
+             DROP TRIGGER IF EXISTS documents_ai;
+             DELETE FROM files_fts;
+             DELETE FROM documents_fts;
+             PRAGMA user_version = 0;",
+        )
+        .unwrap();
+    }
+    let idx_recovered = SqliteIndex::new(idx_reopened.db_path().to_path_buf());
+    let recovered_hits = idx_recovered
+        .query_files(&sub, Some("Beta"), &[], None, 10)
+        .unwrap();
+    assert_eq!(recovered_hits.len(), 1);
+    assert_eq!(recovered_hits[0].rel_path, "learnings-other/b.md");
 }

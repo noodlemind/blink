@@ -150,14 +150,15 @@ cargo clippy --all-targets --all-features -- -D warnings
 ```text
 crates/
 ├── blink-core/          # Thin Markdown kernel (capture, read, find, CAS mutate, paths)
-└── blink-index-sqlite/  # Derived SQLite FTS5 + graph index (disposable & rebuildable)
+├── blink-index-sqlite/  # Derived SQLite FTS5 + graph index (disposable & rebuildable)
+└── blink-mcp/           # Optional MCP stdio server binary (`cargo build --release -p blink-mcp`)
 blink/src/
 ├── engine/              # App facade composing kernel + adapters + derived index
 ├── adapters/            # Checkboxes, natural dates/recurrence, sessions, graph, ripgrep
 └── cli/                 # Routing, interactive composer, REPL, JSON/text formatting
 ```
 
-The CLI layer never touches files or SQLite directly — it calls `Blink` engine methods backed by `blink-core`.
+The CLI layer never touches files or SQLite directly — it calls `Blink` engine methods backed by `blink-core`. The optional `blink-mcp` binary is not bundled in the default `@clype/blink` npm package; build it from source (`cargo build --release -p blink-mcp`) and place it alongside `blink` or on `PATH` to invoke `blink ext mcp`.
 
 ## Migrate from Blink v0.2 (Node)
 

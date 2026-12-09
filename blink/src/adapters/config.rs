@@ -32,9 +32,12 @@ impl Default for UserConfig {
 pub fn validate_notebook_name(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
+        || trimmed == "~"
+        || trimmed.starts_with("~/")
         || trimmed.starts_with('/')
         || trimmed.ends_with('/')
         || trimmed.contains('\\')
+        || trimmed.contains(':')
         || trimmed.contains('\0')
         || trimmed.chars().any(char::is_control)
     {

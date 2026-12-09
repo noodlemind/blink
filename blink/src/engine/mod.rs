@@ -628,6 +628,7 @@ impl Blink {
     ) -> Result<MutationReceipt, CoreError> {
         let validated = self.substrate.paths().validate_notebook_path(rel_path)?;
         let display_rel = self.substrate.paths().rel_path(&validated)?;
+        reject_trail_mutation_path(&display_rel)?;
         let lock = FileLock::acquire(&self.substrate.paths().lock_file())?;
         if let Ok(meta) = fs::symlink_metadata(&validated) {
             if !meta.file_type().is_symlink() && meta.file_type().is_file() && !create_only {
@@ -641,13 +642,16 @@ impl Blink {
                         )));
                     }
                 }
-                if let Ok(existing_text) = std::str::from_utf8(&existing_bytes) {
-                    let fm = parse_yaml_frontmatter(existing_text);
-                    if is_sealed_frontmatter(&fm) {
-                        return Err(CoreError::Conflict(format!(
-                            "document {display_rel} is sealed and cannot be modified in place"
-                        )));
-                    }
+                let existing_text = std::str::from_utf8(&existing_bytes).map_err(|err| {
+                    CoreError::InvalidInput(format!(
+                        "existing document {display_rel} is not valid UTF-8: {err}"
+                    ))
+                })?;
+                let fm = parse_yaml_frontmatter(existing_text);
+                if is_sealed_frontmatter(&fm) {
+                    return Err(CoreError::Conflict(format!(
+                        "document {display_rel} is sealed and cannot be modified in place"
+                    )));
                 }
             }
         }
@@ -672,6 +676,7 @@ impl Blink {
     ) -> Result<MutationReceipt, CoreError> {
         let path = self.resolve_doc_path(target)?;
         let display_rel = self.substrate.paths().rel_path(&path)?;
+        reject_trail_mutation_path(&display_rel)?;
         let lock = FileLock::acquire(&self.substrate.paths().lock_file())?;
         let existing_bytes = read_file_contained(&self.substrate.paths().notebook_dir, &path)?;
         let actual = compute_rev(&existing_bytes);
@@ -680,13 +685,16 @@ impl Blink {
                 "rev mismatch on {display_rel}: expected {expect_rev}, actual {actual}"
             )));
         }
-        if let Ok(existing_text) = std::str::from_utf8(&existing_bytes) {
-            let fm = parse_yaml_frontmatter(existing_text);
-            if is_sealed_frontmatter(&fm) {
-                return Err(CoreError::Conflict(format!(
-                    "document {display_rel} is sealed and cannot be modified in place"
-                )));
-            }
+        let existing_text = std::str::from_utf8(&existing_bytes).map_err(|err| {
+            CoreError::InvalidInput(format!(
+                "existing document {display_rel} is not valid UTF-8: {err}"
+            ))
+        })?;
+        let fm = parse_yaml_frontmatter(existing_text);
+        if is_sealed_frontmatter(&fm) {
+            return Err(CoreError::Conflict(format!(
+                "document {display_rel} is sealed and cannot be modified in place"
+            )));
         }
         let receipt = self.substrate.amend_file_with_lock(
             &lock,
@@ -893,12 +901,15 @@ impl Blink {
         }
         #[cfg(not(feature = "sqlite-index"))]
         {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
             let clean_prefix = prefix
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
                 .map(|p| p.replace('\\', "/"));
             let clean_query = query.map(str::trim).filter(|q| !q.is_empty());
-            let mut matched: Vec<(std::time::SystemTime, DocSummary)> = Vec::new();
+            let mut matched: Vec<(f64, std::time::SystemTime, DocSummary)> = Vec::new();
             for file in self.substrate.list_files(None)? {
                 let res = self.substrate.read(&ReadRequest::file(&file))?;
                 if let Some(ref raw_pfx) = clean_prefix {
@@ -930,19 +941,20 @@ impl Blink {
                     continue;
                 }
                 let title = fm.title().unwrap_or_else(|| note_stem_title(&res.path));
-                if let Some(q) = clean_query {
-                    let hay = format!("{title}\n{}\n{}", fm.to_fts_text(), res.body).to_lowercase();
-                    if !q
-                        .split_whitespace()
-                        .all(|tok| hay.contains(&tok.to_lowercase()))
-                    {
+                let score = if let Some(q) = clean_query {
+                    let fm_text = fm.to_fts_text();
+                    let Some(s) = score_fts_parity(&title, &res.body, &fm_text, q) else {
                         continue;
-                    }
-                }
+                    };
+                    s
+                } else {
+                    0.0
+                };
                 let mtime = fs::metadata(&res.path)
                     .and_then(|m| m.modified())
                     .unwrap_or(std::time::UNIX_EPOCH);
                 matched.push((
+                    score,
                     mtime,
                     DocSummary {
                         path: res.path,
@@ -952,16 +964,18 @@ impl Blink {
                         title,
                         frontmatter: serde_json::from_str(&fm.to_json_string())
                             .unwrap_or_else(|_| serde_json::json!({})),
-                        score: 1.0,
+                        score,
                     },
                 ));
             }
             matched.sort_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| a.1.rel_path.cmp(&b.1.rel_path))
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.rel_path.cmp(&b.2.rel_path))
             });
             matched.truncate(limit as usize);
-            Ok(matched.into_iter().map(|(_, d)| d).collect())
+            Ok(matched.into_iter().map(|(_, _, d)| d).collect())
         }
     }
 
@@ -1298,6 +1312,7 @@ impl Blink {
     ) -> Result<LifecycleReceipt, CoreError> {
         let lock = FileLock::acquire(&self.substrate.paths().lock_file())?;
         let doc = self.read_doc_result(target)?;
+        reject_trail_mutation_path(&doc.rel_path)?;
         if doc.rev != expect_rev {
             return Err(CoreError::Conflict(format!(
                 "rev mismatch on {}: expected {expect_rev}, actual {}",
@@ -1359,6 +1374,10 @@ impl Blink {
             let old_doc = self.read_doc_result(&req.old_target)?;
             let validated_new = self.substrate.paths().validate_notebook_path(&req.new_path)?;
             let new_rel = self.substrate.paths().rel_path(&validated_new)?;
+            reject_trail_mutation_path(&new_rel)?;
+            if req.update_old {
+                reject_trail_mutation_path(&old_doc.rel_path)?;
+            }
             let old_ref = old_doc
                 .stable_id
                 .clone()
@@ -1570,6 +1589,47 @@ impl Blink {
         paths_to_refresh: &mut Vec<PathBuf>,
     ) -> Result<SupersedeReceipt, CoreError> {
         let mut updated = entry.clone();
+        let new_path = match self
+            .substrate
+            .paths()
+            .validate_notebook_path(Path::new(&entry.new_rel))
+        {
+            Ok(p) => p,
+            Err(err) => {
+                updated.state = WalState::Aborted;
+                let _ = wal::upsert_wal_entry(self.paths.cache_dir(), updated);
+                return Err(err);
+            }
+        };
+        let new_bytes = match read_file_contained(&self.substrate.paths().notebook_dir, &new_path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                updated.state = WalState::Aborted;
+                let _ = wal::upsert_wal_entry(self.paths.cache_dir(), updated);
+                return Err(CoreError::Conflict(format!(
+                    "WAL recovery aborted: superseded target {} unavailable on disk ({err})",
+                    entry.new_rel
+                )));
+            }
+        };
+        let disk_new_rev = compute_rev(&new_bytes);
+        let rev_matches = entry
+            .new_rev
+            .as_deref()
+            .is_none_or(|exp| exp == disk_new_rev)
+            && entry
+                .new_content_rev
+                .as_deref()
+                .is_none_or(|exp| exp == disk_new_rev);
+        if !rev_matches {
+            updated.state = WalState::Aborted;
+            let _ = wal::upsert_wal_entry(self.paths.cache_dir(), updated);
+            return Err(CoreError::Conflict(format!(
+                "WAL recovery conflict on {}: disk content digest does not match recorded new_rev",
+                entry.new_rel
+            )));
+        }
+
         let old_doc = self.read_doc_result(&entry.old_rel)?;
         let old_ref = old_doc
             .stable_id
@@ -1579,13 +1639,7 @@ impl Blink {
             .new_stable_id
             .clone()
             .unwrap_or_else(|| entry.new_rel.clone());
-        if let Ok(new_path) = self
-            .substrate
-            .paths()
-            .validate_notebook_path(Path::new(&entry.new_rel))
-        {
-            paths_to_refresh.push(new_path);
-        }
+        paths_to_refresh.push(new_path);
 
         let old_new_rev = if entry.update_old {
             let old_fm = parse_yaml_frontmatter(&old_doc.body);
@@ -2229,6 +2283,130 @@ fn is_sealed_frontmatter(fm: &ParsedFrontmatter) -> bool {
         return true;
     }
     false
+}
+
+fn reject_trail_mutation_path(rel_path: &str) -> Result<(), CoreError> {
+    let first = rel_path.replace('\\', "/");
+    let first_seg = first.split('/').next().unwrap_or("");
+    if first_seg.eq_ignore_ascii_case("trails") {
+        return Err(CoreError::InvalidInput(format!(
+            "trail files under trails/ are append-only and cannot be modified via doc put/amend/retire/supersede: {rel_path}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "sqlite-index"))]
+fn score_fts_parity(title: &str, body: &str, fm_text: &str, raw_query: &str) -> Option<f64> {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
+        return Some(0.0);
+    }
+    let title_toks = unicode61_tokens(title);
+    let fm_toks = unicode61_tokens(fm_text);
+    let body_toks = unicode61_tokens(body);
+
+    let term_score = |term: &str, allow_prefix: bool| -> f64 {
+        let q_toks = unicode61_tokens(term);
+        if q_toks.is_empty() {
+            return 0.0;
+        }
+        let mut s = 0.0;
+        if phrase_matches_tokens(&title_toks, &q_toks, allow_prefix) {
+            s += 10.0;
+        }
+        if phrase_matches_tokens(&fm_toks, &q_toks, allow_prefix) {
+            s += 4.0;
+        }
+        if phrase_matches_tokens(&body_toks, &q_toks, allow_prefix) {
+            s += 1.0;
+        }
+        s
+    };
+
+    if trimmed.to_uppercase().contains(" OR ") {
+        let mut best = 0.0f64;
+        for part in trimmed
+            .split_whitespace()
+            .filter(|p| !p.eq_ignore_ascii_case("OR"))
+        {
+            let allow_prefix = part.chars().last().is_some_and(|c| c.is_alphanumeric());
+            best = best.max(term_score(part, allow_prefix));
+        }
+        return if best > 0.0 { Some(best) } else { None };
+    }
+
+    if trimmed.contains(" -") {
+        let mut total = 0.0f64;
+        let mut has_pos = false;
+        for tok in trimmed.split_whitespace() {
+            if let Some(neg) = tok.strip_prefix('-').filter(|s| !s.is_empty()) {
+                if term_score(neg, false) > 0.0 {
+                    return None;
+                }
+            } else {
+                has_pos = true;
+                let allow_prefix = tok.chars().last().is_some_and(|c| c.is_alphanumeric());
+                let s = term_score(tok, allow_prefix);
+                if s <= 0.0 {
+                    return None;
+                }
+                total += s;
+            }
+        }
+        return if has_pos && total > 0.0 {
+            Some(total)
+        } else if !has_pos {
+            Some(0.0)
+        } else {
+            None
+        };
+    }
+
+    let allow_prefix = trimmed.chars().last().is_some_and(|c| c.is_alphanumeric());
+    let s = term_score(trimmed, allow_prefix);
+    if s > 0.0 {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(feature = "sqlite-index"))]
+fn unicode61_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+#[cfg(not(feature = "sqlite-index"))]
+fn phrase_matches_tokens(col: &[String], query: &[String], allow_prefix_on_last: bool) -> bool {
+    let k = query.len();
+    if k == 0 || col.len() < k {
+        return false;
+    }
+    col.windows(k).any(|w| {
+        if k > 1 && w[..k - 1] != query[..k - 1] {
+            return false;
+        }
+        if allow_prefix_on_last {
+            w[k - 1].starts_with(&query[k - 1])
+        } else {
+            w[k - 1] == query[k - 1]
+        }
+    })
 }
 
 fn default_supersede_op_id(

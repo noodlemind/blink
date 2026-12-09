@@ -1,9 +1,11 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read as _;
 use std::path::Path;
 
 use chrono::{Duration, Local, NaiveDate};
 use sha2::{Digest, Sha256};
 
+use crate::fs_safe::MAX_NOTE_BYTES;
 use crate::paths::sidecar_path;
 use crate::types::{BlockNode, Entry, ExtractedLink, LinkKind, NoteFrontmatter};
 
@@ -564,8 +566,20 @@ pub fn read_line_count_and_len_with_sidecar(
     filepath: &Path,
     sidecar: &Path,
 ) -> std::io::Result<(u32, u64, bool)> {
-    let meta = fs::metadata(filepath)?;
+    let meta = fs::symlink_metadata(filepath)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to read symlink or non-regular file: {}", filepath.display()),
+        ));
+    }
     let byte_len = meta.len();
+    if byte_len > MAX_NOTE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("file exceeds maximum size ({byte_len} bytes > {MAX_NOTE_BYTES}): {}", filepath.display()),
+        ));
+    }
 
     if let Ok(raw) = fs::read_to_string(sidecar) {
         if let Some((len_str, count_str)) = raw.trim().split_once(':') {
@@ -579,9 +593,48 @@ pub fn read_line_count_and_len_with_sidecar(
         }
     }
 
-    let content = fs::read_to_string(filepath)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(filepath)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("target is not a regular file: {}", filepath.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("file changed during open (possible symlink race): {}", filepath.display()),
+            ));
+        }
+    }
+    let cap = (byte_len as usize).min(MAX_NOTE_BYTES as usize);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(MAX_NOTE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_NOTE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("file exceeds maximum size ({} bytes > {MAX_NOTE_BYTES}): {}", bytes.len(), filepath.display()),
+        ));
+    }
+    let content = String::from_utf8(bytes).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file is not valid UTF-8: {err}"),
+        )
+    })?;
     let lines = content.lines().count() as u32;
-    Ok((lines, byte_len, false))
+    Ok((lines, content.len() as u64, false))
 }
 
 /// Persist the `(byte_len, line_count)` sidecar to an explicit `sidecar` path,
