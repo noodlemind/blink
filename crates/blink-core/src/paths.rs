@@ -3,6 +3,7 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 use chrono::NaiveDate;
+use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::error::CoreError;
@@ -30,15 +31,77 @@ impl HomeSource {
 #[derive(Debug, Clone)]
 pub struct NotebookPaths {
     pub notebook_dir: PathBuf,
+    cache_dir: PathBuf,
 }
 
 impl NotebookPaths {
     pub fn new(notebook_dir: PathBuf) -> Self {
-        Self { notebook_dir }
+        let cache_dir = notebook_cache_dir(&notebook_dir);
+        Self {
+            notebook_dir,
+            cache_dir,
+        }
+    }
+
+    pub fn with_cache_dir(notebook_dir: PathBuf, cache_dir: PathBuf) -> Self {
+        Self {
+            notebook_dir,
+            cache_dir,
+        }
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
     }
 
     pub fn lock_file(&self) -> PathBuf {
-        self.notebook_dir.join(".blink.lock")
+        self.cache_dir.join(".blink.lock")
+    }
+
+    pub fn offsets_dir(&self) -> PathBuf {
+        self.cache_dir.join("offsets")
+    }
+
+    pub fn sidecar_path(&self, filepath: &Path) -> PathBuf {
+        let candidate = if filepath.is_absolute() {
+            filepath.to_path_buf()
+        } else {
+            self.notebook_dir.join(filepath)
+        };
+
+        let norm_candidate = normalize_lexical(&candidate);
+        let norm_base = normalize_lexical(&self.notebook_dir);
+        let rel = norm_candidate
+            .strip_prefix(&norm_base)
+            .ok()
+            .filter(|r| !r.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                let canon_candidate = canonicalize_best_effort(&candidate);
+                let canon_base = canonicalize_best_effort(&self.notebook_dir);
+                canon_candidate
+                    .strip_prefix(&canon_base)
+                    .ok()
+                    .filter(|r| !r.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            });
+
+        if let Some(rel_path) = rel {
+            if let Some(name) = rel_path.file_name() {
+                let mut out = self.offsets_dir().join(&rel_path);
+                out.set_file_name(format!("{}.offset", name.to_string_lossy()));
+                return out;
+            }
+        }
+
+        let canon = canonicalize_best_effort(&candidate);
+        let name = canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("file");
+        let hash = short_path_hash(&canon);
+        self.offsets_dir().join(format!("{name}-{hash}.offset"))
     }
 
     pub fn notes_dir(&self) -> PathBuf {
@@ -52,47 +115,257 @@ impl NotebookPaths {
 
     pub fn is_note_file(&self, path: &Path) -> bool {
         let norm_path = normalize_lexical(path);
-        let norm_notes = normalize_lexical(&self.notes_dir());
-        norm_path.starts_with(&norm_notes) && norm_path != norm_notes
+        let norm_base = normalize_lexical(&self.notebook_dir);
+        let Ok(rel) = norm_path.strip_prefix(&norm_base) else {
+            return false;
+        };
+        let mut comps = rel.components();
+        let Some(Component::Normal(first)) = comps.next() else {
+            return false;
+        };
+        if comps.next().is_none() {
+            return false;
+        }
+        let first_s = first.to_string_lossy();
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            first_s.eq_ignore_ascii_case("notes")
+        } else {
+            first_s == "notes"
+        }
     }
 
-    /// Validate that `path` resides strictly inside `self.notebook_dir` (lexical + existing canonical check).
+    /// Validate that `path` resides strictly inside `self.notebook_dir` with no internal symlinks.
     pub fn validate_notebook_path(&self, path: &Path) -> Result<PathBuf, CoreError> {
-        let candidate = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.notebook_dir.join(path)
-        };
+        crate::fs_safe::validate_and_resolve_contained(&self.notebook_dir, path)
+    }
 
-        let normalized = normalize_lexical(&candidate);
-        let base_normalized = normalize_lexical(&self.notebook_dir);
-        if !normalized.starts_with(&base_normalized) || normalized == base_normalized {
-            return Err(CoreError::InvalidInput(format!(
-                "path escapes notebook directory: {}",
-                path.display()
-            )));
+    pub fn rel_path(&self, path: &Path) -> Result<String, CoreError> {
+        crate::fs_safe::rel_path_for(&self.notebook_dir, path)
+    }
+
+    pub fn is_ignored_entry_name(name: &str) -> bool {
+        if name.starts_with('.') {
+            return true;
         }
-
-        if self.notebook_dir.exists() && normalized.exists() {
-            let canon_base = std::fs::canonicalize(&self.notebook_dir)?;
-            let canon_path = std::fs::canonicalize(&normalized)?;
-            if !canon_path.starts_with(&canon_base) {
-                return Err(CoreError::InvalidInput(format!(
-                    "path escapes notebook directory via symlink: {}",
-                    path.display()
-                )));
-            }
-        }
-
-        Ok(normalized)
+        let lower = name.to_ascii_lowercase();
+        lower.contains("conflicted copy") || lower.contains("selective sync conflict")
     }
 }
 
-pub fn sidecar_path(daily_file: &Path) -> PathBuf {
-    let name = daily_file.file_name().unwrap_or_default();
-    let mut sidecar = daily_file.to_path_buf();
+pub fn legacy_sidecar_path(filepath: &Path) -> PathBuf {
+    let name = filepath.file_name().unwrap_or_default();
+    let mut sidecar = filepath.to_path_buf();
     sidecar.set_file_name(format!("{}.offset", name.to_string_lossy()));
     sidecar
+}
+
+pub fn sidecar_path(filepath: &Path) -> PathBuf {
+    let parent = filepath.parent().filter(|p| !p.as_os_str().is_empty());
+    let notebook_dir = match parent {
+        Some(p) => {
+            let is_subdir = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| matches!(name, "notes" | "archive"));
+            if is_subdir {
+                p.parent()
+                    .filter(|gp| !gp.as_os_str().is_empty())
+                    .unwrap_or(p)
+                    .to_path_buf()
+            } else {
+                p.to_path_buf()
+            }
+        }
+        None => PathBuf::from("."),
+    };
+    NotebookPaths::new(notebook_dir).sidecar_path(filepath)
+}
+
+fn explicit_cache_root() -> Option<PathBuf> {
+    if let Ok(custom) = env::var("BLINK_CACHE_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(expand_tilde(trimmed));
+        }
+    }
+    if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(expand_tilde(trimmed).join("blink"));
+        }
+    }
+    None
+}
+
+fn platform_cache_root() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        dirs_home().map(|h| h.join("Library").join("Caches").join("blink"))
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(local) = env::var("LOCALAPPDATA") {
+            let trimmed = local.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("blink").join("cache"));
+            }
+        }
+        dirs_home().map(|h| {
+            h.join("AppData")
+                .join("Local")
+                .join("blink")
+                .join("cache")
+        })
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        dirs_home().map(|h| h.join(".cache").join("blink"))
+    }
+}
+
+/// Resolve the machine-local cache root:
+/// `BLINK_CACHE_DIR` -> `XDG_CACHE_HOME/blink` -> OS cache dir -> private per-user temp cache.
+pub fn resolve_cache_root() -> PathBuf {
+    explicit_cache_root()
+        .or_else(platform_cache_root)
+        .unwrap_or_else(temp_cache_root)
+}
+
+/// Resolve the machine-local cache directory for a given notebook directory.
+pub fn notebook_cache_dir(notebook_dir: &Path) -> PathBuf {
+    let canonical = canonicalize_best_effort(notebook_dir);
+    let base = if let Some(explicit) = explicit_cache_root() {
+        explicit
+    } else if is_under_temp_dir(&canonical) {
+        temp_cache_root()
+    } else {
+        platform_cache_root().unwrap_or_else(temp_cache_root)
+    };
+    base.join("notebooks").join(notebook_cache_key(&canonical))
+}
+
+fn temp_cache_root() -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        let uid = unsafe { libc::geteuid() };
+        let candidate = env::temp_dir().join(format!("blink-cache-{uid}"));
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == uid {
+                    if meta.mode() & 0o077 != 0 {
+                        let _ =
+                            std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700));
+                    }
+                    return candidate;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&candidate)
+                    .is_ok()
+                {
+                    let _ =
+                        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700));
+                    return candidate;
+                }
+            }
+            Err(_) => {}
+        }
+        platform_cache_root().unwrap_or_else(|| {
+            let pid_dir = env::temp_dir().join(format!("blink-cache-{uid}-{}", std::process::id()));
+            let _ = std::fs::DirBuilder::new().mode(0o700).create(&pid_dir);
+            pid_dir
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        env::temp_dir().join("blink-cache")
+    }
+}
+
+fn is_under_temp_dir(canonical: &Path) -> bool {
+    let temp = canonicalize_best_effort(&env::temp_dir());
+    if canonical.starts_with(&temp) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let tmp = canonicalize_best_effort(Path::new("/tmp"));
+        if canonical.starts_with(&tmp) {
+            return true;
+        }
+    }
+    false
+}
+
+fn notebook_cache_key(canonical: &Path) -> String {
+    let hash = short_path_hash(canonical);
+    let base = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(sanitize_cache_label)
+        .unwrap_or_default();
+    if base.is_empty() {
+        hash
+    } else {
+        format!("{base}-{hash}")
+    }
+}
+
+fn sanitize_cache_label(raw: &str) -> String {
+    let mapped: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = mapped.trim_matches(['-', '_']);
+    let truncated: String = trimmed.chars().take(32).collect();
+    truncated.trim_matches(['-', '_']).to_string()
+}
+
+fn short_path_hash(path: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(path.to_string_lossy().as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    hex.chars().take(16).collect()
+}
+
+pub(crate) fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let normalized = normalize_lexical(&abs);
+
+    let mut cur = normalized.as_path();
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for part in missing_tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            return normalized;
+        };
+        missing_tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return normalized;
+        };
+        cur = parent;
+    }
 }
 
 /// Expand leading `~` or `~/` (and `~\`) using the user's home directory.
@@ -230,13 +503,24 @@ fn dirs_home() -> Option<PathBuf> {
     None
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
                 out.pop();
+            }
+            Component::Normal(part) => {
+                let trimmed = part.to_string_lossy();
+                let stripped = trimmed.trim_end_matches([' ', '.']);
+                if stripped == ".." {
+                    out.pop();
+                } else if stripped == "." || stripped.is_empty() {
+                    // Win32 strips trailing spaces/dots from '.' aliases
+                } else {
+                    out.push(part);
+                }
             }
             other => out.push(other.as_os_str()),
         }
@@ -302,6 +586,113 @@ mod tests {
         match prev_xdg {
             Some(v) => env::set_var("XDG_CONFIG_HOME", v),
             None => env::remove_var("XDG_CONFIG_HOME"),
+        }
+    }
+
+    #[test]
+    fn cache_root_precedence_and_isolation_work() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_blink_cache = env::var_os("BLINK_CACHE_DIR");
+        let prev_xdg_cache = env::var_os("XDG_CACHE_HOME");
+
+        let custom_cache = tempfile::tempdir().unwrap();
+        let xdg_cache = tempfile::tempdir().unwrap();
+        let nb = tempfile::tempdir().unwrap();
+
+        env::remove_var("BLINK_CACHE_DIR");
+        env::set_var("XDG_CACHE_HOME", xdg_cache.path());
+        assert_eq!(resolve_cache_root(), xdg_cache.path().join("blink"));
+        assert!(notebook_cache_dir(nb.path()).starts_with(xdg_cache.path().join("blink")));
+
+        env::set_var("BLINK_CACHE_DIR", custom_cache.path());
+        assert_eq!(resolve_cache_root(), custom_cache.path());
+        assert!(notebook_cache_dir(nb.path()).starts_with(custom_cache.path()));
+
+        env::remove_var("BLINK_CACHE_DIR");
+        env::remove_var("XDG_CACHE_HOME");
+        assert_eq!(
+            resolve_cache_root(),
+            platform_cache_root().unwrap_or_else(temp_cache_root)
+        );
+
+        match prev_blink_cache {
+            Some(v) => env::set_var("BLINK_CACHE_DIR", v),
+            None => env::remove_var("BLINK_CACHE_DIR"),
+        }
+        match prev_xdg_cache {
+            Some(v) => env::set_var("XDG_CACHE_HOME", v),
+            None => env::remove_var("XDG_CACHE_HOME"),
+        }
+    }
+
+    #[test]
+    fn cache_dir_is_stable_across_creation_symlinks_and_distinct_for_same_basename() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_blink_cache = env::var_os("BLINK_CACHE_DIR");
+        let prev_xdg_cache = env::var_os("XDG_CACHE_HOME");
+        env::remove_var("BLINK_CACHE_DIR");
+        env::remove_var("XDG_CACHE_HOME");
+
+        let root = tempfile::tempdir().unwrap();
+        let nb_uncreated = root.path().join("one").join("active");
+        let before = notebook_cache_dir(&nb_uncreated);
+        std::fs::create_dir_all(&nb_uncreated).unwrap();
+        let after = notebook_cache_dir(&nb_uncreated);
+        assert_eq!(before, after);
+
+        let nb_other = root.path().join("two").join("active");
+        std::fs::create_dir_all(&nb_other).unwrap();
+        assert_ne!(after, notebook_cache_dir(&nb_other));
+
+        #[cfg(unix)]
+        {
+            let link = root.path().join("active-link");
+            std::os::unix::fs::symlink(&nb_uncreated, &link).unwrap();
+            assert_eq!(after, notebook_cache_dir(&link));
+        }
+
+        let paths = NotebookPaths::new(nb_uncreated.clone());
+        let lock = paths.lock_file();
+        assert!(lock.starts_with(paths.cache_dir()));
+        assert!(!lock.starts_with(&nb_uncreated));
+
+        let daily = nb_uncreated.join("2026-12-08.md");
+        let daily_sidecar = paths.sidecar_path(&daily);
+        assert!(daily_sidecar.starts_with(paths.cache_dir()));
+        assert!(!daily_sidecar.starts_with(&nb_uncreated));
+        assert_eq!(
+            daily_sidecar,
+            paths.offsets_dir().join("2026-12-08.md.offset")
+        );
+
+        let note = nb_uncreated.join("notes").join("202612081000-test.md");
+        let note_sidecar = paths.sidecar_path(&note);
+        assert!(note_sidecar.starts_with(paths.cache_dir()));
+        assert!(!note_sidecar.starts_with(&nb_uncreated));
+        assert_eq!(
+            note_sidecar,
+            paths
+                .offsets_dir()
+                .join("notes")
+                .join("202612081000-test.md.offset")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let base_cache = temp_cache_root();
+            assert!(paths.cache_dir().starts_with(&base_cache));
+            let mode = std::fs::metadata(&base_cache).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "temp cache root must not be group/world accessible");
+        }
+
+        match prev_blink_cache {
+            Some(v) => env::set_var("BLINK_CACHE_DIR", v),
+            None => env::remove_var("BLINK_CACHE_DIR"),
+        }
+        match prev_xdg_cache {
+            Some(v) => env::set_var("XDG_CACHE_HOME", v),
+            None => env::remove_var("XDG_CACHE_HOME"),
         }
     }
 }

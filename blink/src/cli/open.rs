@@ -1,8 +1,14 @@
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use blink_core::{CoreError, ReadPort, ReadRequest};
 
 use crate::engine::{Blink, RecallOptions};
+
+static RECOVERY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn open_top_result(engine: &Blink, query: &str) -> Result<(), Box<dyn std::error::Error>> {
     let results = engine.recall(
@@ -13,10 +19,113 @@ pub fn open_top_result(engine: &Blink, query: &str) -> Result<(), Box<dyn std::e
         },
     )?;
     let Some(top) = results.first() else {
-        eprintln!("no matches");
-        std::process::exit(1);
+        return Err(CoreError::NotFound(format!("no matches for `{query}`")).into());
     };
-    open_at_line(&top.path, top.line_start)
+    open_file_conflict_safe(engine, Path::new(&top.path), top.line_start)
+}
+
+pub fn open_file_conflict_safe(
+    engine: &Blink,
+    file: &Path,
+    line: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let read_res = engine.substrate().read(&ReadRequest::file(file))?;
+    let before_rev = read_res.rev;
+    let original_text = read_res.body;
+
+    let editor = resolve_editor_command("vi");
+    let (program, args) =
+        prepare_blocking_editor_command(&editor, Path::new("placeholder.md"), line)?;
+    let _ = (program, args);
+
+    let mut tmp = tempfile::Builder::new().suffix(".md").tempfile()?;
+    tmp.write_all(original_text.as_bytes())?;
+    tmp.as_file_mut().flush()?;
+
+    let (program, args) = prepare_blocking_editor_command(&editor, tmp.path(), line)?;
+
+    let status = match Command::new(&program).args(&args).status() {
+        Ok(status) => status,
+        Err(err) => return Err(format!("editor launch failed: {err}").into()),
+    };
+
+    let edited = fs::read_to_string(tmp.path())?;
+    if !status.success() {
+        if edited != original_text {
+            let recovery_path = write_recovery_file(&engine.paths().recovery_dir(), edited.as_bytes())?;
+            return Err(format!(
+                "editor exited with error ({status}); saved your edits to {}",
+                recovery_path.display()
+            )
+            .into());
+        }
+        return Err(format!("editor exited with error ({status})").into());
+    }
+
+    if edited == original_text {
+        return Ok(());
+    }
+
+    match engine.put_file(file, &edited, Some(&before_rev), false) {
+        Ok(_) => Ok(()),
+        Err(CoreError::Conflict(_)) => {
+            let recovery_path = write_recovery_file(&engine.paths().recovery_dir(), edited.as_bytes())?;
+            Err(format!(
+                "conflict: {} changed while editing; saved recovery copy to {}",
+                file.display(),
+                recovery_path.display()
+            )
+            .into())
+        }
+        Err(err) => {
+            let recovery_path = write_recovery_file(&engine.paths().recovery_dir(), edited.as_bytes())?;
+            Err(format!(
+                "failed to save {}: {err}; saved recovery copy to {}",
+                file.display(),
+                recovery_path.display()
+            )
+            .into())
+        }
+    }
+}
+
+fn write_recovery_file(recovery_dir: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    if let Ok(meta) = fs::symlink_metadata(recovery_dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "unsafe recovery directory: {}",
+                    recovery_dir.display()
+                ),
+            ));
+        }
+    } else {
+        fs::create_dir_all(recovery_dir)?;
+    }
+    let ts = chrono::Local::now().timestamp_millis();
+    let pid = std::process::id();
+    for _ in 0..32u32 {
+        let seq = RECOVERY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = recovery_dir.join(format!("{ts}-{pid}-{seq}-edit-conflict.md"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                f.write_all(bytes)?;
+                f.sync_all()?;
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique recovery file",
+    ))
 }
 
 pub fn open_at_line(path: &str, line: u32) -> Result<(), Box<dyn std::error::Error>> {
@@ -121,6 +230,73 @@ fn editor_invocation(
     Ok((program, parts))
 }
 
+pub(crate) fn prepare_blocking_editor_command(
+    editor: &str,
+    path: &Path,
+    line: u32,
+) -> Result<(String, Vec<String>), String> {
+    let (program, mut args) = editor_invocation(editor, path, line)?;
+    ensure_blocking_editor(&program, &mut args)?;
+    Ok((program, args))
+}
+
+fn ensure_blocking_editor(program: &str, args: &mut Vec<String>) -> Result<(), String> {
+    let base = editor_basename(program);
+    let has_any_wait_flag = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--wait" | "-w" | "-W" | "--wait-apps" | "--block" | "-b" | "-f" | "--nofork"
+        )
+    });
+    match base.as_str() {
+        "code" | "code-insiders" | "cursor" | "windsurf" | "zed" | "atom" | "pulsar"
+        | "bbedit" | "gedit" | "gnome-text-editor" => {
+            if !args.iter().any(|a| a == "--wait" || a == "-w") {
+                args.insert(0, "--wait".into());
+            }
+            Ok(())
+        }
+        "subl" | "sublime_text" | "mate" => {
+            if !args.iter().any(|a| a == "-w" || a == "--wait") {
+                args.insert(0, "-w".into());
+            }
+            Ok(())
+        }
+        "kate" => {
+            if !args.iter().any(|a| a == "--block" || a == "-b") {
+                args.insert(0, "--block".into());
+            }
+            Ok(())
+        }
+        "gvim" | "mvim" => {
+            if !args.iter().any(|a| a == "-f" || a == "--nofork") {
+                args.insert(0, "-f".into());
+            }
+            Ok(())
+        }
+        "open" => {
+            if !args.iter().any(|a| a == "-W" || a == "--wait-apps") {
+                args.insert(0, "-W".into());
+            }
+            Ok(())
+        }
+        "vi" | "vim" | "nvim" | "nano" | "hx" | "helix" | "emacs" | "emacsclient" | "micro"
+        | "joe" | "ed" | "pico" | "kak" | "mg" | "ne" | "jed" | "vis" | "amp" | "notepad"
+        | "notepad++" | "edit" | "sh" | "bash" | "zsh" => Ok(()),
+        _ => {
+            let env_blocks = std::env::var("BLINK_EDITOR_BLOCKS")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+            if has_any_wait_flag || env_blocks {
+                Ok(())
+            } else {
+                Err(format!(
+                    "editor `{base}` may return immediately and drop temp-file edits; add a blocking flag (e.g. `--wait` or `-w`) to $VISUAL/$EDITOR or set BLINK_EDITOR_BLOCKS=1"
+                ))
+            }
+        }
+    }
+}
+
 fn line_jump_args(program: &str, path: &Path, line: u32) -> Vec<String> {
     let path_s = path.display().to_string();
     match editor_basename(program).as_str() {
@@ -223,5 +399,31 @@ mod tests {
             assert_eq!(program, command, "{command}");
             assert_eq!(args, expected, "{command}");
         }
+    }
+
+    #[test]
+    fn blocking_editor_preparation_adds_wait_flags_and_rejects_unverified_editors() {
+        let path = Path::new("/tmp/note.md");
+
+        let (p, a) = prepare_blocking_editor_command("zed", path, 7).unwrap();
+        assert_eq!(p, "zed");
+        assert_eq!(a, vec!["--wait", "/tmp/note.md:7"]);
+
+        let (p, a) = prepare_blocking_editor_command("subl", path, 7).unwrap();
+        assert_eq!(p, "subl");
+        assert_eq!(a, vec!["-w", "/tmp/note.md:7"]);
+
+        let (p, a) = prepare_blocking_editor_command("kate", path, 7).unwrap();
+        assert_eq!(p, "kate");
+        assert_eq!(a, vec!["--block", "/tmp/note.md"]);
+
+        let (p, a) = prepare_blocking_editor_command("gvim", path, 7).unwrap();
+        assert_eq!(p, "gvim");
+        assert_eq!(a, vec!["-f", "/tmp/note.md"]);
+
+        assert!(prepare_blocking_editor_command("unknown-gui-editor", path, 1).is_err());
+        let (p, a) = prepare_blocking_editor_command("unknown-gui-editor --wait", path, 1).unwrap();
+        assert_eq!(p, "unknown-gui-editor");
+        assert_eq!(a, vec!["--wait", "/tmp/note.md"]);
     }
 }

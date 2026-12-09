@@ -2,6 +2,7 @@
 members = [
     "crates/blink-core",
     "crates/blink-index-sqlite",
+    "crates/blink-mcp",
     "blink",
 ]
 default-members = ["blink"]

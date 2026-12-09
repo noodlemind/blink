@@ -1668,7 +1668,12 @@ where
                     }
                     ReplCommand::Ext { ref name, ref args } => {
                         raw_tty.suspend();
-                        let res = ext::run_external(name, args);
+                        let res = ext::run_external_with_context(
+                            name,
+                            args,
+                            engine.as_ref().map(|e| e.paths().root.as_path()),
+                            engine.as_ref().map(|e| e.paths().notebook_name.as_str()),
+                        );
                         let _ = raw_tty.resume();
                         if let Err(err) = res {
                             writeln!(stdout, "error: {err}")?;
@@ -2952,7 +2957,7 @@ where
             Err(err) => writeln!(writer, "error: {err}")?,
         },
         ReplCommand::Ext { name, args } => {
-            if let Err(err) = ext::run_external(&name, &args) {
+            if let Err(err) = ext::run_external_with_context(&name, &args, None, None) {
                 writeln!(writer, "error: {err}")?;
             }
         }

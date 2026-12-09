@@ -3,25 +3,33 @@ use std::path::{Path, PathBuf};
 
 use blink_core::lock::FileLock;
 use blink_core::markdown::file_date;
-use blink_core::paths::sidecar_path;
+use blink_core::paths::legacy_sidecar_path;
 use chrono::Local;
 
 use super::paths::AppPaths;
 
-fn unique_archive_dest(archive_dir: &Path, filename: &str) -> (PathBuf, String) {
+fn unique_archive_dest(archive_dir: &Path, filename: &str) -> PathBuf {
     let candidate = archive_dir.join(filename);
     if !candidate.exists() {
-        return (candidate, filename.to_string());
+        return candidate;
     }
     let stem = filename.strip_suffix(".md").unwrap_or(filename);
     for idx in 1u32.. {
         let alt_name = format!("{stem}-{idx}.md");
         let alt_path = archive_dir.join(&alt_name);
         if !alt_path.exists() {
-            return (alt_path, alt_name);
+            return alt_path;
         }
     }
     unreachable!()
+}
+
+fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Move daily markdown files older than `days` into `notebooks/<name>/archive/`.
@@ -55,13 +63,10 @@ pub fn rotate_daily_files(paths: &AppPaths, days: u32) -> std::io::Result<u32> {
         if date >= cutoff {
             continue;
         }
-        let (dest, dest_name) = unique_archive_dest(&archive_dir, name);
+        let dest = unique_archive_dest(&archive_dir, name);
         fs::rename(&path, &dest)?;
-        let sidecar = sidecar_path(&path);
-        if sidecar.exists() {
-            let sidecar_name = format!("{dest_name}.offset");
-            fs::rename(&sidecar, archive_dir.join(sidecar_name))?;
-        }
+        remove_file_if_exists(&paths.notebook_paths().sidecar_path(&path))?;
+        remove_file_if_exists(&legacy_sidecar_path(&path))?;
         moved += 1;
     }
 
@@ -91,6 +96,11 @@ mod tests {
         fs::write(&existing_archive, "original archive").unwrap();
         let active_old = paths.active_notebook.join(format!("{old_date}.md"));
         fs::write(&active_old, "new duplicate old").unwrap();
+        let cached_sidecar = paths.notebook_paths().sidecar_path(&active_old);
+        fs::create_dir_all(cached_sidecar.parent().unwrap()).unwrap();
+        fs::write(&cached_sidecar, "17:1").unwrap();
+        let legacy_sidecar = legacy_sidecar_path(&active_old);
+        fs::write(&legacy_sidecar, "17:1").unwrap();
         let active_recent = paths.active_notebook.join(format!("{recent_date}.md"));
         fs::write(&active_recent, "recent").unwrap();
 
@@ -105,6 +115,10 @@ mod tests {
             fs::read_to_string(&alt_archive).unwrap(),
             "new duplicate old"
         );
+        assert!(!cached_sidecar.exists());
+        assert!(!legacy_sidecar.exists());
+        assert!(!paths.active_notebook.join(".blink.lock").exists());
+        assert!(!archive_dir.join(format!("{old_date}-1.md.offset")).exists());
         assert!(active_recent.exists());
     }
 }

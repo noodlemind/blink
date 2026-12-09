@@ -10,6 +10,8 @@
 //! live outside `blink-core` as adapters.
 
 pub mod error;
+pub mod frontmatter;
+pub mod fs_safe;
 pub mod lock;
 pub mod markdown;
 pub mod paths;
@@ -18,6 +20,8 @@ pub mod substrate;
 pub mod types;
 
 pub use error::CoreError;
+pub use frontmatter::{ParsedFrontmatter, PropOp, YamlValue};
+pub use lock::FileLock;
 pub use paths::NotebookPaths;
 pub use ports::{CapturePort, DerivedIndex, FindPort, MutatePort, ReadPort};
 pub use substrate::MarkdownSubstrate;

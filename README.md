@@ -88,10 +88,33 @@ blink --home /tmp/scratch-notes "idea"  # one-off override
 ```text
 <BLINK_HOME>/notebooks/active/
 ├── 2026-12-05.md            # plain Markdown daily notes & tasks
-├── 2026-12-05.md.offset     # sidecar line counter (internal)
 ├── notes/                   # permanent Zettelkasten pages
-├── index.sqlite             # derived FTS5 + graph index
-└── index.queue              # async index spool
+├── trails/                  # immutable append-only event/activity notes
+└── archive/                 # rotated older daily Markdown files
+```
+
+Derived and lock files (`.blink.lock`, `index.sqlite` + WAL/SHM, `ops_wal.json`, and `offsets/*.offset`) are stored in a machine-local cache directory (`BLINK_CACHE_DIR`, `XDG_CACHE_HOME/blink`, or the OS cache directory) keyed per notebook path, so notebooks can live safely inside OneDrive/Dropbox/iCloud folders or git repositories containing only `.md` files.
+
+## Multi-Notebook & Structured Document API (`blink doc`)
+
+Blink supports named/hierarchical notebooks (`--notebook <name|path>` or `BLINK_NOTEBOOK`) and a resource-oriented `blink doc` command family with arbitrary YAML frontmatter querying, CAS revisions (`rev` SHA-256 + `--expect-rev`), conflict-free append-only `trails/`, and deterministic `--json` / `--batch` NDJSON automation:
+
+```bash
+blink --notebook project/api --json doc put notes/auth.md --expect-rev none < auth.md
+blink --notebook project/api --json doc get auth/jwt --backlinks
+blink --notebook project/api --json doc amend auth/jwt --expect-rev <rev> --set status=active --add tags=security
+blink --notebook project/api --json doc search "rotation" --where kind=learning --where status=active --prefix notes/
+blink --notebook project/api --json doc list --where status=active --limit 20
+blink --notebook project/api --json doc links auth/jwt --depth 2 --direction out --kind fm:*
+blink --notebook project/api --json doc graph auth/jwt --depth 2 --format mermaid
+blink --notebook project/api --json doc graph --orphans --dangling --cycles
+blink --notebook project/api --json doc path auth/jwt auth/v2 --direction out
+blink --notebook project/api --json doc supersede auth/jwt --expect-rev <rev> --to notes/auth-v2.md --op-id <id> < v2.md
+blink --notebook project/api --json doc retire auth/jwt --expect-rev <rev> --reason "obsolete"
+echo "verified rollout" | blink --notebook project/api --json doc trail append auth/jwt --op review --actor cli
+blink --notebook project/api --json doc trail show auth/jwt
+blink --notebook project/api --json doc notebooks
+blink --batch < ops.ndjson
 ```
 
 ## Principles
@@ -130,14 +153,15 @@ cargo clippy --all-targets --all-features -- -D warnings
 ```text
 crates/
 ├── blink-core/          # Thin Markdown kernel (capture, read, find, CAS mutate, paths)
-└── blink-index-sqlite/  # Derived SQLite FTS5 + graph index (disposable & rebuildable)
+├── blink-index-sqlite/  # Derived SQLite FTS5 + graph index (disposable & rebuildable)
+└── blink-mcp/           # Optional MCP stdio server binary (`cargo build --release -p blink-mcp`)
 blink/src/
 ├── engine/              # App facade composing kernel + adapters + derived index
 ├── adapters/            # Checkboxes, natural dates/recurrence, sessions, graph, ripgrep
 └── cli/                 # Routing, interactive composer, REPL, JSON/text formatting
 ```
 
-The CLI layer never touches files or SQLite directly — it calls `Blink` engine methods backed by `blink-core`.
+The CLI layer never touches files or SQLite directly — it calls `Blink` engine methods backed by `blink-core`. The optional `blink-mcp` binary is not bundled in the default `@clype/blink` npm package; build it from source (`cargo build --release -p blink-mcp`) and place it alongside `blink` or on `PATH` to invoke `blink ext mcp`.
 
 ## Migrate from Blink v0.2 (Node)
 

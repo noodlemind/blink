@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use blink_core::frontmatter::parse_yaml_frontmatter;
+use blink_core::fs_safe::compute_rev;
 use blink_core::markdown::{
     compute_docid, extract_links, extract_title, file_date, file_date_iso, is_zettel_content,
     leading_spaces, normalize_node_key, note_stem_title, parse_blocks, parse_entries,
@@ -14,9 +16,10 @@ use blink_core::{
     CoreError, DerivedIndex, Entry, FindHit, FindPort, FindQuery, FindScope, LinkKind, ReadPort,
     ReadRequest,
 };
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection};
 
-pub const SCHEMA_VERSION: i32 = 8;
+pub const SCHEMA_VERSION: i32 = 9;
 
 const SCHEMA_SQL: &str = r"
 CREATE TABLE IF NOT EXISTS documents (
@@ -38,6 +41,7 @@ CREATE INDEX IF NOT EXISTS idx_documents_active_created ON documents(active, cre
 CREATE TABLE IF NOT EXISTS indexed_files (
   path TEXT PRIMARY KEY,
   mtime_ns INTEGER NOT NULL,
+  ctime_ns INTEGER NOT NULL DEFAULT 0,
   size_bytes INTEGER NOT NULL
 );
 
@@ -119,6 +123,70 @@ CREATE TABLE IF NOT EXISTS urls (
 );
 
 CREATE INDEX IF NOT EXISTS idx_urls_path ON urls(path);
+
+CREATE TABLE IF NOT EXISTS files (
+  rowid INTEGER PRIMARY KEY,
+  path TEXT UNIQUE NOT NULL,
+  rel_path TEXT UNIQUE NOT NULL,
+  stable_id TEXT,
+  rev TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  fm_text TEXT NOT NULL,
+  fm_json TEXT NOT NULL,
+  mtime_ns INTEGER NOT NULL,
+  size_bytes INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_files_stable_id ON files(stable_id) WHERE stable_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS fm_scalar (
+  path TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  value_type TEXT NOT NULL,
+  ord INTEGER NOT NULL,
+  PRIMARY KEY (path, key, ord)
+);
+
+CREATE INDEX IF NOT EXISTS idx_fm_kv ON fm_scalar(key, value);
+
+CREATE TABLE IF NOT EXISTS edges (
+  src_path TEXT NOT NULL,
+  src_line INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL,
+  dst TEXT NOT NULL,
+  dst_path TEXT,
+  PRIMARY KEY (src_path, src_line, kind, dst)
+);
+
+CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst, kind);
+CREATE INDEX IF NOT EXISTS idx_edges_dst_path ON edges(dst_path, kind);
+CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_path, kind);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+  title, body, fm_text,
+  content='files',
+  content_rowid='rowid',
+  tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS files_ai AFTER INSERT ON files BEGIN
+  INSERT INTO files_fts(rowid, title, body, fm_text)
+    VALUES (new.rowid, new.title, new.body, new.fm_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN
+  INSERT INTO files_fts(files_fts, rowid, title, body, fm_text)
+    VALUES('delete', old.rowid, old.title, old.body, old.fm_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE ON files BEGIN
+  INSERT INTO files_fts(files_fts, rowid, title, body, fm_text)
+    VALUES('delete', old.rowid, old.title, old.body, old.fm_text);
+  INSERT INTO files_fts(rowid, title, body, fm_text)
+    VALUES (new.rowid, new.title, new.body, new.fm_text);
+END;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
   title, body,
@@ -239,6 +307,65 @@ pub struct IndexedUrl {
     pub label: Option<String>,
     pub context: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexedFileHit {
+    pub path: PathBuf,
+    pub rel_path: String,
+    pub stable_id: Option<String>,
+    pub rev: String,
+    pub title: String,
+    pub fm_json: String,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedEdge {
+    pub src_path: String,
+    pub src_line: u32,
+    pub kind: String,
+    pub dst: String,
+    pub dst_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeDirection {
+    Out,
+    In,
+    Both,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedGraphNode {
+    pub rel_path: String,
+    pub stable_id: Option<String>,
+    pub title: String,
+    pub fm_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexedGraphSnapshot {
+    pub nodes: Vec<IndexedGraphNode>,
+    pub edges: Vec<IndexedEdge>,
+    pub aliases: Vec<(String, String)>,
+}
+
+pub fn edge_kind_matches(edge_kind: &str, filter_kinds: &[String]) -> bool {
+    if filter_kinds.is_empty() {
+        return true;
+    }
+    let ek = edge_kind.trim().to_ascii_lowercase();
+    filter_kinds.iter().any(|raw| {
+        let f = raw.trim().to_ascii_lowercase();
+        if f.is_empty() {
+            false
+        } else if let Some(prefix) = f.strip_suffix('*') {
+            ek.starts_with(prefix)
+        } else {
+            ek == f
+        }
+    })
 }
 
 pub type NodeBundle = (Option<NodeSummary>, Vec<BacklinkHit>, Vec<UnlinkedHit>);
@@ -397,7 +524,7 @@ impl SqliteIndex {
         if state.store.is_none() {
             match Store::open(&self.db_path) {
                 Ok(store) => state.store = Some(store),
-                Err(_) => {
+                Err(err) if is_corruption_error(&err) => {
                     self.rebuild_locked(state, reader)?;
                     return Ok(SyncReport {
                         files_reindexed: 0,
@@ -405,6 +532,7 @@ impl SqliteIndex {
                         rebuilt: true,
                     });
                 }
+                Err(err) => return Err(err.into()),
             }
         }
 
@@ -415,7 +543,7 @@ impl SqliteIndex {
             .indexed_file_meta()
         {
             Ok(map) => map,
-            Err(_) => {
+            Err(err) if is_corruption_error(&err) => {
                 self.rebuild_locked(state, reader)?;
                 return Ok(SyncReport {
                     files_reindexed: 0,
@@ -423,17 +551,18 @@ impl SqliteIndex {
                     rebuilt: true,
                 });
             }
+            Err(err) => return Err(err.into()),
         };
 
         let store = state.store.as_ref().expect("store opened above");
         let disk_files = reader.list_files(None)?;
-        let mut disk_map: HashMap<String, (PathBuf, i64, i64)> =
+        let mut disk_map: HashMap<String, (PathBuf, i64, i64, i64)> =
             HashMap::with_capacity(disk_files.len());
         for path in disk_files {
-            if let Ok((mtime_ns, size_bytes)) = file_fingerprint(&path) {
+            if let Ok((mtime_ns, ctime_ns, size_bytes)) = file_fingerprint(&path) {
                 disk_map.insert(
                     path.to_string_lossy().to_string(),
-                    (path, mtime_ns, size_bytes),
+                    (path, mtime_ns, ctime_ns, size_bytes),
                 );
             }
         }
@@ -448,22 +577,428 @@ impl SqliteIndex {
             }
         }
 
-        for (path_str, (path, mtime_ns, size_bytes)) in &disk_map {
-            let needs_update = existing
-                .get(path_str)
-                .is_none_or(|&(old_m, old_s)| old_m != *mtime_ns || old_s != *size_bytes);
+        for (path_str, (path, mtime_ns, ctime_ns, size_bytes)) in &disk_map {
+            let needs_update = existing.get(path_str).is_none_or(|&(old_m, old_c, old_s)| {
+                old_m != *mtime_ns || old_c != *ctime_ns || old_s != *size_bytes
+            });
             if needs_update {
-                index_single_file(store, reader, path, *mtime_ns, *size_bytes)?;
+                index_single_file(store, reader, path, *mtime_ns, *ctime_ns, *size_bytes)?;
                 report.files_reindexed += 1;
             }
         }
 
         if report.files_removed > 0 || report.files_reindexed > 0 {
             store.prune_orphan_virtual_nodes()?;
+            resolve_edge_destinations_conn(&store.conn)?;
         }
 
         state.last_sync = Some(Instant::now());
         Ok(report)
+    }
+
+    pub fn resolve_stable_id(
+        &self,
+        reader: &dyn ReadPort,
+        stable_id: &str,
+    ) -> Result<Option<PathBuf>, IndexError> {
+        let needle = stable_id.trim();
+        if needle.is_empty() {
+            return Ok(None);
+        }
+        self.with_synced_store(reader, |store| {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT path FROM files WHERE stable_id = ?1 ORDER BY rel_path ASC LIMIT 1")?;
+            let mut rows = stmt.query(params![needle])?;
+            if let Some(row) = rows.next()? {
+                let p: String = row.get(0)?;
+                Ok(Some(PathBuf::from(p)))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    pub fn query_files(
+        &self,
+        reader: &dyn ReadPort,
+        query: Option<&str>,
+        filters: &[(String, String)],
+        prefix: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<IndexedFileHit>, IndexError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_synced_store(reader, |store| {
+            let mut sql = String::new();
+            let mut sql_params: Vec<SqlValue> = Vec::new();
+            let trimmed_query = query.map(str::trim).filter(|q| !q.is_empty());
+
+            if let Some(q) = trimmed_query {
+                let fts = sanitize_fts_query(q);
+                sql.push_str(
+                    "SELECT f.path, f.rel_path, f.stable_id, f.rev, f.title, f.fm_json,
+                            -bm25(files_fts, 10.0, 1.0, 4.0) AS score
+                     FROM files_fts
+                     JOIN files f ON f.rowid = files_fts.rowid
+                     WHERE files_fts MATCH ?",
+                );
+                sql_params.push(SqlValue::Text(fts));
+            } else {
+                sql.push_str(
+                    "SELECT f.path, f.rel_path, f.stable_id, f.rev, f.title, f.fm_json,
+                            0.0 AS score
+                     FROM files f
+                     WHERE 1 = 1",
+                );
+            }
+
+            if let Some(raw_prefix) = prefix.map(str::trim).filter(|p| !p.is_empty()) {
+                let norm = raw_prefix.replace('\\', "/");
+                let had_trailing_slash = norm.ends_with('/');
+                let clean = norm.trim_matches('/');
+                if !clean.is_empty() {
+                    let escaped = escape_like_prefix(clean);
+                    if had_trailing_slash {
+                        sql.push_str(" AND f.rel_path LIKE ? ESCAPE '\\'");
+                        sql_params.push(SqlValue::Text(format!("{escaped}/%")));
+                    } else {
+                        sql.push_str(" AND (f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\\')");
+                        sql_params.push(SqlValue::Text(clean.to_string()));
+                        sql_params.push(SqlValue::Text(format!("{escaped}/%")));
+                    }
+                }
+            }
+
+            for (raw_k, raw_v) in filters {
+                let key = raw_k.trim();
+                let val = raw_v.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                sql.push_str(
+                    " AND EXISTS (
+                        SELECT 1 FROM fm_scalar fs
+                        WHERE fs.path = f.rel_path
+                          AND LOWER(fs.key) = LOWER(?)
+                          AND (fs.value = ? OR (fs.value_type IN ('text','bool') AND LOWER(fs.value) = LOWER(?)))
+                    )",
+                );
+                sql_params.push(SqlValue::Text(key.to_string()));
+                sql_params.push(SqlValue::Text(val.to_string()));
+                sql_params.push(SqlValue::Text(val.to_string()));
+            }
+
+            if trimmed_query.is_some() {
+                sql.push_str(
+                    " ORDER BY bm25(files_fts, 10.0, 1.0, 4.0) ASC, f.mtime_ns DESC, f.rel_path ASC LIMIT ?",
+                );
+            } else {
+                sql.push_str(" ORDER BY f.mtime_ns DESC, f.rel_path ASC LIMIT ?");
+            }
+            sql_params.push(SqlValue::Integer(limit as i64));
+
+            let mut stmt = store.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(sql_params.iter()), |row| {
+                Ok(IndexedFileHit {
+                    path: PathBuf::from(row.get::<_, String>(0)?),
+                    rel_path: row.get(1)?,
+                    stable_id: row.get(2)?,
+                    rev: row.get(3)?,
+                    title: row.get(4)?,
+                    fm_json: row.get(5)?,
+                    score: row.get(6)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    pub fn file_edges(
+        &self,
+        reader: &dyn ReadPort,
+        target_rel_or_id: &str,
+        depth: u32,
+    ) -> Result<Vec<IndexedEdge>, IndexError> {
+        self.file_edges_filtered(reader, target_rel_or_id, depth, EdgeDirection::Both, &[])
+    }
+
+    pub fn file_edges_filtered(
+        &self,
+        reader: &dyn ReadPort,
+        target_rel_or_id: &str,
+        depth: u32,
+        direction: EdgeDirection,
+        kinds: &[String],
+    ) -> Result<Vec<IndexedEdge>, IndexError> {
+        let trimmed = target_rel_or_id.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_depth = depth.clamp(1, 5);
+        self.with_synced_store(reader, |store| {
+            let mut frontier: Vec<String> = Vec::new();
+            let mut seen_nodes: HashSet<String> = HashSet::new();
+            let mut seen_edges: HashSet<(String, u32, String, String)> = HashSet::new();
+            let mut out = Vec::new();
+
+            // Seed with canonical rel_path, stable_id, and normalized title if resolvable, plus raw target & normalized key.
+            if let Some(rel) = resolve_file_rel_conn(&store.conn, trimmed)? {
+                if seen_nodes.insert(rel.clone()) {
+                    frontier.push(rel.clone());
+                }
+                let mut fstmt = store.conn.prepare(
+                    "SELECT stable_id, title FROM files WHERE rel_path = ?1 LIMIT 1",
+                )?;
+                if let Ok((sid, title)) = fstmt.query_row(params![rel], |row| {
+                    Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
+                }) {
+                    if let Some(id) = sid {
+                        if seen_nodes.insert(id.clone()) {
+                            frontier.push(id.clone());
+                        }
+                        let norm_id = normalize_node_key(&id);
+                        if !norm_id.is_empty() && seen_nodes.insert(norm_id.clone()) {
+                            frontier.push(norm_id);
+                        }
+                    }
+                    let norm_title = normalize_node_key(&title);
+                    if !norm_title.is_empty() && seen_nodes.insert(norm_title.clone()) {
+                        frontier.push(norm_title);
+                    }
+                }
+            }
+            if seen_nodes.insert(trimmed.to_string()) {
+                frontier.push(trimmed.to_string());
+            }
+            let norm = normalize_node_key(unwrap_node_target(trimmed));
+            if !norm.is_empty() && seen_nodes.insert(norm.clone()) {
+                frontier.push(norm);
+            }
+
+            let sql = match direction {
+                EdgeDirection::Out => {
+                    "SELECT src_path, src_line, kind, dst, dst_path
+                     FROM edges
+                     WHERE src_path = ?1
+                     ORDER BY src_path ASC, src_line ASC, kind ASC, dst ASC"
+                }
+                EdgeDirection::In => {
+                    "SELECT src_path, src_line, kind, dst, dst_path
+                     FROM edges
+                     WHERE dst_path = ?1 OR (dst_path IS NULL AND dst = ?1)
+                     ORDER BY src_path ASC, src_line ASC, kind ASC, dst ASC"
+                }
+                EdgeDirection::Both => {
+                    "SELECT src_path, src_line, kind, dst, dst_path
+                     FROM edges
+                     WHERE src_path = ?1 OR dst_path = ?1 OR dst = ?1
+                     ORDER BY src_path ASC, src_line ASC, kind ASC, dst ASC"
+                }
+            };
+
+            for _ in 0..max_depth {
+                if frontier.is_empty() {
+                    break;
+                }
+                let mut next_frontier = Vec::new();
+                for node in &frontier {
+                    let mut stmt = store.conn.prepare(sql)?;
+                    let rows = stmt.query_map(params![node], |row| {
+                        Ok(IndexedEdge {
+                            src_path: row.get(0)?,
+                            src_line: row.get::<_, i64>(1)?.max(0) as u32,
+                            kind: row.get(2)?,
+                            dst: row.get(3)?,
+                            dst_path: row.get(4)?,
+                        })
+                    })?;
+                    for edge_res in rows {
+                        let edge = edge_res?;
+                        if !edge_kind_matches(&edge.kind, kinds) {
+                            continue;
+                        }
+                        let key = (
+                            edge.src_path.clone(),
+                            edge.src_line,
+                            edge.kind.clone(),
+                            edge.dst.clone(),
+                        );
+                        if seen_edges.insert(key) {
+                            match direction {
+                                EdgeDirection::Out => {
+                                    if let Some(ref dp) = edge.dst_path {
+                                        if seen_nodes.insert(dp.clone()) {
+                                            next_frontier.push(dp.clone());
+                                        }
+                                    } else if seen_nodes.insert(edge.dst.clone()) {
+                                        next_frontier.push(edge.dst.clone());
+                                    }
+                                }
+                                EdgeDirection::In => {
+                                    if seen_nodes.insert(edge.src_path.clone()) {
+                                        next_frontier.push(edge.src_path.clone());
+                                    }
+                                }
+                                EdgeDirection::Both => {
+                                    if seen_nodes.insert(edge.src_path.clone()) {
+                                        next_frontier.push(edge.src_path.clone());
+                                    }
+                                    if let Some(ref dp) = edge.dst_path {
+                                        if seen_nodes.insert(dp.clone()) {
+                                            next_frontier.push(dp.clone());
+                                        }
+                                    } else if seen_nodes.insert(edge.dst.clone()) {
+                                        next_frontier.push(edge.dst.clone());
+                                    }
+                                }
+                            }
+                            out.push(edge);
+                        }
+                    }
+                }
+                frontier = next_frontier;
+            }
+
+            out.sort_by(|a, b| {
+                a.src_path
+                    .cmp(&b.src_path)
+                    .then_with(|| a.src_line.cmp(&b.src_line))
+                    .then_with(|| a.kind.cmp(&b.kind))
+                    .then_with(|| a.dst.cmp(&b.dst))
+            });
+            Ok(out)
+        })
+    }
+
+    pub fn load_graph_snapshot(&self, reader: &dyn ReadPort) -> Result<IndexedGraphSnapshot, IndexError> {
+        self.with_synced_store(reader, |store| {
+            let mut nodes = Vec::new();
+            {
+                let mut stmt = store.conn.prepare(
+                    "SELECT rel_path, stable_id, title, fm_json FROM files ORDER BY rel_path ASC",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok(IndexedGraphNode {
+                        rel_path: row.get(0)?,
+                        stable_id: row.get(1)?,
+                        title: row.get(2)?,
+                        fm_json: row.get(3)?,
+                    })
+                })?;
+                for r in rows {
+                    nodes.push(r?);
+                }
+            }
+
+            let mut edges = Vec::new();
+            {
+                let mut stmt = store.conn.prepare(
+                    "SELECT src_path, src_line, kind, dst, dst_path
+                     FROM edges
+                     ORDER BY src_path ASC, src_line ASC, kind ASC, dst ASC",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok(IndexedEdge {
+                        src_path: row.get(0)?,
+                        src_line: row.get::<_, i64>(1)?.max(0) as u32,
+                        kind: row.get(2)?,
+                        dst: row.get(3)?,
+                        dst_path: row.get(4)?,
+                    })
+                })?;
+                for r in rows {
+                    edges.push(r?);
+                }
+            }
+
+            let mut aliases = Vec::new();
+            {
+                let mut stmt = store.conn.prepare(
+                    "SELECT path, value FROM fm_scalar
+                     WHERE LOWER(key) = 'aliases'
+                     ORDER BY path ASC, ord ASC",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for r in rows {
+                    let (rel_path, alias) = r?;
+                    let norm = normalize_node_key(&alias);
+                    if !norm.is_empty() {
+                        aliases.push((norm, rel_path));
+                    }
+                }
+            }
+
+            Ok(IndexedGraphSnapshot {
+                nodes,
+                edges,
+                aliases,
+            })
+        })
+    }
+
+    pub fn superseded_by(
+        &self,
+        reader: &dyn ReadPort,
+        target_rel_or_id: &str,
+    ) -> Result<Vec<String>, IndexError> {
+        let trimmed = target_rel_or_id.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_synced_store(reader, |store| {
+            let mut candidates = vec![trimmed.to_string()];
+            let norm_arg = normalize_node_key(unwrap_node_target(trimmed));
+            if !norm_arg.is_empty() && !candidates.contains(&norm_arg) {
+                candidates.push(norm_arg);
+            }
+            if let Some(rel) = resolve_file_rel_conn(&store.conn, trimmed)? {
+                if !candidates.contains(&rel) {
+                    candidates.push(rel.clone());
+                }
+                let mut stmt = store.conn.prepare(
+                    "SELECT stable_id, title FROM files WHERE rel_path = ?1 LIMIT 1",
+                )?;
+                if let Ok((sid, title)) = stmt.query_row(params![rel], |row| {
+                    Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
+                }) {
+                    if let Some(id) = sid {
+                        if !candidates.contains(&id) {
+                            candidates.push(id.clone());
+                        }
+                        let norm_id = normalize_node_key(&id);
+                        if !norm_id.is_empty() && !candidates.contains(&norm_id) {
+                            candidates.push(norm_id);
+                        }
+                    }
+                    let norm_t = normalize_node_key(&title);
+                    if !norm_t.is_empty() && !candidates.contains(&norm_t) {
+                        candidates.push(norm_t);
+                    }
+                }
+            }
+
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for cand in &candidates {
+                let mut stmt = store.conn.prepare(
+                    "SELECT src_path FROM edges
+                     WHERE kind = 'fm:supersedes' AND (dst = ?1 OR dst_path = ?1)
+                     ORDER BY src_path ASC",
+                )?;
+                let rows = stmt.query_map(params![cand], |row| row.get::<_, String>(0))?;
+                for r in rows {
+                    let s = r?;
+                    if seen.insert(s.clone()) {
+                        out.push(s);
+                    }
+                }
+            }
+            Ok(out)
+        })
     }
 
     pub fn search(
@@ -671,9 +1206,13 @@ impl SqliteIndex {
         let mut store = Store::open(&self.db_path)?;
         let files = reader.list_files(None)?;
 
+        store.conn.pragma_update(None, "user_version", 0)?;
         store.disable_triggers()?;
         let tx = store.conn.transaction()?;
         tx.execute("DELETE FROM documents", [])?;
+        tx.execute("DELETE FROM files", [])?;
+        tx.execute("DELETE FROM fm_scalar", [])?;
+        tx.execute("DELETE FROM edges", [])?;
         tx.execute("DELETE FROM indexed_files", [])?;
         tx.execute("DELETE FROM nodes", [])?;
         tx.execute("DELETE FROM links", [])?;
@@ -683,10 +1222,17 @@ impl SqliteIndex {
 
         let mut total = 0u32;
         for file in files {
-            let content = reader.read(&ReadRequest::file(&file))?.body;
+            let read_res = reader.read(&ReadRequest::file(&file))?;
+            let content = read_res.body;
+            let rel_path = read_res.rel_path;
+            let rev = if read_res.rev.is_empty() {
+                compute_rev(content.as_bytes())
+            } else {
+                read_res.rev
+            };
             let entries = parse_entries(&content, &file);
             let path_str = file.to_string_lossy().to_string();
-            let (mtime_ns, size_bytes) = file_fingerprint(&file)?;
+            let (mtime_ns, ctime_ns, size_bytes) = file_fingerprint(&file)?;
 
             for entry in &entries {
                 tx.execute(
@@ -705,18 +1251,31 @@ impl SqliteIndex {
                 total += 1;
             }
 
-            index_file_graph_tx(&tx, &file, &path_str, &content)?;
+            index_file_graph_tx(
+                &tx,
+                &file,
+                &path_str,
+                &rel_path,
+                &rev,
+                &content,
+                mtime_ns,
+                size_bytes,
+            )?;
 
             tx.execute(
-                "INSERT OR REPLACE INTO indexed_files (path, mtime_ns, size_bytes)
-                 VALUES (?1, ?2, ?3)",
-                params![path_str, mtime_ns, size_bytes],
+                "INSERT OR REPLACE INTO indexed_files (path, mtime_ns, ctime_ns, size_bytes)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![path_str, mtime_ns, ctime_ns, size_bytes],
             )?;
         }
 
+        resolve_edge_destinations_conn(&tx)?;
         tx.commit()?;
         store.enable_triggers()?;
         store.rebuild_fts()?;
+        store
+            .conn
+            .pragma_update(None, "user_version", SCHEMA_VERSION)?;
         state.store = Some(store);
         state.last_sync = Some(Instant::now());
         Ok(total)
@@ -739,7 +1298,10 @@ impl DerivedIndex for SqliteIndex {
         if state.store.is_none() {
             match Store::open(&self.db_path) {
                 Ok(store) => state.store = Some(store),
-                Err(_) => return self.rebuild_locked(&mut state, reader),
+                Err(err) if is_corruption_error(&err) => {
+                    return self.rebuild_locked(&mut state, reader);
+                }
+                Err(err) => return Err(err.into()),
             }
         }
         let store = state.store.as_ref().expect("store opened above");
@@ -754,12 +1316,14 @@ impl DerivedIndex for SqliteIndex {
             )?;
             tx.commit()?;
             store.prune_orphan_virtual_nodes()?;
+            resolve_edge_destinations_conn(&store.conn)?;
             return Ok(0);
         }
 
-        let (mtime_ns, size_bytes) = file_fingerprint(path)?;
-        let n = index_single_file(store, reader, path, mtime_ns, size_bytes)?;
+        let (mtime_ns, ctime_ns, size_bytes) = file_fingerprint(path)?;
+        let n = index_single_file(store, reader, path, mtime_ns, ctime_ns, size_bytes)?;
         store.prune_orphan_virtual_nodes()?;
+        resolve_edge_destinations_conn(&store.conn)?;
         Ok(n)
     }
 
@@ -886,10 +1450,18 @@ fn index_single_file(
     reader: &dyn ReadPort,
     path: &Path,
     mtime_ns: i64,
+    ctime_ns: i64,
     size_bytes: i64,
 ) -> Result<u32, IndexError> {
     let path_str = path.to_string_lossy().to_string();
-    let content = reader.read(&ReadRequest::file(path))?.body;
+    let read_res = reader.read(&ReadRequest::file(path))?;
+    let content = read_res.body;
+    let rel_path = read_res.rel_path;
+    let rev = if read_res.rev.is_empty() {
+        compute_rev(content.as_bytes())
+    } else {
+        read_res.rev
+    };
     let entries = parse_entries(&content, path);
 
     let tx = store.conn.unchecked_transaction()?;
@@ -899,38 +1471,154 @@ fn index_single_file(
         insert_entry_conn(&tx, entry)?;
         total += 1;
     }
-    index_file_graph_conn(&tx, path, &path_str, &content)?;
+    index_file_graph_conn(
+        &tx,
+        path,
+        &path_str,
+        &rel_path,
+        &rev,
+        &content,
+        mtime_ns,
+        size_bytes,
+    )?;
     tx.execute(
-        "INSERT OR REPLACE INTO indexed_files (path, mtime_ns, size_bytes)
-         VALUES (?1, ?2, ?3)",
-        params![path_str, mtime_ns, size_bytes],
+        "INSERT OR REPLACE INTO indexed_files (path, mtime_ns, ctime_ns, size_bytes)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![path_str, mtime_ns, ctime_ns, size_bytes],
     )?;
     tx.commit()?;
     Ok(total)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn index_file_graph_tx(
     tx: &rusqlite::Transaction<'_>,
     path: &Path,
     path_str: &str,
+    rel_path: &str,
+    rev: &str,
     content: &str,
+    mtime_ns: i64,
+    size_bytes: i64,
 ) -> rusqlite::Result<()> {
-    index_file_graph_conn(tx, path, path_str, content)
+    index_file_graph_conn(
+        tx, path, path_str, rel_path, rev, content, mtime_ns, size_bytes,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn index_file_graph_conn(
     conn: &Connection,
     path: &Path,
     path_str: &str,
+    rel_path: &str,
+    rev: &str,
     content: &str,
+    mtime_ns: i64,
+    size_bytes: i64,
 ) -> rusqlite::Result<()> {
     let entries = parse_entries(content, path);
     let is_zettel = is_zettel_content(content, path);
+    let parsed_fm = parse_yaml_frontmatter(content);
     let (fm, fm_body_start) = if is_zettel {
         parse_frontmatter(content)
     } else {
-        (Default::default(), 0)
+        (Default::default(), parsed_fm.body_start_line)
     };
+
+    let file_title = parsed_fm.title().unwrap_or_else(|| {
+        if let Some(date) = file_date(path) {
+            date.format("%Y-%m-%d").to_string()
+        } else {
+            content
+                .lines()
+                .skip(parsed_fm.body_start_line)
+                .find_map(|l| l.trim().strip_prefix("# ").map(|t| t.trim().to_string()))
+                .unwrap_or_else(|| note_stem_title(path))
+        }
+    });
+    let file_body = blink_core::frontmatter::split_frontmatter_span(content)
+        .map(|(_, offset, _)| &content[offset..])
+        .unwrap_or(content);
+    let fm_text = parsed_fm.to_fts_text();
+    let fm_json = parsed_fm.to_json_string();
+    let stable_id = parsed_fm.id();
+
+    conn.execute(
+        "INSERT OR REPLACE INTO files (path, rel_path, stable_id, rev, title, body, fm_text, fm_json, mtime_ns, size_bytes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            path_str,
+            rel_path,
+            stable_id,
+            rev,
+            file_title,
+            file_body,
+            fm_text,
+            fm_json,
+            mtime_ns,
+            size_bytes,
+        ],
+    )?;
+
+    for (key, val) in &parsed_fm.entries {
+        let scalars = val.scalar_strings();
+        for (ord, (scalar_val, val_type)) in scalars.iter().enumerate() {
+            conn.execute(
+                "INSERT OR REPLACE INTO fm_scalar (path, key, value, value_type, ord)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![rel_path, key, scalar_val, val_type, ord as i64],
+            )?;
+
+            let key_lower = key.to_ascii_lowercase();
+            let trimmed_val = scalar_val.trim();
+            let extracted = extract_links(trimmed_val);
+            let mut emitted_wikilink = false;
+            for link in extracted {
+                let target_norm = normalize_node_key(&link.target);
+                if target_norm.is_empty() {
+                    continue;
+                }
+                emitted_wikilink = true;
+                conn.execute(
+                    "INSERT OR IGNORE INTO edges (src_path, src_line, kind, dst, dst_path)
+                     VALUES (?1, 0, ?2, ?3, NULL)",
+                    params![rel_path, format!("fm:{key_lower}"), target_norm],
+                )?;
+            }
+            if key_lower == "tags" {
+                let tag_norm = normalize_node_key(trimmed_val.trim_start_matches('#'));
+                if !tag_norm.is_empty() {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO edges (src_path, src_line, kind, dst, dst_path)
+                         VALUES (?1, 0, 'tag', ?2, NULL)",
+                        params![rel_path, tag_norm],
+                    )?;
+                }
+            } else if !emitted_wikilink
+                && !trimmed_val.is_empty()
+                && ((trimmed_val.ends_with(".md") && !trimmed_val.contains(char::is_whitespace))
+                    || matches!(
+                        key_lower.as_str(),
+                        "supersedes" | "superseded_by" | "parent" | "related"
+                    ))
+            {
+                let dst = if trimmed_val.ends_with(".md") && !trimmed_val.contains(char::is_whitespace)
+                {
+                    trimmed_val.to_string()
+                } else {
+                    normalize_node_key(unwrap_node_target(trimmed_val))
+                };
+                if !dst.is_empty() {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO edges (src_path, src_line, kind, dst, dst_path)
+                         VALUES (?1, 0, ?2, ?3, NULL)",
+                        params![rel_path, format!("fm:{key_lower}"), dst],
+                    )?;
+                }
+            }
+        }
+    }
 
     if is_zettel {
         let title = fm.title.unwrap_or_else(|| {
@@ -1032,6 +1720,12 @@ fn index_file_graph_conn(
                     link.target,
                     kind_str,
                 ],
+            )?;
+
+            conn.execute(
+                "INSERT OR IGNORE INTO edges (src_path, src_line, kind, dst, dst_path)
+                 VALUES (?1, ?2, ?3, ?4, NULL)",
+                params![rel_path, block.line, kind_str, target_norm],
             )?;
 
             conn.execute(
@@ -1783,7 +2477,7 @@ pub fn file_display_label(path: &Path) -> String {
         .to_string()
 }
 
-fn file_fingerprint(path: &Path) -> std::io::Result<(i64, i64)> {
+fn file_fingerprint(path: &Path) -> std::io::Result<(i64, i64, i64)> {
     let meta = fs::metadata(path)?;
     let size_bytes = meta.len().min(i64::MAX as u64) as i64;
     let mtime_ns = meta
@@ -1792,7 +2486,50 @@ fn file_fingerprint(path: &Path) -> std::io::Result<(i64, i64)> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
         .unwrap_or(0);
-    Ok((mtime_ns, size_bytes))
+    #[cfg(unix)]
+    let ctime_ns = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ctime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let ctime_ns = 0;
+    Ok((mtime_ns, ctime_ns, size_bytes))
+}
+
+fn is_corruption_error(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::SqliteFailure(ffi, msg) => {
+            if matches!(
+                ffi.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            ) {
+                return true;
+            }
+            msg.as_deref().is_some_and(|m| {
+                let lower = m.to_ascii_lowercase();
+                lower.contains("corrupt")
+                    || lower.contains("malformed")
+                    || lower.contains("not a database")
+            })
+        }
+        _ => false,
+    }
+}
+
+fn escape_like_prefix(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 struct Store {
@@ -1815,7 +2552,7 @@ impl Store {
         self.conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 500;
+             PRAGMA busy_timeout = 5000;
              PRAGMA cache_size = -64000;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;",
@@ -1830,14 +2567,41 @@ impl Store {
             .unwrap_or(0);
 
         if version != SCHEMA_VERSION {
-            if version != 0 {
-                // Derived index: drop legacy/incompatible schema cleanly.
+            let has_existing_tables: bool = if version != 0 {
+                true
+            } else {
+                self.conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master
+                         WHERE type IN ('table', 'trigger')
+                           AND name IN (
+                             'documents', 'files', 'fm_scalar', 'edges', 'indexed_files',
+                             'nodes', 'links', 'tasks', 'meetings', 'urls',
+                             'documents_fts', 'files_fts',
+                             'documents_ai', 'documents_ad', 'documents_au',
+                             'files_ai', 'files_ad', 'files_au'
+                           )",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    > 0
+            };
+            if has_existing_tables {
+                // Derived index: drop legacy, incompatible, or partially rebuilt schema cleanly.
                 self.conn.execute_batch(
                     "DROP TRIGGER IF EXISTS documents_ai;
                      DROP TRIGGER IF EXISTS documents_ad;
                      DROP TRIGGER IF EXISTS documents_au;
+                     DROP TRIGGER IF EXISTS files_ai;
+                     DROP TRIGGER IF EXISTS files_ad;
+                     DROP TRIGGER IF EXISTS files_au;
                      DROP TABLE IF EXISTS documents_fts;
                      DROP TABLE IF EXISTS documents;
+                     DROP TABLE IF EXISTS files_fts;
+                     DROP TABLE IF EXISTS files;
+                     DROP TABLE IF EXISTS fm_scalar;
+                     DROP TABLE IF EXISTS edges;
                      DROP TABLE IF EXISTS indexed_files;
                      DROP TABLE IF EXISTS nodes;
                      DROP TABLE IF EXISTS links;
@@ -1853,25 +2617,53 @@ impl Store {
             );
             self.conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        } else {
+            let has_ctime: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('indexed_files') WHERE name = 'ctime_ns'",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_ctime == 0 {
+                self.conn.execute(
+                    "ALTER TABLE indexed_files ADD COLUMN ctime_ns INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_edges_dst_path ON edges(dst_path, kind)",
+                [],
+            )?;
+            let trigger_count: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'trigger'
+                   AND name IN ('documents_ai','documents_ad','documents_au','files_ai','files_ad','files_au')",
+                [],
+                |row| row.get(0),
+            )?;
+            if trigger_count != 6 {
+                self.enable_triggers()?;
+                self.rebuild_fts()?;
+            }
         }
         Ok(())
     }
 
-    fn indexed_file_meta(&self) -> rusqlite::Result<HashMap<String, (i64, i64)>> {
+    fn indexed_file_meta(&self) -> rusqlite::Result<HashMap<String, (i64, i64, i64)>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT path, mtime_ns, size_bytes FROM indexed_files")?;
+            .prepare("SELECT path, mtime_ns, ctime_ns, size_bytes FROM indexed_files")?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
             ))
         })?;
         let mut map = HashMap::new();
         for row in rows {
-            let (path, mtime, size) = row?;
-            map.insert(path, (mtime, size));
+            let (path, mtime, ctime, size) = row?;
+            map.insert(path, (mtime, ctime, size));
         }
         Ok(map)
     }
@@ -2329,7 +3121,10 @@ impl Store {
         self.conn.execute_batch(
             "DROP TRIGGER IF EXISTS documents_ai;
              DROP TRIGGER IF EXISTS documents_ad;
-             DROP TRIGGER IF EXISTS documents_au;",
+             DROP TRIGGER IF EXISTS documents_au;
+             DROP TRIGGER IF EXISTS files_ai;
+             DROP TRIGGER IF EXISTS files_ad;
+             DROP TRIGGER IF EXISTS files_au;",
         )?;
         Ok(())
     }
@@ -2347,6 +3142,20 @@ impl Store {
                INSERT INTO documents_fts(documents_fts, rowid, title, body)
                  VALUES('delete', old.id, old.title, old.body);
                INSERT INTO documents_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
+             END;
+             CREATE TRIGGER IF NOT EXISTS files_ai AFTER INSERT ON files BEGIN
+               INSERT INTO files_fts(rowid, title, body, fm_text)
+                 VALUES (new.rowid, new.title, new.body, new.fm_text);
+             END;
+             CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN
+               INSERT INTO files_fts(files_fts, rowid, title, body, fm_text)
+                 VALUES('delete', old.rowid, old.title, old.body, old.fm_text);
+             END;
+             CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE ON files BEGIN
+               INSERT INTO files_fts(files_fts, rowid, title, body, fm_text)
+                 VALUES('delete', old.rowid, old.title, old.body, old.fm_text);
+               INSERT INTO files_fts(rowid, title, body, fm_text)
+                 VALUES (new.rowid, new.title, new.body, new.fm_text);
              END;",
         )?;
         Ok(())
@@ -2355,6 +3164,10 @@ impl Store {
     fn rebuild_fts(&self) -> rusqlite::Result<()> {
         self.conn.execute(
             "INSERT INTO documents_fts(documents_fts) VALUES('rebuild')",
+            [],
+        )?;
+        self.conn.execute(
+            "INSERT INTO files_fts(files_fts) VALUES('rebuild')",
             [],
         )?;
         Ok(())
@@ -2379,12 +3192,68 @@ fn insert_entry_conn(conn: &Connection, entry: &Entry) -> rusqlite::Result<i64> 
 }
 
 fn delete_file_rows_conn(conn: &Connection, path: &str) -> rusqlite::Result<()> {
+    let rel_path: Option<String> = conn
+        .query_row(
+            "SELECT rel_path FROM files WHERE path = ?1 LIMIT 1",
+            params![path],
+            |row| row.get(0),
+        )
+        .ok();
+    if let Some(rel) = rel_path {
+        conn.execute("DELETE FROM fm_scalar WHERE path = ?1", params![rel])?;
+        conn.execute("DELETE FROM edges WHERE src_path = ?1", params![rel])?;
+        conn.execute("DELETE FROM files WHERE rel_path = ?1", params![rel])?;
+    }
     conn.execute("DELETE FROM documents WHERE path = ?1", params![path])?;
     conn.execute("DELETE FROM links WHERE source_path = ?1", params![path])?;
     conn.execute("DELETE FROM nodes WHERE path = ?1", params![path])?;
     conn.execute("DELETE FROM tasks WHERE path = ?1", params![path])?;
     conn.execute("DELETE FROM meetings WHERE path = ?1", params![path])?;
     conn.execute("DELETE FROM urls WHERE path = ?1", params![path])?;
+    Ok(())
+}
+
+fn resolve_file_rel_conn(conn: &Connection, target: &str) -> rusqlite::Result<Option<String>> {
+    if let Ok(rel) = conn.query_row(
+        "SELECT rel_path FROM files WHERE rel_path = ?1 OR stable_id = ?1 OR path = ?1 LIMIT 1",
+        params![target],
+        |row| row.get::<_, String>(0),
+    ) {
+        return Ok(Some(rel));
+    }
+    let norm = normalize_node_key(unwrap_node_target(target));
+    if norm.is_empty() {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT f.rel_path
+             FROM nodes n
+             JOIN files f ON f.path = n.path
+             WHERE n.kind != 'virtual' AND n.norm_key = ?1
+             LIMIT 1",
+            params![norm],
+            |row| row.get::<_, String>(0),
+        )
+        .ok())
+}
+
+fn resolve_edge_destinations_conn(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE edges
+         SET dst_path = COALESCE(
+             (SELECT f.rel_path FROM files f WHERE f.rel_path = edges.dst ORDER BY f.rel_path ASC LIMIT 1),
+             (SELECT f.rel_path FROM files f WHERE f.stable_id = edges.dst ORDER BY f.rel_path ASC LIMIT 1),
+             (SELECT f.rel_path FROM files f WHERE LOWER(f.stable_id) = edges.dst ORDER BY f.rel_path ASC LIMIT 1),
+             (SELECT f.rel_path
+              FROM nodes n
+              JOIN files f ON f.path = n.path
+              WHERE n.kind != 'virtual' AND n.norm_key = edges.dst
+              ORDER BY f.rel_path ASC
+              LIMIT 1)
+         )",
+        [],
+    )?;
     Ok(())
 }
 

@@ -1183,6 +1183,9 @@ mod tests {
                 Ok(blink_core::ReadResult {
                     docid: Some(self.1.clone()),
                     path: self.0.clone(),
+                    rel_path: "2026-12-05.md".into(),
+                    stable_id: None,
+                    rev: "0".repeat(64),
                     line_start: 1,
                     line_end: 1,
                     body: "- stale content that does not match disk".into(),

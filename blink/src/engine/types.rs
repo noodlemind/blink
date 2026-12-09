@@ -12,6 +12,7 @@ pub struct NoteRef {
     pub line_start: u32,
     pub line_end: u32,
     pub note_text: String,
+    pub rev: String,
 }
 
 /// A ranked search hit from recall.
@@ -49,6 +50,10 @@ impl Default for RecallOptions {
 pub struct GetResult {
     pub docid: String,
     pub body: String,
+    pub path: Option<PathBuf>,
+    pub rel_path: Option<String>,
+    pub stable_id: Option<String>,
+    pub rev: Option<String>,
 }
 
 /// Outcome of a capture attempt (includes fallback spool on write failure).
@@ -100,4 +105,213 @@ pub struct DoctorReport {
     pub archived_files: u32,
     pub suggest_reindex: bool,
     pub suggest_flush: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DocBacklink {
+    pub source_docid: String,
+    pub source_path: PathBuf,
+    pub source_label: String,
+    pub source_line: u32,
+    pub parent_text: String,
+    pub line_text: String,
+    pub child_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DocView {
+    pub path: PathBuf,
+    pub rel_path: String,
+    pub stable_id: Option<String>,
+    pub docid: Option<String>,
+    pub rev: String,
+    pub title: String,
+    pub frontmatter: serde_json::Value,
+    pub body: String,
+    pub backlinks: Vec<DocBacklink>,
+    pub superseded_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DocSummary {
+    pub path: PathBuf,
+    pub rel_path: String,
+    pub stable_id: Option<String>,
+    pub rev: String,
+    pub title: String,
+    pub frontmatter: serde_json::Value,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DocEdge {
+    pub src_path: String,
+    pub src_line: u32,
+    pub kind: String,
+    pub dst: String,
+    pub dst_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GraphDirection {
+    Out,
+    In,
+    #[default]
+    Both,
+}
+
+impl GraphDirection {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "out" | "outgoing" => Some(Self::Out),
+            "in" | "incoming" => Some(Self::In),
+            "both" | "all" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Out => "out",
+            Self::In => "in",
+            Self::Both => "both",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GraphFormat {
+    #[default]
+    Text,
+    Json,
+    Mermaid,
+    Dot,
+}
+
+impl GraphFormat {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "txt" => Some(Self::Text),
+            "json" => Some(Self::Json),
+            "mermaid" | "mmd" => Some(Self::Mermaid),
+            "dot" | "graphviz" => Some(Self::Dot),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+            Self::Mermaid => "mermaid",
+            Self::Dot => "dot",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphNode {
+    pub id: String,
+    pub rel_path: Option<String>,
+    pub stable_id: Option<String>,
+    pub title: String,
+    pub kind: Option<String>,
+    pub status: Option<String>,
+    pub resolved: bool,
+    pub in_degree: u32,
+    pub out_degree: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct GraphQueryOptions {
+    pub target: Option<String>,
+    pub depth: u32,
+    pub direction: GraphDirection,
+    pub kinds: Vec<String>,
+    pub prefix: Option<String>,
+    pub where_filters: Vec<(String, String)>,
+    pub orphans: bool,
+    pub dangling: bool,
+    pub cycles: bool,
+    pub limit: u32,
+}
+
+impl Default for GraphQueryOptions {
+    fn default() -> Self {
+        Self {
+            target: None,
+            depth: 1,
+            direction: GraphDirection::Both,
+            kinds: Vec::new(),
+            prefix: None,
+            where_filters: Vec::new(),
+            orphans: false,
+            dangling: false,
+            cycles: false,
+            limit: 200,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DocGraphResult {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<DocEdge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orphans: Option<Vec<GraphNode>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dangling: Option<Vec<DocEdge>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycles: Option<Vec<Vec<String>>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DocPathResult {
+    pub found: bool,
+    pub from: String,
+    pub to: String,
+    pub hops: u32,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<DocEdge>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NotebookEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub active: bool,
+    pub registered: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LifecycleReceipt {
+    pub path: PathBuf,
+    pub rel_path: String,
+    pub stable_id: Option<String>,
+    pub prev_rev: String,
+    pub new_rev: String,
+    pub trail_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SupersedeRequest {
+    pub old_target: String,
+    pub expect_rev: String,
+    pub new_path: PathBuf,
+    pub new_content: String,
+    pub update_old: bool,
+    pub op_id: Option<String>,
+    pub actor: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SupersedeReceipt {
+    pub old_rel_path: String,
+    pub old_prev_rev: String,
+    pub old_new_rev: Option<String>,
+    pub new_rel_path: String,
+    pub new_rev: String,
+    pub new_stable_id: Option<String>,
+    pub trail_path: String,
 }

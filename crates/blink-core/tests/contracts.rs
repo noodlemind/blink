@@ -163,7 +163,10 @@ fn capture_handles_missing_trailing_newline_and_stale_sidecar() {
     assert_eq!(parsed[1].docid, rec.docid);
     assert_eq!(parsed[1].line_start, rec.line_start);
 
-    let sidecar = blink_core::paths::sidecar_path(&daily);
+    let sidecar = sub.paths().sidecar_path(&daily);
+    assert!(sidecar.starts_with(sub.paths().cache_dir()));
+    assert!(!sub.paths().notebook_dir.join(".blink.lock").exists());
+    assert!(!blink_core::paths::legacy_sidecar_path(&daily).exists());
     fs::write(&sidecar, "1:1").unwrap();
     let rec2 = sub
         .capture(&CaptureRequest::raw("after stale sidecar"))
