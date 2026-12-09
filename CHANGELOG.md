@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/noodlemind/blink/compare/v0.9.1...v0.10.0) (2026-12-09)
+
+
+### Features
+
+* speed up SQLite indexing, polish composer/REPL UX, and fix task ref editing ([#101](https://github.com/noodlemind/blink/issues/101)) ([002f7ab](https://github.com/noodlemind/blink/commit/002f7aba227e6b1df8abf5deed9a129b1dae4824))
+
 ## [0.9.1](https://github.com/noodlemind/blink/compare/v0.9.0...v0.9.1) (2026-12-09)
 
 
