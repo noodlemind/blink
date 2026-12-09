@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/noodlemind/blink/compare/v0.10.0...v0.11.0) (2026-12-09)
+
+
+### Features
+
+* local-cache derived state, structured doc substrate, multi-notebook CLI, and MCP server ([#103](https://github.com/noodlemind/blink/issues/103)) ([c637dbf](https://github.com/noodlemind/blink/commit/c637dbfb040538e7c91215dab5ebcb101568ddec))
+
 ## [0.10.0](https://github.com/noodlemind/blink/compare/v0.9.1...v0.10.0) (2026-12-09)
 
 
