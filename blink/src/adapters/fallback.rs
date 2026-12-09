@@ -280,15 +280,17 @@ mod tests {
             text: "spooled yesterday".into(),
             raw: false,
         };
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open({
-                move_legacy_dir_aside(&paths.fallback_queue()).unwrap();
-                paths.fallback_queue()
-            })
-            .unwrap();
-        writeln!(f, "{}", serde_json::to_string(&old_entry).unwrap()).unwrap();
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open({
+                    move_legacy_dir_aside(&paths.fallback_queue()).unwrap();
+                    paths.fallback_queue()
+                })
+                .unwrap();
+            writeln!(f, "{}", serde_json::to_string(&old_entry).unwrap()).unwrap();
+        }
         enqueue_fallback_raw(&paths, "- [ ] urgent follow up").unwrap();
 
         // Failing capturer preserves both entries in inbox.db.draining instead of wiping.
@@ -302,6 +304,7 @@ mod tests {
             }
         }
         assert!(flush_fallback(&paths, &FailingCapturer).is_err());
+        assert!(draining_path_for(&paths.fallback_queue()).is_file());
         assert_eq!(
             read_fallback_lines(&paths.fallback_queue()).unwrap().len(),
             2
