@@ -224,11 +224,11 @@ fn platform_cache_root() -> Option<PathBuf> {
 }
 
 /// Resolve the machine-local cache root:
-/// `BLINK_CACHE_DIR` -> `XDG_CACHE_HOME/blink` -> OS cache dir -> `<temp_dir>/blink-cache`.
+/// `BLINK_CACHE_DIR` -> `XDG_CACHE_HOME/blink` -> OS cache dir -> private per-user temp cache.
 pub fn resolve_cache_root() -> PathBuf {
     explicit_cache_root()
         .or_else(platform_cache_root)
-        .unwrap_or_else(|| env::temp_dir().join("blink-cache"))
+        .unwrap_or_else(temp_cache_root)
 }
 
 /// Resolve the machine-local cache directory for a given notebook directory.
@@ -237,11 +237,52 @@ pub fn notebook_cache_dir(notebook_dir: &Path) -> PathBuf {
     let base = if let Some(explicit) = explicit_cache_root() {
         explicit
     } else if is_under_temp_dir(&canonical) {
-        env::temp_dir().join("blink-cache")
+        temp_cache_root()
     } else {
-        platform_cache_root().unwrap_or_else(|| env::temp_dir().join("blink-cache"))
+        platform_cache_root().unwrap_or_else(temp_cache_root)
     };
     base.join("notebooks").join(notebook_cache_key(&canonical))
+}
+
+fn temp_cache_root() -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        let uid = unsafe { libc::geteuid() };
+        let candidate = env::temp_dir().join(format!("blink-cache-{uid}"));
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == uid {
+                    if meta.mode() & 0o077 != 0 {
+                        let _ =
+                            std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700));
+                    }
+                    return candidate;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&candidate)
+                    .is_ok()
+                {
+                    let _ =
+                        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700));
+                    return candidate;
+                }
+            }
+            Err(_) => {}
+        }
+        platform_cache_root().unwrap_or_else(|| {
+            let pid_dir = env::temp_dir().join(format!("blink-cache-{uid}-{}", std::process::id()));
+            let _ = std::fs::DirBuilder::new().mode(0o700).create(&pid_dir);
+            pid_dir
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        env::temp_dir().join("blink-cache")
+    }
 }
 
 fn is_under_temp_dir(canonical: &Path) -> bool {
@@ -571,7 +612,7 @@ mod tests {
         env::remove_var("XDG_CACHE_HOME");
         assert_eq!(
             resolve_cache_root(),
-            platform_cache_root().unwrap_or_else(|| env::temp_dir().join("blink-cache"))
+            platform_cache_root().unwrap_or_else(temp_cache_root)
         );
 
         match prev_blink_cache {
@@ -635,6 +676,15 @@ mod tests {
                 .join("notes")
                 .join("202612081000-test.md.offset")
         );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let base_cache = temp_cache_root();
+            assert!(paths.cache_dir().starts_with(&base_cache));
+            let mode = std::fs::metadata(&base_cache).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "temp cache root must not be group/world accessible");
+        }
 
         match prev_blink_cache {
             Some(v) => env::set_var("BLINK_CACHE_DIR", v),
