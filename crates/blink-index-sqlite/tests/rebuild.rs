@@ -37,7 +37,7 @@ fn rebuilds_cleanly_after_deleting_index_and_preserves_docid_parity() {
         Some(rec1.docid.clone())
     );
 
-    fs::remove_file(idx.db_path()).unwrap();
+    idx.remove_db_files();
     assert!(!idx.is_available());
 
     let rebuilt_count = idx.rebuild(&sub).unwrap();
@@ -151,7 +151,7 @@ fn graph_indexes_zettels_virtual_nodes_backlinks_with_context_and_unlinked_refs(
         .contains("thin core substrate without bloat"));
 
     // Deleting index.sqlite and rebuilding reconstructs the exact graph from Markdown.
-    fs::remove_file(idx.db_path()).unwrap();
+    idx.remove_db_files();
     idx.rebuild(&sub).unwrap();
     let linked_after = idx
         .linked_references(&sub, "Thin Core Substrate", &by_alias.aliases)
@@ -491,7 +491,10 @@ fn persistent_connection_sync_ttl_invalidate_and_external_delete_recovery() {
     assert_eq!(idx.search(&sub, "beta", 5).unwrap().len(), 1);
 
     // Deleting the DB file externally while cached Store is open triggers clean rebuild.
+    #[cfg(unix)]
     fs::remove_file(idx.db_path()).unwrap();
+    #[cfg(not(unix))]
+    idx.remove_db_files();
     assert_eq!(idx.search(&sub, "alpha", 5).unwrap().len(), 1);
     assert_eq!(idx.search(&sub, "beta", 5).unwrap().len(), 1);
 
