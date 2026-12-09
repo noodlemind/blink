@@ -1,13 +1,13 @@
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io;
 use std::io::Write;
 use std::path::Path;
 
 use chrono::Local;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use chrono::NaiveDate;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::adapters::dates;
 use crate::adapters::graph::{NodeKind, NodeSummary};
 use crate::engine::{Blink, RecallOptions, SearchResult};
@@ -15,26 +15,26 @@ use crate::engine::{Blink, RecallOptions, SearchResult};
 use super::super::composer::{SearchItemKind, SearchPopupItem};
 use super::{render_todo_list, ReplState, ScopeKind};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::super::composer::{
     ComposerCallbacks, ComposerState, ScopeEditTarget, ScopeItemId, ScopePanelState, ScopeRows,
     ScopeTaskItem,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::{
     format_rollover_origin, get_or_init, open_inline_edit_from_read, open_inline_edit_range_body,
     InteractiveCallbacks, ReplFocus, UndoEntry,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::adapters::checkbox::{
     compute_ref_id, create_checkbox_ref, normalize_checkbox_capture, parse_checkbox_line_with_ref,
     sort_tasks,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::engine::{CheckboxItem, CheckboxMutationReceipt, NoteRef};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use blink_core::markdown::file_date;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use blink_core::{Mutation, ReadPort, ReadRequest};
 
 pub(super) fn print_scope<W: Write>(
@@ -191,7 +191,7 @@ fn dedup_notes(items: &mut Vec<SearchPopupItem>) {
     });
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn task_row(item: CheckboxItem, today: NaiveDate) -> ScopeTaskItem {
     let date = dates::extract_first_iso_date(&item.text).or_else(|| file_date(&item.path));
     let date_label = date
@@ -204,7 +204,7 @@ fn task_row(item: CheckboxItem, today: NaiveDate) -> ScopeTaskItem {
     ScopeTaskItem::new(item, date_label, rollover_badge)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn load_rows(
     eng: &Blink,
     kind: ScopeKind,
@@ -237,7 +237,7 @@ fn load_rows(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn enter<F: FnOnce() -> Blink>(
     composer: &mut ComposerState,
     cb: &mut InteractiveCallbacks<'_, F>,
@@ -265,7 +265,7 @@ pub(super) fn enter<F: FnOnce() -> Blink>(
     composer.notice = notice;
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn sync_focus<F: FnOnce() -> Blink>(
     state: &ReplState,
     composer: &mut ComposerState,
@@ -287,7 +287,7 @@ pub(super) fn sync_focus<F: FnOnce() -> Blink>(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn refresh<F: FnOnce() -> Blink>(
     composer: &mut ComposerState,
     cb: &mut InteractiveCallbacks<'_, F>,
@@ -307,7 +307,7 @@ pub(super) fn refresh<F: FnOnce() -> Blink>(
     refilter(composer, cb, selected);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn refilter<C: ComposerCallbacks>(
     composer: &mut ComposerState,
     cb: &mut C,
@@ -327,7 +327,7 @@ fn refilter<C: ComposerCallbacks>(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn record_checkbox_change(state: &mut ReplState, receipt: &CheckboxMutationReceipt) {
     if receipt.old_line == receipt.new_line {
         return;
@@ -344,7 +344,7 @@ pub(super) fn record_checkbox_change(state: &mut ReplState, receipt: &CheckboxMu
     });
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn update_task(scope: &mut ScopePanelState, old_ref: &str, receipt: &CheckboxMutationReceipt) {
     let ScopeRows::Tasks(rows) = &mut scope.rows else {
         return;
@@ -367,7 +367,7 @@ fn update_task(scope: &mut ScopePanelState, old_ref: &str, receipt: &CheckboxMut
     *row = task_row(item, Local::now().date_naive());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn toggle<F: FnOnce() -> Blink>(
     state: &mut ReplState,
     composer: &mut ComposerState,
@@ -376,6 +376,7 @@ pub(super) fn toggle<F: FnOnce() -> Blink>(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let eng = get_or_init(cb.engine, cb.init_opt);
     let (done, receipt) = eng.toggle_checkbox_by_ref(ref_id)?;
+    cb.suggestions.invalidate();
     record_checkbox_change(state, &receipt);
     let scope = composer.scope.as_mut().expect("task scope");
     update_task(scope, ref_id, &receipt);
@@ -401,7 +402,7 @@ pub(super) fn toggle<F: FnOnce() -> Blink>(
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn resort<C: ComposerCallbacks>(composer: &mut ComposerState, cb: &mut C, ref_id: String) {
     let scope = composer.scope.as_mut().expect("task scope");
     if let ScopeRows::Tasks(rows) = &mut scope.rows {
@@ -410,7 +411,7 @@ fn resort<C: ComposerCallbacks>(composer: &mut ComposerState, cb: &mut C, ref_id
     refilter(composer, cb, Some(ScopeItemId::Task(ref_id)));
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn prioritize<F: FnOnce() -> Blink>(
     state: &mut ReplState,
     composer: &mut ComposerState,
@@ -420,6 +421,7 @@ pub(super) fn prioritize<F: FnOnce() -> Blink>(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let eng = get_or_init(cb.engine, cb.init_opt);
     let receipt = eng.set_checkbox_priority_by_ref(ref_id, priority)?;
+    cb.suggestions.invalidate();
     record_checkbox_change(state, &receipt);
     update_task(
         composer.scope.as_mut().expect("task scope"),
@@ -438,7 +440,7 @@ pub(super) fn prioritize<F: FnOnce() -> Blink>(
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn defer_task<F: FnOnce() -> Blink>(
     state: &mut ReplState,
     composer: &mut ComposerState,
@@ -448,6 +450,7 @@ pub(super) fn defer_task<F: FnOnce() -> Blink>(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let eng = get_or_init(cb.engine, cb.init_opt);
     let receipt = eng.defer_checkbox(&format!("#{ref_id}"), date)?;
+    cb.suggestions.invalidate();
     record_checkbox_change(state, &receipt);
     update_task(
         composer.scope.as_mut().expect("task scope"),
@@ -463,7 +466,7 @@ pub(super) fn defer_task<F: FnOnce() -> Blink>(
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn move_task<F: FnOnce() -> Blink>(
     state: &mut ReplState,
     composer: &mut ComposerState,
@@ -577,11 +580,62 @@ pub(super) fn move_task<F: FnOnce() -> Blink>(
     } else {
         resort(composer, cb, new_ref);
     }
+    cb.suggestions.invalidate();
     composer.notice = Some(if delta < 0 { "moved up" } else { "moved down" }.into());
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+pub(super) fn current_link_urls(composer: &ComposerState) -> Option<Vec<String>> {
+    let scope = composer.scope.as_ref()?;
+    if scope.kind() != ScopeKind::Links {
+        return None;
+    }
+    let ScopeRows::Links(rows) = &scope.rows else {
+        return None;
+    };
+    Some(
+        scope
+            .filtered_indices
+            .iter()
+            .filter_map(|idx| rows.get(*idx).map(|row| row.link.url.clone()))
+            .collect(),
+    )
+}
+
+#[cfg(any(unix, windows))]
+pub(super) fn delete_task<F: FnOnce() -> Blink>(
+    state: &mut ReplState,
+    composer: &mut ComposerState,
+    cb: &mut InteractiveCallbacks<'_, F>,
+    ref_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let task = {
+        let scope = composer
+            .scope
+            .as_ref()
+            .ok_or_else(|| io::Error::other("tasks scope is not open"))?;
+        let ScopeRows::Tasks(rows) = &scope.rows else {
+            return Err(io::Error::other("tasks scope is not open").into());
+        };
+        rows.iter()
+            .find(|row| row.item.ref_id == ref_id)
+            .map(|row| row.item.clone())
+            .ok_or_else(|| io::Error::other("task not in view"))?
+    };
+    let eng = get_or_init(cb.engine, cb.init_opt);
+    let selected = composer
+        .scope
+        .as_ref()
+        .and_then(|scope| scope.selected_id());
+    super::delete_checkbox_item(eng, state, &task)?;
+    cb.suggestions.invalidate();
+    refresh(composer, cb, selected);
+    composer.notice = Some("deleted task".into());
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
 pub(super) fn toggle_completed<F: FnOnce() -> Blink>(
     composer: &mut ComposerState,
     cb: &mut InteractiveCallbacks<'_, F>,
@@ -603,7 +657,7 @@ pub(super) fn toggle_completed<F: FnOnce() -> Blink>(
     refresh(composer, cb, selected);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn capture<F: FnOnce() -> Blink>(
     state: &mut ReplState,
     composer: &mut ComposerState,
@@ -650,7 +704,7 @@ pub(super) fn capture<F: FnOnce() -> Blink>(
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn finish_capture<F: FnOnce() -> Blink>(
     state: &mut ReplState,
     composer: &mut ComposerState,
@@ -660,6 +714,7 @@ fn finish_capture<F: FnOnce() -> Blink>(
     notice: &str,
 ) {
     super::record_daily_capture(state, &note);
+    cb.suggestions.invalidate();
     composer.clear_scope_query(cb);
     composer.notice = Some(notice.into());
     refresh(composer, cb, id);
@@ -670,7 +725,7 @@ fn finish_capture<F: FnOnce() -> Blink>(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn edit<F: FnOnce() -> Blink>(
     state: &mut ReplState,
     composer: &mut ComposerState,

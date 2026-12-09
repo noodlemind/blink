@@ -1,10 +1,13 @@
 use std::fs;
+use std::time::Duration;
 
+use blink_core::markdown::compute_docid;
 use blink_core::{
-    CapturePort, CaptureRequest, DerivedIndex, FindPort, FindQuery, MarkdownSubstrate, MutatePort,
-    Mutation, ReadPort, ReadRequest,
+    CapturePort, CaptureRequest, CaptureTarget, DerivedIndex, FindPort, FindQuery,
+    MarkdownSubstrate, MutatePort, Mutation, ReadPort, ReadRequest,
 };
-use blink_index_sqlite::{NodeKind, SqliteFindAdapter, SqliteIndex};
+use blink_index_sqlite::{NodeKind, SqliteFindAdapter, SqliteIndex, SCHEMA_VERSION};
+use chrono::NaiveDate;
 
 fn setup() -> (MarkdownSubstrate, SqliteIndex, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
@@ -28,7 +31,9 @@ fn rebuilds_cleanly_after_deleting_index_and_preserves_docid_parity() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].docid, rec1.docid);
     assert_eq!(
-        sub.read(&ReadRequest::docid(&hits[0].docid, 0)).unwrap().docid,
+        sub.read(&ReadRequest::docid(&hits[0].docid, 0))
+            .unwrap()
+            .docid,
         Some(rec1.docid.clone())
     );
 
@@ -108,12 +113,12 @@ fn graph_indexes_zettels_virtual_nodes_backlinks_with_context_and_unlinked_refs(
     .unwrap();
 
     let nodes = idx.list_nodes(&sub, "", 20).unwrap();
-    assert!(nodes
-        .iter()
-        .any(|n| n.title == "Thin Core Substrate" && n.kind == NodeKind::Zettel && n.backlink_count == 1));
-    assert!(nodes
-        .iter()
-        .any(|n| n.title == "How to Take Smart Notes" && n.kind == NodeKind::Virtual && n.backlink_count == 1));
+    assert!(nodes.iter().any(|n| n.title == "Thin Core Substrate"
+        && n.kind == NodeKind::Zettel
+        && n.backlink_count == 1));
+    assert!(nodes.iter().any(|n| n.title == "How to Take Smart Notes"
+        && n.kind == NodeKind::Virtual
+        && n.backlink_count == 1));
 
     // Resolve by title, alias, and Zettel timestamp ID.
     let by_alias = idx.resolve_node(&sub, "thin core").unwrap().unwrap();
@@ -141,7 +146,9 @@ fn graph_indexes_zettels_virtual_nodes_backlinks_with_context_and_unlinked_refs(
         )
         .unwrap();
     assert_eq!(unlinked.len(), 1);
-    assert!(unlinked[0].line_text.contains("thin core substrate without bloat"));
+    assert!(unlinked[0]
+        .line_text
+        .contains("thin core substrate without bloat"));
 
     // Deleting index.sqlite and rebuilding reconstructs the exact graph from Markdown.
     fs::remove_file(idx.db_path()).unwrap();
@@ -191,4 +198,339 @@ fn partial_prefix_and_porter_stemmed_fts_queries_both_match() {
     let test_hits = idx.search(&sub, "testing", 10).unwrap();
     assert_eq!(test_hits.len(), 1);
     assert!(test_hits[0].body.contains("Testing tasks"));
+}
+
+#[test]
+fn indexes_tasks_with_priorities_refs_due_dates_and_filtering() {
+    let (sub, idx, _guard) = setup();
+    let today = chrono::Local::now().date_naive();
+    let old_date = today - chrono::Duration::days(60);
+
+    let today_file = sub
+        .paths()
+        .notebook_dir
+        .join(format!("{}.md", today.format("%Y-%m-%d")));
+    fs::create_dir_all(sub.paths().notebook_dir.as_path()).unwrap();
+    fs::write(
+        &today_file,
+        concat!(
+            "# Today\n\n",
+            "- [ ] Ship release #p1 [[2026-12-20]] ^A1B2C3D4E5F60718\n",
+            "  * [X] Verify checksums #P2\n",
+            "+ [ ] Empty-next should be kept\n",
+            "- [ ]   \n",
+            "```\n",
+            "- [ ] Task inside code fence #p1\n",
+            "```\n",
+            "- [ ] Not a priority #p10 #p4\n",
+        ),
+    )
+    .unwrap();
+
+    let old_file = sub
+        .paths()
+        .notebook_dir
+        .join(format!("{}.md", old_date.format("%Y-%m-%d")));
+    fs::write(&old_file, "# Old\n\n- [ ] Ancient open task\n").unwrap();
+
+    sub.mutate(&Mutation::CreateNote {
+        title: "Roadmap".into(),
+        body: "- [ ] Zettel task #p3 [[2026-12-25]]".into(),
+        tags: vec![],
+        aliases: vec![],
+    })
+    .unwrap();
+
+    let open_recent = idx.list_tasks(&sub, false, Some(14)).unwrap();
+    assert_eq!(open_recent.len(), 4);
+    assert!(open_recent
+        .iter()
+        .all(|t| !t.text.contains("code fence") && !t.text.contains("Ancient")));
+
+    let ship = open_recent
+        .iter()
+        .find(|t| t.text.starts_with("Ship release"))
+        .unwrap();
+    assert_eq!(ship.priority, Some(1));
+    assert_eq!(ship.ref_id, "a1b2c3d4e5f60718");
+    assert!(!ship.text.contains('^'));
+    assert_eq!(ship.due_date.as_deref(), Some("2026-12-20"));
+    assert_eq!(
+        ship.file_date.as_deref(),
+        Some(today.format("%Y-%m-%d").to_string().as_str())
+    );
+
+    let zettel_task = open_recent
+        .iter()
+        .find(|t| t.text.starts_with("Zettel task"))
+        .unwrap();
+    assert_eq!(zettel_task.priority, Some(3));
+    assert_eq!(zettel_task.file_date, None);
+    assert_eq!(zettel_task.due_date.as_deref(), Some("2026-12-25"));
+    assert_eq!(
+        zettel_task.ref_id,
+        compute_docid(&zettel_task.path, zettel_task.line, "")
+    );
+
+    let no_prio = open_recent
+        .iter()
+        .find(|t| t.text.starts_with("Not a priority"))
+        .unwrap();
+    assert_eq!(no_prio.priority, None);
+
+    let all_tasks = idx.list_tasks(&sub, true, None).unwrap();
+    assert_eq!(all_tasks.len(), 6);
+    assert!(all_tasks
+        .iter()
+        .any(|t| t.done && t.text == "Verify checksums #P2" && t.priority == Some(2)));
+    assert!(all_tasks
+        .iter()
+        .any(|t| !t.done && t.text == "Ancient open task"));
+
+    // Incremental single-file update removes deleted/completed tasks cleanly.
+    fs::remove_file(&old_file).unwrap();
+    let after_delete = idx.list_tasks(&sub, true, None).unwrap();
+    assert_eq!(after_delete.len(), 5);
+    assert!(!after_delete.iter().any(|t| t.text == "Ancient open task"));
+}
+
+#[test]
+fn indexes_meetings_with_prep_notes_times_and_ended_flags() {
+    let (sub, idx, _guard) = setup();
+    let d1 = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+    let d2 = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+
+    sub.capture(
+        &CaptureRequest::raw(
+            "- 📝 [[Product Requirements]] (10:00-10:30)\n  - Prep\n    - Review RFC\n    - Confirm SLA\n  - Notes\n    - Agreed on v7 schema",
+        )
+        .with_target(CaptureTarget::Date(d1)),
+    )
+    .unwrap();
+
+    sub.capture(
+        &CaptureRequest::raw("- 09:30 [ ] 📝 Standup (09:30)\n  - Notes\n    - On track")
+            .with_target(CaptureTarget::Date(d2)),
+    )
+    .unwrap();
+
+    sub.capture(&CaptureRequest::raw("- 📝 Retro (ended)").with_target(CaptureTarget::Date(d1)))
+        .unwrap();
+
+    // Non-daily Zettel note with a 📝 bullet must not be indexed as a meeting.
+    sub.mutate(&Mutation::CreateNote {
+        title: "Meeting Template".into(),
+        body: "- 📝 Not a daily meeting".into(),
+        tags: vec![],
+        aliases: vec![],
+    })
+    .unwrap();
+
+    let meetings = idx.list_meetings(&sub).unwrap();
+    assert_eq!(meetings.len(), 3);
+
+    let standup = meetings.iter().find(|m| m.title == "Standup").unwrap();
+    assert_eq!(standup.date, "2026-12-09");
+    assert_eq!(standup.time_label.as_deref(), Some("09:30"));
+    assert!(!standup.ended);
+    assert_eq!(standup.prep_count, 0);
+    assert_eq!(standup.notes_count, 1);
+    assert!(standup.notes_line.is_some());
+
+    let prd = meetings
+        .iter()
+        .find(|m| m.title == "Product Requirements")
+        .unwrap();
+    assert_eq!(prd.raw_title, "[[Product Requirements]]");
+    assert_eq!(prd.norm_title, "product requirements");
+    assert_eq!(prd.time_label.as_deref(), Some("10:00"));
+    assert!(prd.ended);
+    assert!(prd.prep_line.is_some());
+    assert!(prd.notes_line.is_some());
+    assert_eq!(prd.prep_count, 2);
+    assert_eq!(prd.notes_count, 1);
+
+    let retro = meetings.iter().find(|m| m.title == "Retro").unwrap();
+    assert!(retro.ended);
+    assert_eq!(retro.time_label, None);
+}
+
+#[test]
+fn indexes_urls_with_balanced_parens_code_skipping_dedup_and_context() {
+    let (sub, idx, _guard) = setup();
+    let d1 = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+
+    sub.capture(
+        &CaptureRequest::raw(
+            concat!(
+                "- [ ] Read [Rust Wiki](https://en.wikipedia.org/wiki/Rust_(programming_language)) ^a1b2c3d4e5f60718\n",
+                "  - See (https://en.wikipedia.org/wiki/Foo_(bar)). and `https://ignored.example.com`\n",
+                "  - Duplicate in same entry https://en.wikipedia.org/wiki/Foo_(bar)\n",
+                "  - Parent context test\n",
+                "    - https://bare-child.example.org/docs\n",
+                "  - ```\n",
+                "    https://fenced.example.org/skip\n",
+                "    ```",
+            ),
+        )
+        .with_target(CaptureTarget::Date(d1)),
+    )
+    .unwrap();
+
+    let all_urls = idx.list_urls(&sub, "", 20).unwrap();
+    assert_eq!(all_urls.len(), 3);
+    assert!(!all_urls
+        .iter()
+        .any(|u| u.url.contains("ignored") || u.url.contains("fenced")));
+
+    let wiki = all_urls
+        .iter()
+        .find(|u| u.url == "https://en.wikipedia.org/wiki/Rust_(programming_language)")
+        .unwrap();
+    assert_eq!(wiki.label.as_deref(), Some("Rust Wiki"));
+    assert!(!wiki.context.contains('^'));
+    assert!(!wiki.context.contains("https://"));
+    assert!(wiki.context.contains("Rust Wiki"));
+
+    assert!(all_urls
+        .iter()
+        .any(|u| u.url == "https://en.wikipedia.org/wiki/Foo_(bar)" && u.label.is_none()));
+
+    let bare_child = all_urls
+        .iter()
+        .find(|u| u.url == "https://bare-child.example.org/docs")
+        .unwrap();
+    assert_eq!(bare_child.context, "Parent context test");
+
+    let filtered = idx.list_urls(&sub, "parent bare-child", 10).unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].url, "https://bare-child.example.org/docs");
+}
+
+#[test]
+fn open_node_bundle_recall_linked_and_resolve_node_precedence() {
+    let (sub, idx, _guard) = setup();
+
+    // Create Zettel with alias "arch".
+    let zettel = sub
+        .mutate(&Mutation::CreateNote {
+            title: "System Architecture".into(),
+            body: "Core design.".into(),
+            tags: vec![],
+            aliases: vec!["arch".into()],
+        })
+        .unwrap();
+
+    // Daily note linking to both [[arch]] (creates virtual node "arch" if unchecked, but alias must win!)
+    // and [[System Architecture]], plus an unlinked mention.
+    sub.capture(&CaptureRequest::raw(
+        "Discussed [[arch]] and [[System Architecture]] and [[Arch Linux]]",
+    ))
+    .unwrap();
+    sub.capture(&CaptureRequest::raw(
+        "Need a clean system architecture review soon",
+    ))
+    .unwrap();
+
+    // Precedence: alias on real Zettel beats Virtual node with exact norm_key "arch".
+    let resolved_alias = idx.resolve_node(&sub, "arch").unwrap().unwrap();
+    assert_eq!(resolved_alias.title, "System Architecture");
+    assert_eq!(resolved_alias.kind, NodeKind::Zettel);
+
+    // Virtual node resolves when no real page or alias matches.
+    let resolved_virtual = idx.resolve_node(&sub, "Arch Linux").unwrap().unwrap();
+    assert_eq!(resolved_virtual.kind, NodeKind::Virtual);
+
+    // Filename stem resolves as lowest precedence.
+    let stem = zettel.path.file_stem().unwrap().to_str().unwrap();
+    let resolved_stem = idx.resolve_node(&sub, stem).unwrap().unwrap();
+    assert_eq!(resolved_stem.title, "System Architecture");
+
+    // open_node_bundle returns node, linked, and unlinked in a single sync.
+    let (node, linked, unlinked) = idx.open_node_bundle(&sub, "arch", 10).unwrap();
+    assert_eq!(node.unwrap().title, "System Architecture");
+    assert_eq!(linked.len(), 1);
+    assert_eq!(unlinked.len(), 1);
+    assert!(unlinked[0].line_text.contains("system architecture review"));
+
+    let (missing, m_linked, m_unlinked) =
+        idx.open_node_bundle(&sub, "Nonexistent Node", 10).unwrap();
+    assert!(missing.is_none());
+    assert!(m_linked.is_empty());
+    assert!(m_unlinked.is_empty());
+
+    // recall_linked_for_query handles exact node and partial multi-node dedup.
+    let exact_recall = idx.recall_linked_for_query(&sub, "arch", 10).unwrap();
+    assert_eq!(exact_recall.len(), 1);
+
+    let partial_recall = idx.recall_linked_for_query(&sub, "ar", 10).unwrap();
+    assert_eq!(partial_recall.len(), 1);
+}
+
+#[test]
+fn persistent_connection_sync_ttl_invalidate_and_external_delete_recovery() {
+    let (sub, idx, _guard) = setup();
+    let rec = sub
+        .capture(&CaptureRequest::raw("alpha initial note"))
+        .unwrap();
+
+    // Default TTL is ZERO: external edits are detected immediately.
+    assert_eq!(idx.search(&sub, "alpha", 5).unwrap().len(), 1);
+
+    // Enable TTL caching.
+    idx.set_sync_ttl(Duration::from_secs(60));
+    assert_eq!(idx.search(&sub, "alpha", 5).unwrap().len(), 1);
+
+    // Write a new file while within TTL: cached connection skips stat/walk.
+    let extra = sub.paths().notebook_dir.join("2026-12-01.md");
+    fs::write(&extra, "# 2026-12-01\n\n- beta cached bypass\n").unwrap();
+    assert!(idx.search(&sub, "beta", 5).unwrap().is_empty());
+
+    // invalidate_sync forces next query to pick up the external edit.
+    idx.invalidate_sync();
+    assert_eq!(idx.search(&sub, "beta", 5).unwrap().len(), 1);
+
+    // Deleting the DB file externally while cached Store is open triggers clean rebuild.
+    fs::remove_file(idx.db_path()).unwrap();
+    assert_eq!(idx.search(&sub, "alpha", 5).unwrap().len(), 1);
+    assert_eq!(idx.search(&sub, "beta", 5).unwrap().len(), 1);
+
+    // Rebuild after cached connection works cleanly.
+    let rebuilt = idx.rebuild(&sub).unwrap();
+    assert_eq!(rebuilt, 2);
+
+    // Removing original markdown file is detected after invalidate_sync.
+    fs::remove_file(&rec.filepath).unwrap();
+    idx.invalidate_sync();
+    assert!(idx.search(&sub, "alpha", 5).unwrap().is_empty());
+    assert_eq!(idx.entry_count().unwrap(), 1);
+}
+
+#[test]
+fn migrates_legacy_v6_database_to_v7_cleanly() {
+    let (sub, idx, _guard) = setup();
+    sub.capture(&CaptureRequest::raw("- [ ] Migrate me #p1"))
+        .unwrap();
+
+    fs::create_dir_all(idx.db_path().parent().unwrap()).unwrap();
+    {
+        let conn = rusqlite::Connection::open(idx.db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE documents (id INTEGER PRIMARY KEY, docid TEXT);
+             PRAGMA user_version = 6;",
+        )
+        .unwrap();
+    }
+
+    let tasks = idx.list_tasks(&sub, false, None).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].text, "Migrate me #p1");
+    assert_eq!(tasks[0].priority, Some(1));
+
+    let conn = rusqlite::Connection::open(idx.db_path()).unwrap();
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
+    assert_eq!(SCHEMA_VERSION, 8);
 }

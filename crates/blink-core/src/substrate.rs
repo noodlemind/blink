@@ -63,9 +63,10 @@ impl MarkdownSubstrate {
                 let lines = content.lines().map(str::to_string).collect();
                 Ok((content, lines))
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                Err(CoreError::NotFound(format!("file not found: {}", path.display())))
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Err(CoreError::NotFound(format!(
+                "file not found: {}",
+                path.display()
+            ))),
             Err(err) => Err(CoreError::Io(err)),
         }
     }
@@ -112,7 +113,10 @@ impl MarkdownSubstrate {
             let body_lines = note_text.lines().count().max(1) as u32;
             let line_end = existing_lines + body_lines;
 
-            let mut file = OpenOptions::new().create(true).append(true).open(&filepath)?;
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&filepath)?;
             file.write_all(payload.as_bytes())?;
 
             byte_len += payload.len() as u64;
@@ -203,7 +207,11 @@ impl CapturePort for MarkdownSubstrate {
                     let line_end = line_start + (child_lines.len() as u32) - 1;
                     let note_text = child_lines.join("\n");
 
-                    let newline = if content.contains("\r\n") { "\r\n" } else { "\n" };
+                    let newline = if content.contains("\r\n") {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    };
                     let mut updated = Vec::with_capacity(existing_lines.len() + child_lines.len());
                     updated.extend(existing_lines[..insert_idx].iter().cloned());
                     updated.extend(child_lines.iter().cloned());
@@ -212,8 +220,11 @@ impl CapturePort for MarkdownSubstrate {
                     let mut out = updated.join(newline);
                     out.push_str(newline);
                     atomic_write_file(&validated, out.as_bytes())?;
-                    let _ =
-                        write_line_count_and_len(&validated, out.len() as u64, updated.len() as u32);
+                    let _ = write_line_count_and_len(
+                        &validated,
+                        out.len() as u64,
+                        updated.len() as u32,
+                    );
 
                     let docid = compute_docid(&validated, line_start, &note_text);
                     let id = format!("{}-{}", timestamp.replace([':', '.'], ""), line_start);
@@ -513,7 +524,11 @@ impl MutatePort for MarkdownSubstrate {
                         Err(e) => return Err(CoreError::Io(e)),
                     };
 
-                    let newline = if content.contains("\r\n") { "\r\n" } else { "\n" };
+                    let newline = if content.contains("\r\n") {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    };
                     let had_trailing_newline = content.ends_with('\n');
                     let mut lines: Vec<&str> = content.lines().collect();
                     let idx = (*line as usize) - 1;
@@ -582,7 +597,11 @@ impl MutatePort for MarkdownSubstrate {
                         Err(e) => return Err(CoreError::Io(e)),
                     };
 
-                    let newline = if content.contains("\r\n") { "\r\n" } else { "\n" };
+                    let newline = if content.contains("\r\n") {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    };
                     let had_trailing_newline = content.ends_with('\n');
                     let lines: Vec<&str> = content.lines().collect();
                     let start_idx = (*line_start as usize) - 1;
@@ -611,8 +630,11 @@ impl MutatePort for MarkdownSubstrate {
                         out.push_str(newline);
                     }
                     atomic_write_file(&validated, out.as_bytes())?;
-                    let _ =
-                        write_line_count_and_len(&validated, out.len() as u64, updated.len() as u32);
+                    let _ = write_line_count_and_len(
+                        &validated,
+                        out.len() as u64,
+                        updated.len() as u32,
+                    );
                     let new_line_end = *line_start + (repl_lines.len().saturating_sub(1) as u32);
                     receipt_opt = Some(MutationReceipt {
                         path: validated.clone(),
@@ -632,9 +654,7 @@ impl MutatePort for MarkdownSubstrate {
                 let normalized_new = new_body.replace("\r\n", "\n");
                 let trimmed_new = normalized_new.trim();
                 if trimmed_new.is_empty() {
-                    return Err(CoreError::InvalidInput(
-                        "new_body cannot be empty".into(),
-                    ));
+                    return Err(CoreError::InvalidInput("new_body cannot be empty".into()));
                 }
 
                 let target = self
@@ -664,7 +684,11 @@ impl MutatePort for MarkdownSubstrate {
                         format_daily_replacement(trimmed_new)
                     };
 
-                    let newline = if content.contains("\r\n") { "\r\n" } else { "\n" };
+                    let newline = if content.contains("\r\n") {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    };
                     let had_trailing_newline = content.ends_with('\n');
                     let lines: Vec<&str> = content.lines().collect();
                     let start_idx = (current.line_start as usize) - 1;
@@ -682,8 +706,11 @@ impl MutatePort for MarkdownSubstrate {
                         out.push_str(newline);
                     }
                     atomic_write_file(&target.path, out.as_bytes())?;
-                    let _ =
-                        write_line_count_and_len(&target.path, out.len() as u64, updated.len() as u32);
+                    let _ = write_line_count_and_len(
+                        &target.path,
+                        out.len() as u64,
+                        updated.len() as u32,
+                    );
 
                     let new_line_end =
                         current.line_start + (new_body_lines.len().saturating_sub(1) as u32);
@@ -725,7 +752,11 @@ impl MutatePort for MarkdownSubstrate {
                         ));
                     }
 
-                    let newline = if content.contains("\r\n") { "\r\n" } else { "\n" };
+                    let newline = if content.contains("\r\n") {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    };
                     let had_trailing_newline = content.ends_with('\n');
                     let lines: Vec<&str> = content.lines().collect();
                     let start_idx = (current.line_start as usize) - 1;
@@ -740,8 +771,11 @@ impl MutatePort for MarkdownSubstrate {
                         out.push_str(newline);
                     }
                     atomic_write_file(&target.path, out.as_bytes())?;
-                    let _ =
-                        write_line_count_and_len(&target.path, out.len() as u64, updated.len() as u32);
+                    let _ = write_line_count_and_len(
+                        &target.path,
+                        out.len() as u64,
+                        updated.len() as u32,
+                    );
 
                     receipt_opt = Some(MutationReceipt {
                         path: target.path.clone(),

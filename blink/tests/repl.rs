@@ -43,14 +43,10 @@ fn plain_text_captures_immediately_and_double_slash_escapes() {
     assert!(text_out.starts_with("\u{203a} \u{2713} #"));
 
     let eng = Blink::with_home(root);
-    let hits = eng
-        .recall("kubernetes", RecallOptions::default())
-        .unwrap();
+    let hits = eng.recall("kubernetes", RecallOptions::default()).unwrap();
     assert_eq!(hits.len(), 2);
 
-    let slash_hits = eng
-        .recall("literal", RecallOptions::default())
-        .unwrap();
+    let slash_hits = eng.recall("literal", RecallOptions::default()).unwrap();
     assert_eq!(slash_hits.len(), 1);
     assert!(slash_hits[0].body.contains("/literal slash note"));
 }
@@ -180,7 +176,10 @@ fn repl_roam_zoom_node_unlinked_promote_and_undo_workflows() {
     assert!(text_out.contains("[[Promoted Zettel]]"));
 
     let eng = Blink::with_home(root);
-    assert!(eng.recall("Temporary mistake", RecallOptions::default()).unwrap().is_empty());
+    assert!(eng
+        .recall("Temporary mistake", RecallOptions::default())
+        .unwrap()
+        .is_empty());
     let view = eng.open_node("Graph Thinking").unwrap();
     assert_eq!(view.linked.len(), 2);
     assert!(view.unlinked.is_empty());
@@ -206,18 +205,24 @@ fn omnibar_recalls_existing_captures_new_and_strips_plus_plus() {
     .unwrap();
 
     let text_out = String::from_utf8(out).unwrap();
-    // 1. "hello from local install" captured.
-    // 2. "local install" recalled the existing note instead of capturing a duplicate.
-    // 3. "++ local install note forced" forced capture and stripped "++".
+    // Plain text captures. Search is /search. `++` is stripped before the note is stored.
     assert!(text_out.contains("[1] #"));
-    assert!(text_out.contains("hello from local install"));
     assert!(text_out.contains("local install note forced"));
     assert!(!text_out.contains("++ local install note forced"));
+    assert!(!text_out.contains("++"));
 
     let eng = Blink::with_home(root);
-    let hits = eng.recall("local install", RecallOptions::default()).unwrap();
-    assert_eq!(hits.len(), 2);
-    assert!(hits.iter().all(|h| !h.body.contains("++")));
+    let hits = eng
+        .recall("local install", RecallOptions::default())
+        .unwrap();
+    assert_eq!(hits.len(), 3);
+    assert!(hits
+        .iter()
+        .any(|hit| hit.body.contains("hello from local install")));
+    assert!(hits
+        .iter()
+        .any(|hit| hit.body.contains("local install note forced")));
+    assert!(hits.iter().all(|hit| !hit.body.contains("++")));
 }
 
 #[test]
@@ -259,11 +264,16 @@ fn page_connect_meet_feedback_and_tag_omnibar_work_cleanly() {
     assert!(text_out.contains("linked in"));
     assert!(text_out.contains("Linked References (2)"));
     for line in text_out.lines().filter(|l| l.starts_with('[')) {
-        assert!(!line.contains("] #") || !line.contains(" - "), "unexpected stray dash in: {line}");
+        assert!(
+            !line.contains("] #") || !line.contains(" - "),
+            "unexpected stray dash in: {line}"
+        );
     }
 
     let eng = Blink::with_home(root);
-    let brand_new = eng.recall("#brandnewtag", RecallOptions::default()).unwrap();
+    let brand_new = eng
+        .recall("#brandnewtag", RecallOptions::default())
+        .unwrap();
     assert_eq!(brand_new.len(), 1);
     assert!(brand_new[0].body.contains("#brandnewtag"));
 }
@@ -314,12 +324,7 @@ fn bare_mention_capture_then_partial_search_with_and_without_at() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
 
-    let input = concat!(
-        "@Michael\n",
-        "/search mich\n",
-        "/search @mich\n",
-        "/quit\n"
-    );
+    let input = concat!("@Michael\n", "/search mich\n", "/search @mich\n", "/quit\n");
 
     let mut out = Vec::new();
     run_repl_with_io(Cursor::new(input.as_bytes()), &mut out, || {
@@ -391,7 +396,10 @@ fn inline_slash_day_and_wikilink_date_tasks_all_schedule_to_tomorrow() {
     .unwrap();
 
     let text_out = String::from_utf8(out).unwrap();
-    assert!(text_out.contains("Scheduled (3)"), "output was:\n{text_out}");
+    assert!(
+        text_out.contains("Scheduled (3)"),
+        "output was:\n{text_out}"
+    );
 
     let eng = Blink::with_home(root);
     let open = eng
@@ -490,12 +498,30 @@ fn numbered_todo_substring_and_multi_index_done_reduce_friction() {
     .unwrap();
 
     let text_out = String::from_utf8(out).unwrap();
-    assert!(text_out.contains("[1] [ ] Testing first item"), "output:\n{text_out}");
-    assert!(text_out.contains("[4] [ ] Fourth item gamma"), "output:\n{text_out}");
-    assert!(text_out.contains("\u{2713} Second item alpha"), "output:\n{text_out}");
-    assert!(text_out.contains("\u{2713} Fourth item gamma"), "output:\n{text_out}");
-    assert!(text_out.contains("\u{2713} Testing first item"), "output:\n{text_out}");
-    assert!(text_out.contains("run /done 1 or /done <text>"), "output:\n{text_out}");
+    assert!(
+        text_out.contains("[1] [ ] Testing first item"),
+        "output:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("[4] [ ] Fourth item gamma"),
+        "output:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("\u{2713} Second item alpha"),
+        "output:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("\u{2713} Fourth item gamma"),
+        "output:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("\u{2713} Testing first item"),
+        "output:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("run /done 1 or /done <text>"),
+        "output:\n{text_out}"
+    );
     assert!(!text_out.contains("unknown command"), "output:\n{text_out}");
 
     // Complete remaining open item via index 1 populated by bare `/done`,
@@ -515,9 +541,18 @@ fn numbered_todo_substring_and_multi_index_done_reduce_friction() {
     })
     .unwrap();
     let text_out2 = String::from_utf8(out2).unwrap();
-    assert!(text_out2.contains("\u{2713} Third item beta"), "output:\n{text_out2}");
-    assert!(text_out2.contains("ambiguous \u{00b7} run /done 1"), "output:\n{text_out2}");
-    assert!(text_out2.contains("\u{2713} Check invoice A"), "output:\n{text_out2}");
+    assert!(
+        text_out2.contains("\u{2713} Third item beta"),
+        "output:\n{text_out2}"
+    );
+    assert!(
+        text_out2.contains("ambiguous \u{00b7} run /done 1"),
+        "output:\n{text_out2}"
+    );
+    assert!(
+        text_out2.contains("\u{2713} Check invoice A"),
+        "output:\n{text_out2}"
+    );
 
     let eng = Blink::with_home(root);
     let open = eng
@@ -568,7 +603,9 @@ fn zoomed_children_persist_and_render_in_today_zoom_search_and_survive_parent_ed
         text_out.contains("Follow up on Approval for New Tools @Michael"),
         "output:\n{text_out}"
     );
-    let child_occurrences = text_out.matches("Adding more items under zoomed node").count();
+    let child_occurrences = text_out
+        .matches("Adding more items under zoomed node")
+        .count();
     assert!(
         child_occurrences >= 4,
         "expected child in /today, /zoom 1, /search, and final /today (got {child_occurrences}):\n{text_out}"
@@ -723,7 +760,9 @@ fn qol_six_features_rollover_defer_recurrence_template_alias_nav_and_undo_redo()
         open_todos
             .iter()
             .any(|item| item.text.contains("Overdue yesterday task")
-                && item.text.contains(&format!("[[{}]]", tomorrow.format("%Y-%m-%d")))),
+                && item
+                    .text
+                    .contains(&format!("[[{}]]", tomorrow.format("%Y-%m-%d")))),
         "expected deferred date in open todos: {open_todos:#?}"
     );
     assert!(
@@ -892,7 +931,9 @@ fn future_meeting_prep_notes_recurring_and_nested_backlinks_work_end_to_end() {
 
     let text_out = String::from_utf8(out).unwrap();
     assert!(!text_out.contains("error:"), "{text_out}");
-    assert!(text_out.contains("session: [[Handler Component]] Product Requirements Discussion · prep"));
+    assert!(
+        text_out.contains("session: [[Handler Component]] Product Requirements Discussion · prep")
+    );
     assert!(text_out.contains("Prep:"));
     assert!(text_out.contains("Ask @X about Y"));
     assert!(text_out.contains("Linked References (2)"), "{text_out}");
@@ -909,10 +950,17 @@ fn future_meeting_prep_notes_recurring_and_nested_backlinks_work_end_to_end() {
     );
 
     let tmr_day = eng.open_day(tomorrow).unwrap();
-    assert_eq!(tmr_day.entries.len(), 1, "resuming should not duplicate block");
+    assert_eq!(
+        tmr_day.entries.len(),
+        1,
+        "resuming should not duplicate block"
+    );
     let tmr_body = &tmr_day.entries[0].body;
     assert!(tmr_body.contains("📝 [[Handler Component]] Product Requirements Discussion (10:00)"));
-    assert!(!tmr_body.contains("[[[["), "must never double-wrap existing links: {tmr_body}");
+    assert!(
+        !tmr_body.contains("[[[["),
+        "must never double-wrap existing links: {tmr_body}"
+    );
     assert!(tmr_body.contains("  - Prep\n    - Ask @X about Y"));
     assert!(tmr_body.contains("Confirm API deadline ^"));
     assert!(tmr_body.contains("Check migration path"));
@@ -971,5 +1019,67 @@ fn trailing_meet_with_date_and_time_range_schedules_prep_on_target_day() {
     assert!(
         tmr_body.contains("  - Prep\n    - Confirm scope"),
         "{tmr_body}"
+    );
+}
+
+#[test]
+fn carryover_task_ref_works_for_edit_get_delete_and_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let today = chrono::Local::now().date_naive();
+    let four_days_ago = today - chrono::Duration::days(4);
+    let tomorrow_iso = today
+        .succ_opt()
+        .unwrap()
+        .format("%Y-%m-%d")
+        .to_string();
+
+    let eng = Blink::with_home(root.clone());
+    let task_raw = blink::adapters::checkbox::create_checkbox_ref("- [ ] Original carryover task");
+    let full_ref = blink::adapters::checkbox::extract_checkbox_ref(&task_raw).unwrap();
+    let short_ref: String = full_ref.chars().take(6).collect();
+    let rec = eng.capture_raw_for_date(four_days_ago, &task_raw).unwrap();
+    drop(eng);
+
+    let input1 = format!(
+        "/edit {short_ref} Updated task tomorrow #p1\n/get {short_ref}\n/get #{short_ref}\n/edit #{short_ref} Second edit\n/edit decade\n/quit\n"
+    );
+    let mut out1 = Vec::new();
+    run_repl_with_io(Cursor::new(input1.as_bytes()), &mut out1, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+    let text1 = String::from_utf8(out1).unwrap();
+    assert!(!text1.contains("no entry for"), "{text1}");
+    assert!(
+        text1.contains(&format!("Updated task [[{tomorrow_iso}]] #p1")),
+        "{text1}"
+    );
+    assert!(
+        text1.contains("interactive editor requires a terminal"),
+        "{text1}"
+    );
+
+    let disk_after_edit = std::fs::read_to_string(&rec.filepath).unwrap();
+    assert!(
+        disk_after_edit.contains(&format!("- [ ] Second edit ^{full_ref}")),
+        "{disk_after_edit}"
+    );
+
+    let input2 = format!("/delete {short_ref}\n/undo\n/quit\n");
+    let mut out2 = Vec::new();
+    run_repl_with_io(Cursor::new(input2.as_bytes()), &mut out2, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+    let text2 = String::from_utf8(out2).unwrap();
+    assert!(!text2.contains("error:"), "{text2}");
+    assert!(text2.contains("\u{2713} deleted"), "{text2}");
+    assert!(text2.contains("restored"), "{text2}");
+
+    let disk_after_undo = std::fs::read_to_string(&rec.filepath).unwrap();
+    assert!(
+        disk_after_undo.contains(&format!("- [ ] Second edit ^{full_ref}")),
+        "{disk_after_undo}"
     );
 }

@@ -26,6 +26,14 @@ pub fn doctor(
     let fallback = read_fallback_lines(&paths.fallback_queue())?;
     let recovery = list_recovery_files(paths)?;
     let archived_files = rotate_daily_files(paths, paths.config().archive_after_days)?;
+    if archived_files > 0 && index_exists {
+        let _ = index.sync(reader);
+    }
+    let doc_count = if index_exists {
+        index.entry_count().unwrap_or(doc_count)
+    } else {
+        doc_count
+    };
     let has_markdown_entries = !reader.list_files(None)?.is_empty();
 
     Ok(DoctorReport {

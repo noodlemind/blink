@@ -27,7 +27,9 @@ fn capture_pure_markdown_outliner_and_docid_parity() {
         .unwrap();
 
     assert!(rec1.note_text.starts_with("- "));
-    assert!(rec1.note_text.contains("first kernel note\n  - child insight"));
+    assert!(rec1
+        .note_text
+        .contains("first kernel note\n  - child insight"));
     assert_eq!(rec2.note_text, "- [ ] raw checkbox line");
 
     let content = fs::read_to_string(&rec1.filepath).unwrap();
@@ -46,9 +48,7 @@ fn capture_pure_markdown_outliner_and_docid_parity() {
 #[test]
 fn capture_under_block_nests_into_parent_subtree() {
     let (sub, _guard) = temp_substrate();
-    let parent = sub
-        .capture(&CaptureRequest::raw("- Parent topic"))
-        .unwrap();
+    let parent = sub.capture(&CaptureRequest::raw("- Parent topic")).unwrap();
     let sibling = sub
         .capture(&CaptureRequest::raw("- Sibling topic"))
         .unwrap();
@@ -189,7 +189,12 @@ fn read_by_docid_line_range_and_path_traversal_guards() {
     assert!(res_hash.body.contains("alpha line"));
 
     let range = sub
-        .read(&ReadRequest::line_range(&r2.filepath, r2.line_start, r2.line_end, 0))
+        .read(&ReadRequest::line_range(
+            &r2.filepath,
+            r2.line_start,
+            r2.line_end,
+            0,
+        ))
         .unwrap();
     assert_eq!(range.body, "- beta parent\n  - beta child");
 
@@ -230,7 +235,8 @@ fn find_text_and_recent_contracts() {
     let (sub, _guard) = temp_substrate();
     sub.capture(&CaptureRequest::raw("kubernetes deployment guide"))
         .unwrap();
-    sub.capture(&CaptureRequest::raw("rust sports blog")).unwrap();
+    sub.capture(&CaptureRequest::raw("rust sports blog"))
+        .unwrap();
     sub.capture(&CaptureRequest::raw("rust compiler performance"))
         .unwrap();
 
@@ -347,9 +353,8 @@ fn date_target_mentions_and_multiline_url_nesting() {
     let content = fs::read_to_string(&rec.filepath).unwrap();
     assert!(content.contains("\n  - https://confluence/domain/page/entity\n"));
 
-    let links = extract_links(
-        "Ping @Sarah and @alex.chen. Ignore email alice@example.com and `@coded`",
-    );
+    let links =
+        extract_links("Ping @Sarah and @alex.chen. Ignore email alice@example.com and `@coded`");
     assert_eq!(links.len(), 2);
     assert_eq!(links[0].kind, LinkKind::Mention);
     assert_eq!(links[0].target, "Sarah");

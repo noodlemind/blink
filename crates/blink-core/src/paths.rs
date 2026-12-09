@@ -46,7 +46,8 @@ impl NotebookPaths {
     }
 
     pub fn daily_file_for(&self, date: NaiveDate) -> PathBuf {
-        self.notebook_dir.join(format!("{}.md", date.format("%Y-%m-%d")))
+        self.notebook_dir
+            .join(format!("{}.md", date.format("%Y-%m-%d")))
     }
 
     pub fn is_note_file(&self, path: &Path) -> bool {
@@ -101,7 +102,10 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
         if let Some(home) = dirs_home() {
             return home;
         }
-    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
         if let Some(home) = dirs_home() {
             return home.join(rest);
         }
@@ -159,9 +163,9 @@ pub fn write_configured_home(raw: &str) -> io::Result<PathBuf> {
             "could not determine user config directory",
         )
     })?;
-    let parent = pointer.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "invalid home pointer path")
-    })?;
+    let parent = pointer
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid home pointer path"))?;
     std::fs::create_dir_all(parent)?;
 
     let mut tmp = NamedTempFile::new_in(parent)?;

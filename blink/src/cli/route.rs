@@ -1,9 +1,29 @@
 use std::io::IsTerminal;
 
 const COMMANDS: &[&str] = &[
-    "block", "meet", "recent", "todo", "todos", "task", "tasks", "search", "find", "version",
-    "get", "open", "note", "nodes", "backlinks", "promote", "flush", "doctor", "reindex", "bench",
-    "home", "ext", "help",
+    "block",
+    "meet",
+    "recent",
+    "todo",
+    "todos",
+    "task",
+    "tasks",
+    "search",
+    "find",
+    "version",
+    "get",
+    "open",
+    "note",
+    "nodes",
+    "backlinks",
+    "promote",
+    "flush",
+    "doctor",
+    "reindex",
+    "bench",
+    "home",
+    "ext",
+    "help",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -30,20 +50,37 @@ pub enum RouteAction {
     Capture(String),
     Recall(String),
     Block,
-    Meet { title: String },
+    Meet {
+        title: String,
+    },
     Recent,
-    Todo { action: TodoAction },
-    Get { docid: String, context: u32 },
+    Todo {
+        action: TodoAction,
+    },
+    Get {
+        docid: String,
+        context: u32,
+    },
     Open(String),
-    Note { title: String },
-    Nodes { query: String },
+    Note {
+        title: String,
+    },
+    Nodes {
+        query: String,
+    },
     Backlinks(String),
-    Promote { docid: String, title: Option<String> },
+    Promote {
+        docid: String,
+        title: Option<String>,
+    },
     Flush,
     Doctor,
     Reindex,
     Bench,
-    Ext { name: String, args: Vec<String> },
+    Ext {
+        name: String,
+        args: Vec<String>,
+    },
     PipeBlock,
 }
 
@@ -168,6 +205,29 @@ pub fn resolve_route(args: &[String], stdin_tty: bool) -> RouteAction {
     }
 
     let text = args.join(" ");
+
+    // `+` / `?` are prefixes only as their own argv token (or `++` / `"? "`).
+    // `blink +idea` stays a search so a literal leading plus is not captured.
+    if args[0] == "+" {
+        let captured = args[1..].join(" ");
+        let captured = captured.trim();
+        if !captured.is_empty() {
+            return RouteAction::Capture(captured.to_string());
+        }
+    }
+
+    if args[0] == "?" || text.starts_with("? ") {
+        let query = if args[0] == "?" {
+            args[1..].join(" ")
+        } else {
+            text[1..].to_string()
+        };
+        let query = query.trim();
+        if query.is_empty() {
+            return RouteAction::Help;
+        }
+        return RouteAction::Recall(query.to_string());
+    }
 
     if let Some(capture) = text.strip_prefix("++") {
         let t = capture.trim();
@@ -339,6 +399,51 @@ mod tests {
                 name: "stats".into(),
                 args: vec!["--json".into()],
             }
+        );
+    }
+
+    #[test]
+    fn routes_capture_single_plus() {
+        assert_eq!(
+            resolve_route(&["+".into(), "idea".into()], true),
+            RouteAction::Capture("idea".into())
+        );
+        assert_eq!(
+            resolve_route(&["+".into(), "buy".into(), "milk".into()], true),
+            RouteAction::Capture("buy milk".into())
+        );
+        assert_eq!(
+            resolve_route(&["+".into(), "idea".into()], false),
+            RouteAction::Capture("idea".into())
+        );
+    }
+
+    #[test]
+    fn routes_search_question_shorthand() {
+        assert_eq!(
+            resolve_route(&["?".into(), "kubernetes".into()], true),
+            RouteAction::Recall("kubernetes".into())
+        );
+        assert_eq!(
+            resolve_route(&["?".into(), "buy".into(), "milk".into()], false),
+            RouteAction::Recall("buy milk".into())
+        );
+        assert_eq!(
+            resolve_route(&["? ship plan".into()], true),
+            RouteAction::Recall("ship plan".into())
+        );
+        assert_eq!(resolve_route(&["?".into()], true), RouteAction::Help);
+    }
+
+    #[test]
+    fn plus_or_question_inside_a_word_is_not_a_prefix() {
+        assert_eq!(
+            resolve_route(&["+idea".into()], true),
+            RouteAction::Recall("+idea".into())
+        );
+        assert_eq!(
+            resolve_route(&["?kubernetes".into()], true),
+            RouteAction::Recall("?kubernetes".into())
         );
     }
 

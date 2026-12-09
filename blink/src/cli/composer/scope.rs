@@ -323,9 +323,7 @@ impl ScopePanelState {
         let len = self.filtered_indices.len();
         let hint = if self.selected.is_some() {
             match self.kind() {
-                ScopeKind::Tasks => {
-                    "space/↵ done · tab prio · ^r defer · shift+↑↓ move · ^e edit"
-                }
+                ScopeKind::Tasks => "space/↵ done · tab prio · ^r defer · shift+↑↓ move · ^e edit",
                 ScopeKind::Links | ScopeKind::Notes => "↵ open · ↑↓ select · ^e edit",
             }
             .to_string()
@@ -382,6 +380,11 @@ impl ComposerState {
 
     pub(crate) fn clear_scope_query<C: ComposerCallbacks>(&mut self, cb: &mut C) {
         self.clear_buffer();
+        self.refresh_scope_filter(cb, true);
+    }
+
+    pub(super) fn clear_scope_query_keep_undo<C: ComposerCallbacks>(&mut self, cb: &mut C) {
+        self.clear_buffer_keep_undo();
         self.refresh_scope_filter(cb, true);
     }
 
@@ -445,10 +448,11 @@ impl ComposerState {
             match &scope.rows {
                 ScopeRows::Tasks(rows) => {
                     let item = &rows[row_idx].item;
-                    let short: String = crate::adapters::checkbox::without_checkbox_priority(&item.text)
-                        .chars()
-                        .take(24)
-                        .collect();
+                    let short: String =
+                        crate::adapters::checkbox::without_checkbox_priority(&item.text)
+                            .chars()
+                            .take(24)
+                            .collect();
                     Some((item.ref_id.clone(), short))
                 }
                 _ => None,
@@ -460,6 +464,7 @@ impl ComposerState {
                 return Some(ComposerOutcome::Continue);
             }
         }
+        let at_eol = self.buffer.is_empty() || self.cursor >= self.current_line_end();
         let scope = self.scope.as_mut()?;
         let has_query = !self.buffer.is_empty();
         let selected = scope
@@ -485,6 +490,13 @@ impl ComposerState {
             KeyEvent::PageUp => scope.navigate(-(scope.page_size as isize), has_query),
             KeyEvent::PageDown => scope.navigate(scope.page_size as isize, has_query),
             KeyEvent::Char(' ') if !has_query && task.is_some() => return task.map(toggle),
+            KeyEvent::Delete | KeyEvent::CtrlD
+                if scope.kind() == ScopeKind::Tasks && !has_query && task.is_some() =>
+            {
+                return task.map(|t| ComposerOutcome::ScopeDeleteTask {
+                    ref_id: t.ref_id.clone(),
+                });
+            }
             KeyEvent::Tab | KeyEvent::BackTab => {
                 return Some(task.map_or(ComposerOutcome::Continue, |task| {
                     let rank = task.priority.unwrap_or(4);
@@ -514,7 +526,7 @@ impl ComposerState {
                     },
                 }));
             }
-            KeyEvent::CtrlE if selected.is_some() => {
+            KeyEvent::CtrlE if selected.is_some() && at_eol => {
                 return Some(
                     selected
                         .and_then(|index| scope.edit_target(index))
@@ -577,6 +589,7 @@ impl ComposerState {
         } else {
             text.to_string()
         };
+        self.draft_undo.clear();
         ComposerOutcome::ScopeCapture { kind, text }
     }
 }

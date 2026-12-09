@@ -4,6 +4,8 @@ use std::process::Command;
 
 use crate::engine::Blink;
 
+use super::open::{resolve_editor_command, split_editor_command};
+
 pub fn capture_from_stdin(engine: &Blink) -> io::Result<bool> {
     let mut buf = String::new();
     io::stdin().read_to_string(&mut buf)?;
@@ -11,19 +13,18 @@ pub fn capture_from_stdin(engine: &Blink) -> io::Result<bool> {
 }
 
 pub fn capture_from_editor(engine: &Blink) -> io::Result<bool> {
-    let editor = std::env::var("EDITOR").unwrap_or_else(|_| {
-        if cfg!(windows) {
-            "notepad".into()
-        } else {
-            "nano".into()
-        }
-    });
+    let editor = resolve_editor_command("nano");
+    let mut parts = split_editor_command(&editor);
+    if parts.is_empty() || parts[0].is_empty() {
+        return Err(io::Error::other("editor command is empty"));
+    }
+    let program = parts.remove(0);
 
     let dir = tempfile::tempdir()?;
     let tmp = dir.path().join("note.txt");
     fs::write(&tmp, "")?;
 
-    let status = Command::new(&editor).arg(&tmp).status()?;
+    let status = Command::new(program).args(&parts).arg(&tmp).status()?;
     if !status.success() {
         return Err(io::Error::other("editor exited with error"));
     }

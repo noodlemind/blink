@@ -264,6 +264,7 @@ pub enum KeyEvent {
     Newline,
     Backspace,
     Delete,
+    DeleteWordRight,
     Left,
     Right,
     Up,
@@ -298,6 +299,8 @@ pub enum KeyEvent {
     CtrlU,
     CtrlW,
     CtrlX,
+    CtrlZ,
+    Resize,
     TypeBurst(String),
     Paste(String),
 }
@@ -337,6 +340,9 @@ pub enum ComposerOutcome {
     },
     ScopeToggleShowCompleted,
     ScopeEditItem(ScopeEditTarget),
+    ScopeDeleteTask {
+        ref_id: String,
+    },
     ScopeOpenLink(String),
     ScopeCapture {
         kind: ScopeKind,
@@ -370,12 +376,14 @@ pub struct ComposerState {
     pub editing_label: Option<String>,
     editing_is_task: bool,
     pub deferring: Option<(String, String)>,
-    task_date_dismissed: bool,
+    pub has_undo: bool,
+    dismissed_date_phrase: Option<String>,
     pasted_literal: bool,
     history: Vec<String>,
     history_loaded: bool,
     history_pos: Option<usize>,
     draft_backup: String,
+    draft_undo: Vec<(String, usize)>,
     esc_empty_armed: bool,
     scope_edit_draft: Option<(String, usize)>,
 }
@@ -416,14 +424,23 @@ impl ComposerState {
             editing_label: None,
             editing_is_task: false,
             deferring: None,
-            task_date_dismissed: false,
+            has_undo: false,
+            dismissed_date_phrase: None,
             pasted_literal: false,
             history: Vec::new(),
             history_loaded: false,
             history_pos: None,
             draft_backup: String::new(),
+            draft_undo: Vec::new(),
             esc_empty_armed: false,
             scope_edit_draft: None,
+        }
+    }
+
+    pub fn set_has_undo(&mut self, has_undo: bool) {
+        self.has_undo = has_undo;
+        if !has_undo {
+            self.esc_empty_armed = false;
         }
     }
 
@@ -439,8 +456,9 @@ impl ComposerState {
         self.meet_items.clear();
         self.task_date = None;
         self.task_recurrence = None;
-        self.task_date_dismissed = false;
+        self.dismissed_date_phrase = None;
         self.pasted_literal = false;
+        self.draft_undo.clear();
         self.notice = None;
         self.esc_empty_armed = false;
     }
@@ -465,8 +483,9 @@ impl ComposerState {
         self.meet_items.clear();
         self.task_date = None;
         self.task_recurrence = None;
-        self.task_date_dismissed = false;
+        self.dismissed_date_phrase = None;
         self.pasted_literal = false;
+        self.draft_undo.clear();
         self.esc_empty_armed = false;
     }
 
@@ -549,7 +568,8 @@ impl ComposerState {
         self.wiki_items.clear();
         self.picker_kind = None;
         self.task_date = None;
-        self.task_date_dismissed = false;
+        self.dismissed_date_phrase = None;
+        self.draft_undo.clear();
         self.notice = None;
         self.esc_empty_armed = false;
         self.meet_items.clear();
@@ -574,7 +594,8 @@ impl ComposerState {
         self.picker_kind = None;
         self.task_date = None;
         self.task_recurrence = None;
-        self.task_date_dismissed = false;
+        self.dismissed_date_phrase = None;
+        self.draft_undo.clear();
         self.notice = None;
         self.esc_empty_armed = false;
         self.meet_items = items;
@@ -631,7 +652,11 @@ impl ComposerState {
             .split(|c: char| c.is_whitespace() || c == ',')
             .filter(|t| !t.is_empty())
             .collect();
-        if !tokens.is_empty() && tokens.iter().all(|t| t.parse::<usize>().is_ok_and(|n| n >= 1)) {
+        if !tokens.is_empty()
+            && tokens
+                .iter()
+                .all(|t| t.parse::<usize>().is_ok_and(|n| n >= 1))
+        {
             return None;
         }
         Some(trimmed.to_string())
@@ -665,27 +690,7 @@ impl ComposerState {
     }
 
     pub fn is_omnibar_lookup_eligible(&self) -> bool {
-        if self.menu_dismissed
-            || self.is_inline_editing()
-            || self.is_deferring()
-            || !matches!(self.mode, ComposerMode::Today { .. })
-            || self.buffer.contains('\n')
-        {
-            return false;
-        }
-        let trimmed = self.buffer.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > 160
-            || trimmed.starts_with('/')
-            || trimmed.starts_with("++")
-            || is_task_prefix(trimmed)
-            || self.active_wikilink_query().is_some()
-            || self.active_tag_query().is_some()
-            || self.active_mention_query().is_some()
-        {
-            return false;
-        }
-        true
+        false
     }
 
     pub fn active_wikilink_query(&self) -> Option<(usize, String)> {
@@ -843,7 +848,14 @@ impl ComposerState {
         first.name.strip_prefix(&self.buffer)
     }
 
-    pub fn apply_key<C: ComposerCallbacks>(&mut self, key: KeyEvent, cb: &mut C) -> ComposerOutcome {
+    pub fn apply_key<C: ComposerCallbacks>(
+        &mut self,
+        key: KeyEvent,
+        cb: &mut C,
+    ) -> ComposerOutcome {
+        if matches!(key, KeyEvent::Resize) {
+            return ComposerOutcome::Continue;
+        }
         self.notice = None;
         if key != KeyEvent::Esc {
             self.esc_empty_armed = false;
@@ -893,7 +905,8 @@ impl ComposerState {
                 if self.buffer.is_empty() {
                     return ComposerOutcome::Exit;
                 }
-                self.clear_scope_query(cb);
+                self.push_undo();
+                self.clear_scope_query_keep_undo(cb);
                 self.notice = Some("cleared · ctrl+c again or ctrl+d to exit".into());
                 ComposerOutcome::Continue
             }
@@ -911,8 +924,11 @@ impl ComposerState {
                     }
                     return ComposerOutcome::Exit;
                 }
-                self.delete_char_at_cursor();
-                self.after_edit(cb);
+                if self.cursor < self.buffer.len() {
+                    self.push_undo();
+                    self.delete_char_at_cursor();
+                    self.after_edit(cb);
+                }
                 ComposerOutcome::Continue
             }
             KeyEvent::CtrlS => {
@@ -943,11 +959,12 @@ impl ComposerState {
                 }
             }
             KeyEvent::CtrlG => {
+                let draft = std::mem::take(&mut self.buffer);
                 if self.is_inline_editing() {
                     self.exit_inline_edit();
+                } else {
+                    self.clear_buffer();
                 }
-                let draft = std::mem::take(&mut self.buffer);
-                self.clear_buffer();
                 ComposerOutcome::OpenEditor(draft)
             }
             KeyEvent::CtrlL => ComposerOutcome::RedrawFull,
@@ -997,14 +1014,33 @@ impl ComposerState {
             KeyEvent::CtrlE => {
                 if matches_visible {
                     if let Some(idx) = self.selected_match {
-                        let chosen = self.live_matches[idx.min(self.live_matches.len() - 1)].clone();
+                        let chosen =
+                            self.live_matches[idx.min(self.live_matches.len() - 1)].clone();
                         if chosen.kind == SearchItemKind::Block {
                             self.clear_buffer();
                             return ComposerOutcome::EditSearchHit(chosen);
                         }
                     }
                 }
+                let old_cursor = self.cursor;
                 self.cursor = self.current_line_end();
+                if self.cursor != old_cursor {
+                    self.refresh_popups(cb);
+                }
+                ComposerOutcome::Continue
+            }
+            KeyEvent::CtrlZ => {
+                if let Some((prev_buf, prev_cursor)) = self.draft_undo.pop() {
+                    let cur = prev_cursor.min(prev_buf.len());
+                    self.buffer = prev_buf;
+                    self.cursor = if self.buffer.is_char_boundary(cur) {
+                        cur
+                    } else {
+                        prev_char_boundary(&self.buffer, cur)
+                    };
+                    self.pasted_literal = false;
+                    self.after_edit(cb);
+                }
                 ComposerOutcome::Continue
             }
             KeyEvent::Esc => {
@@ -1017,15 +1053,19 @@ impl ComposerState {
                     self.selected_match = None;
                     return ComposerOutcome::Continue;
                 }
-                if self.task_recurrence.is_some() {
-                    self.task_date_dismissed = true;
-                    self.task_recurrence = None;
-                    self.notice = Some("kept recurrence literal \u{00b7} press enter to save".into());
+                if let Some(r) = self.task_recurrence.take() {
+                    let first_line = self.buffer.split('\n').next().unwrap_or("");
+                    self.dismissed_date_phrase = first_line
+                        .get(r.start..r.end)
+                        .map(str::to_string)
+                        .or(Some(r.canonical_phrase));
+                    self.notice =
+                        Some("kept recurrence literal \u{00b7} press enter to save".into());
                     return ComposerOutcome::Continue;
                 }
-                if self.task_date.is_some() {
-                    self.task_date_dismissed = true;
-                    self.task_date = None;
+                if let Some(d) = self.task_date.take() {
+                    let first_line = self.buffer.split('\n').next().unwrap_or("");
+                    self.dismissed_date_phrase = first_line.get(d.start..d.end).map(str::to_string);
                     self.notice = Some("kept date literal \u{00b7} press enter to save".into());
                     return ComposerOutcome::Continue;
                 }
@@ -1040,7 +1080,8 @@ impl ComposerState {
                     return ComposerOutcome::CancelEdit;
                 }
                 if !self.buffer.is_empty() {
-                    self.clear_scope_query(cb);
+                    self.push_undo();
+                    self.clear_scope_query_keep_undo(cb);
                     return ComposerOutcome::Continue;
                 }
                 if matches!(
@@ -1048,6 +1089,10 @@ impl ComposerState {
                     ComposerMode::Zoom { .. } | ComposerMode::Meeting { .. }
                 ) {
                     return ComposerOutcome::OutdentFocus;
+                }
+                if !self.has_undo {
+                    self.esc_empty_armed = false;
+                    return ComposerOutcome::Continue;
                 }
                 if self.esc_empty_armed {
                     self.esc_empty_armed = false;
@@ -1059,8 +1104,8 @@ impl ComposerState {
             }
             KeyEvent::Tab => {
                 if done_open {
-                    let chosen =
-                        &self.done_items[self.selected_idx.min(self.done_items.len() - 1)];
+                    self.push_undo();
+                    let chosen = &self.done_items[self.selected_idx.min(self.done_items.len() - 1)];
                     let short: String = chosen.ref_id.chars().take(6).collect();
                     self.buffer = format!("/done #{short}");
                     self.cursor = self.buffer.len();
@@ -1069,8 +1114,8 @@ impl ComposerState {
                     return ComposerOutcome::Continue;
                 }
                 if meet_open {
-                    let chosen =
-                        &self.meet_items[self.selected_idx.min(self.meet_items.len() - 1)];
+                    self.push_undo();
+                    let chosen = &self.meet_items[self.selected_idx.min(self.meet_items.len() - 1)];
                     self.buffer = format!("/meet {} ", chosen.raw_title);
                     self.cursor = self.buffer.len();
                     self.meet_items.clear();
@@ -1078,20 +1123,21 @@ impl ComposerState {
                     return ComposerOutcome::Continue;
                 }
                 if picker_open {
+                    self.push_undo();
                     let chosen =
                         self.wiki_items[self.selected_idx.min(self.wiki_items.len() - 1)].clone();
                     match self.picker_kind {
                         Some(LinkPickerKind::Tag) => self.insert_tag(&chosen.title),
-                        Some(LinkPickerKind::Mention) => self.insert_mention(
-                            &chosen.title,
-                            chosen.kind == Some(NodeKind::Daily),
-                        ),
+                        Some(LinkPickerKind::Mention) => {
+                            self.insert_mention(&chosen.title, chosen.kind == Some(NodeKind::Daily))
+                        }
                         _ => self.insert_wikilink(&chosen.title),
                     }
                     self.after_edit(cb);
                     return ComposerOutcome::Continue;
                 }
                 if slash_open {
+                    self.push_undo();
                     let chosen = slash_matches[self.selected_idx.min(slash_matches.len() - 1)];
                     self.complete_command(chosen);
                     self.after_edit(cb);
@@ -1109,6 +1155,7 @@ impl ComposerState {
                     return ComposerOutcome::IndentLast;
                 }
                 if self.buffer.contains('\n') || self.is_inline_editing() {
+                    self.push_undo();
                     let line_start = self.current_line_start();
                     self.buffer.insert_str(line_start, "  ");
                     self.cursor += 2;
@@ -1139,6 +1186,7 @@ impl ComposerState {
                 if self.buffer.contains('\n') || self.is_inline_editing() {
                     let line_start = self.current_line_start();
                     if self.buffer[line_start..].starts_with("  ") {
+                        self.push_undo();
                         self.buffer.drain(line_start..line_start + 2);
                         self.cursor = self.cursor.saturating_sub(2).max(line_start);
                         self.after_edit(cb);
@@ -1189,7 +1237,11 @@ impl ComposerState {
                         self.refresh_popups(cb);
                     }
                 } else {
+                    let old_cursor = self.cursor;
                     self.move_line_vertical(-1);
+                    if self.cursor != old_cursor {
+                        self.refresh_popups(cb);
+                    }
                 }
                 ComposerOutcome::Continue
             }
@@ -1224,12 +1276,27 @@ impl ComposerState {
                         self.refresh_popups(cb);
                     }
                 } else {
+                    let old_cursor = self.cursor;
                     self.move_line_vertical(1);
+                    if self.cursor != old_cursor {
+                        self.refresh_popups(cb);
+                    }
                 }
                 ComposerOutcome::Continue
             }
             KeyEvent::Enter => {
+                if self.pasted_literal
+                    && self.buffer.trim().starts_with('/')
+                    && !self.is_inline_editing()
+                    && self.deferring.is_none()
+                {
+                    let captured = std::mem::take(&mut self.buffer);
+                    self.clear_buffer();
+                    return ComposerOutcome::ForceCapture(captured);
+                }
+
                 if self.cursor == self.buffer.len() && self.buffer.ends_with('\\') {
+                    self.push_undo();
                     self.buffer.pop();
                     self.cursor = self.buffer.len();
                     self.insert_newline_smart();
@@ -1238,14 +1305,14 @@ impl ComposerState {
                 }
 
                 if picker_open {
+                    self.push_undo();
                     let chosen =
                         self.wiki_items[self.selected_idx.min(self.wiki_items.len() - 1)].clone();
                     match self.picker_kind {
                         Some(LinkPickerKind::Tag) => self.insert_tag(&chosen.title),
-                        Some(LinkPickerKind::Mention) => self.insert_mention(
-                            &chosen.title,
-                            chosen.kind == Some(NodeKind::Daily),
-                        ),
+                        Some(LinkPickerKind::Mention) => {
+                            self.insert_mention(&chosen.title, chosen.kind == Some(NodeKind::Daily))
+                        }
                         _ => self.insert_wikilink(&chosen.title),
                     }
                     self.after_edit(cb);
@@ -1266,7 +1333,8 @@ impl ComposerState {
 
                 if matches_visible {
                     if let Some(idx) = self.selected_match {
-                        let chosen = self.live_matches[idx.min(self.live_matches.len() - 1)].clone();
+                        let chosen =
+                            self.live_matches[idx.min(self.live_matches.len() - 1)].clone();
                         self.clear_buffer();
                         return ComposerOutcome::OpenSearchHit(chosen);
                     }
@@ -1311,15 +1379,15 @@ impl ComposerState {
 
                 if slash_open {
                     let chosen = slash_matches[self.selected_idx.min(slash_matches.len() - 1)];
-                    if matches!(self.mode, ComposerMode::Meeting { .. })
-                        && chosen.name == "/todo"
-                    {
+                    if matches!(self.mode, ComposerMode::Meeting { .. }) && chosen.name == "/todo" {
+                        self.push_undo();
                         self.complete_command(chosen);
                         self.after_edit(cb);
                         return ComposerOutcome::Continue;
                     }
                     let exact = self.buffer.eq_ignore_ascii_case(chosen.name);
                     if !exact && chosen.takes_args {
+                        self.push_undo();
                         self.complete_command(chosen);
                         self.after_edit(cb);
                         return ComposerOutcome::Continue;
@@ -1332,6 +1400,7 @@ impl ComposerState {
                 if matches!(self.mode, ComposerMode::Meeting { .. })
                     && self.buffer.trim().eq_ignore_ascii_case("/todo")
                 {
+                    self.push_undo();
                     self.buffer = "[ ] ".to_string();
                     self.cursor = self.buffer.len();
                     self.menu_dismissed = false;
@@ -1363,12 +1432,14 @@ impl ComposerState {
                 ComposerOutcome::Submit(submitted)
             }
             KeyEvent::Newline => {
+                self.push_undo();
                 self.insert_newline_smart();
                 self.after_edit(cb);
                 ComposerOutcome::Continue
             }
             KeyEvent::Paste(text) => {
                 let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                self.push_undo();
                 self.pasted_literal = normalized.contains('\n')
                     || normalized.contains("```")
                     || normalized.trim_start().starts_with('/');
@@ -1379,17 +1450,19 @@ impl ComposerState {
                     self.selected_match = None;
                     self.task_date = None;
                     self.task_recurrence = None;
-                    self.task_date_dismissed = true;
                 }
                 ComposerOutcome::Continue
             }
             KeyEvent::TypeBurst(text) => {
+                self.push_undo();
                 self.pasted_literal = false;
                 self.insert_str(&text);
                 self.after_edit(cb);
                 ComposerOutcome::Continue
             }
             KeyEvent::Char(ch) => {
+                self.push_undo();
+                self.pasted_literal = false;
                 let mut tmp = [0u8; 4];
                 let s = ch.encode_utf8(&mut tmp);
                 self.insert_str(s);
@@ -1397,71 +1470,124 @@ impl ComposerState {
                 ComposerOutcome::Continue
             }
             KeyEvent::Backspace => {
-                self.backspace();
-                self.after_edit(cb);
+                if self.cursor > 0 {
+                    self.push_undo();
+                    self.backspace();
+                    self.after_edit(cb);
+                }
                 ComposerOutcome::Continue
             }
             KeyEvent::Delete => {
-                self.delete_char_at_cursor();
-                self.after_edit(cb);
+                if self.cursor < self.buffer.len() {
+                    self.push_undo();
+                    self.delete_char_at_cursor();
+                    self.after_edit(cb);
+                }
+                ComposerOutcome::Continue
+            }
+            KeyEvent::DeleteWordRight => {
+                let end = self.next_word_boundary();
+                if end > self.cursor {
+                    self.push_undo();
+                    self.buffer.drain(self.cursor..end);
+                    if self.buffer.is_empty() {
+                        self.pasted_literal = false;
+                        self.dismissed_date_phrase = None;
+                    }
+                    self.after_edit(cb);
+                }
                 ComposerOutcome::Continue
             }
             KeyEvent::Left => {
+                let old_cursor = self.cursor;
                 if self.cursor > 0 {
                     self.cursor = prev_char_boundary(&self.buffer, self.cursor);
+                }
+                if self.cursor != old_cursor {
+                    self.refresh_popups(cb);
                 }
                 ComposerOutcome::Continue
             }
             KeyEvent::Right => {
                 if let Some(ghost) = self.slash_ghost_suffix() {
+                    self.push_undo();
                     self.insert_str(ghost);
                     self.after_edit(cb);
-                } else if self.cursor < self.buffer.len() {
-                    self.cursor = next_char_boundary(&self.buffer, self.cursor);
+                } else {
+                    let old_cursor = self.cursor;
+                    if self.cursor < self.buffer.len() {
+                        self.cursor = next_char_boundary(&self.buffer, self.cursor);
+                    }
+                    if self.cursor != old_cursor {
+                        self.refresh_popups(cb);
+                    }
                 }
                 ComposerOutcome::Continue
             }
             KeyEvent::Home | KeyEvent::CtrlA => {
+                let old_cursor = self.cursor;
                 self.cursor = self.current_line_start();
+                if self.cursor != old_cursor {
+                    self.refresh_popups(cb);
+                }
                 ComposerOutcome::Continue
             }
             KeyEvent::End => {
+                let old_cursor = self.cursor;
                 self.cursor = self.current_line_end();
+                if self.cursor != old_cursor {
+                    self.refresh_popups(cb);
+                }
                 ComposerOutcome::Continue
             }
             KeyEvent::WordLeft => {
+                let old_cursor = self.cursor;
                 self.cursor = self.prev_word_boundary();
+                if self.cursor != old_cursor {
+                    self.refresh_popups(cb);
+                }
                 ComposerOutcome::Continue
             }
             KeyEvent::WordRight => {
+                let old_cursor = self.cursor;
                 self.cursor = self.next_word_boundary();
+                if self.cursor != old_cursor {
+                    self.refresh_popups(cb);
+                }
                 ComposerOutcome::Continue
             }
             KeyEvent::AltLeft => {
-                if !self.is_inline_editing()
-                    && !self.is_deferring()
-                    && (self.buffer.is_empty() || self.scope.is_some())
-                {
+                if !self.is_inline_editing() && !self.is_deferring() && self.buffer.is_empty() {
                     return ComposerOutcome::NavBack;
                 }
+                let old_cursor = self.cursor;
                 self.cursor = self.prev_word_boundary();
+                if self.cursor != old_cursor {
+                    self.refresh_popups(cb);
+                }
                 ComposerOutcome::Continue
             }
             KeyEvent::AltRight => {
-                if !self.is_inline_editing()
-                    && !self.is_deferring()
-                    && (self.buffer.is_empty() || self.scope.is_some())
-                {
+                if !self.is_inline_editing() && !self.is_deferring() && self.buffer.is_empty() {
                     return ComposerOutcome::NavForward;
                 }
+                let old_cursor = self.cursor;
                 self.cursor = self.next_word_boundary();
+                if self.cursor != old_cursor {
+                    self.refresh_popups(cb);
+                }
                 ComposerOutcome::Continue
             }
             KeyEvent::CtrlW => {
                 let start = self.prev_word_boundary();
                 if start < self.cursor {
+                    self.push_undo();
                     self.buffer.drain(start..self.cursor);
                     self.cursor = start;
+                    if self.buffer.is_empty() {
+                        self.pasted_literal = false;
+                        self.dismissed_date_phrase = None;
+                    }
                     self.after_edit(cb);
                 }
                 ComposerOutcome::Continue
@@ -1469,8 +1595,13 @@ impl ComposerState {
             KeyEvent::CtrlU => {
                 let start = self.current_line_start();
                 if start < self.cursor {
+                    self.push_undo();
                     self.buffer.drain(start..self.cursor);
                     self.cursor = start;
+                    if self.buffer.is_empty() {
+                        self.pasted_literal = false;
+                        self.dismissed_date_phrase = None;
+                    }
                     self.after_edit(cb);
                 }
                 ComposerOutcome::Continue
@@ -1478,7 +1609,12 @@ impl ComposerState {
             KeyEvent::CtrlK => {
                 let end = self.current_line_end();
                 if self.cursor < end {
+                    self.push_undo();
                     self.buffer.drain(self.cursor..end);
+                    if self.buffer.is_empty() {
+                        self.pasted_literal = false;
+                        self.dismissed_date_phrase = None;
+                    }
                     self.after_edit(cb);
                 }
                 ComposerOutcome::Continue
@@ -1490,7 +1626,8 @@ impl ComposerState {
             | KeyEvent::PageUp
             | KeyEvent::PageDown
             | KeyEvent::CtrlT
-            | KeyEvent::CtrlX => ComposerOutcome::Continue,
+            | KeyEvent::CtrlX
+            | KeyEvent::Resize => ComposerOutcome::Continue,
         }
     }
 
@@ -1498,9 +1635,14 @@ impl ComposerState {
         let cur_start = self.current_line_start();
         let cur_line = &self.buffer[cur_start..self.cursor];
         let indent_spaces = cur_line.bytes().take_while(|b| *b == b' ').count();
-        let next_line = if !cur_line.trim().is_empty() && cur_start == 0 {
+        let open_fence = in_open_fence(&self.buffer[..self.cursor]);
+        let next_line = if !cur_line.trim().is_empty()
+            && cur_start == 0
+            && !open_fence
+            && !cur_line.trim_start().starts_with("```")
+        {
             "\n  - ".to_string()
-        } else if cur_line.trim_start().starts_with("- ") {
+        } else if !open_fence && cur_line.trim_start().starts_with("- ") {
             format!("\n{}- ", " ".repeat(indent_spaces))
         } else {
             "\n".to_string()
@@ -1704,6 +1846,10 @@ impl ComposerState {
         self.wiki_items.clear();
         self.picker_kind = None;
 
+        if self.buffer.is_empty() {
+            self.dismissed_date_phrase = None;
+        }
+
         if !self.is_explicit_search()
             && self.picker_kind.is_none()
             && !self.pasted_literal
@@ -1720,17 +1866,28 @@ impl ComposerState {
             let today = chrono::Local::now().date_naive();
             if let Some(rec) = dates::detect_recurrence(first_line, today) {
                 self.task_date = None;
-                if !self.task_date_dismissed {
+                let phrase = first_line.get(rec.start..rec.end);
+                if self.dismissed_date_phrase.is_some()
+                    && self.dismissed_date_phrase.as_deref() == phrase
+                {
+                    self.task_recurrence = None;
+                } else {
                     self.task_recurrence = Some(rec);
                 }
             } else {
                 self.task_recurrence = None;
                 let detected = dates::detect_task_date(first_line, today);
-                if detected.is_none() {
-                    self.task_date_dismissed = false;
+                if let Some(d) = detected {
+                    let phrase = first_line.get(d.start..d.end);
+                    if self.dismissed_date_phrase.is_some()
+                        && self.dismissed_date_phrase.as_deref() == phrase
+                    {
+                        self.task_date = None;
+                    } else {
+                        self.task_date = Some(d);
+                    }
+                } else {
                     self.task_date = None;
-                } else if !self.task_date_dismissed {
-                    self.task_date = detected;
                 }
             }
         } else {
@@ -1738,27 +1895,23 @@ impl ComposerState {
             self.task_recurrence = None;
         }
 
-        if self.is_omnibar_lookup_eligible() {
-            let q = self.buffer.trim();
-            self.live_matches = cb
-                .live_search(q)
-                .into_iter()
-                .take(MAX_LIVE_MATCHES)
-                .collect();
-            self.selected_match = None;
-        } else {
-            self.live_matches.clear();
-            self.selected_match = None;
-        }
+        self.live_matches.clear();
+        self.selected_match = None;
     }
 
     fn apply_detected_task_date_to_buffer(&mut self) {
-        if self.task_date_dismissed || self.pasted_literal {
+        if self.pasted_literal {
             self.task_date = None;
             self.task_recurrence = None;
             return;
         }
-        if self.task_recurrence.take().is_some() {
+        if let Some(rec) = self.task_recurrence.take() {
+            let first_line = self.buffer.split('\n').next().unwrap_or("");
+            if self.dismissed_date_phrase.is_some()
+                && self.dismissed_date_phrase.as_deref() == first_line.get(rec.start..rec.end)
+            {
+                return;
+            }
             let today = chrono::Local::now().date_naive();
             let updated = dates::apply_detected_task_recurrence(&self.buffer, today);
             if updated != self.buffer {
@@ -1769,6 +1922,11 @@ impl ComposerState {
         }
         if let Some(d) = self.task_date.take() {
             let line1_end = self.buffer.find('\n').unwrap_or(self.buffer.len());
+            if self.dismissed_date_phrase.is_some()
+                && self.dismissed_date_phrase.as_deref() == self.buffer.get(d.start..d.end)
+            {
+                return;
+            }
             if d.end <= line1_end {
                 let updated = dates::apply_reschedule_span(&self.buffer[..line1_end], &d);
                 self.buffer.replace_range(..line1_end, &updated);
@@ -1784,6 +1942,7 @@ impl ComposerState {
         let Some(converted) = checkbox::convert_trailing_todo(&self.buffer) else {
             return false;
         };
+        self.push_undo();
         self.buffer = converted;
         self.cursor = self.buffer.len();
         if self.is_inline_editing() {
@@ -1802,6 +1961,7 @@ impl ComposerState {
         let Some(args) = meeting::strip_trailing_meet(&self.buffer) else {
             return false;
         };
+        self.push_undo();
         self.buffer = format!("/meet {args}");
         self.cursor = self.buffer.len();
         true
@@ -1821,7 +1981,26 @@ impl ComposerState {
         self.history_pos = None;
     }
 
+    fn push_undo(&mut self) {
+        if self
+            .draft_undo
+            .last()
+            .is_some_and(|(buf, cur)| *buf == self.buffer && *cur == self.cursor)
+        {
+            return;
+        }
+        if self.draft_undo.len() >= 32 {
+            self.draft_undo.remove(0);
+        }
+        self.draft_undo.push((self.buffer.clone(), self.cursor));
+    }
+
     fn clear_buffer(&mut self) {
+        self.clear_buffer_keep_undo();
+        self.draft_undo.clear();
+    }
+
+    fn clear_buffer_keep_undo(&mut self) {
         self.buffer.clear();
         self.cursor = 0;
         self.menu_dismissed = false;
@@ -1835,7 +2014,7 @@ impl ComposerState {
         self.picker_kind = None;
         self.task_date = None;
         self.task_recurrence = None;
-        self.task_date_dismissed = false;
+        self.dismissed_date_phrase = None;
         self.pasted_literal = false;
     }
 
@@ -1853,6 +2032,7 @@ impl ComposerState {
         self.cursor = prev;
         if self.buffer.is_empty() {
             self.pasted_literal = false;
+            self.dismissed_date_phrase = None;
         }
     }
 
@@ -1864,6 +2044,7 @@ impl ComposerState {
         self.buffer.drain(self.cursor..next);
         if self.buffer.is_empty() {
             self.pasted_literal = false;
+            self.dismissed_date_phrase = None;
         }
     }
 
@@ -2070,7 +2251,7 @@ impl FrameRenderer {
             if self.cursor_row_from_top > 0 {
                 frame.push_str(&format!("\x1b[{}A", self.cursor_row_from_top));
             }
-            frame.push_str("\r\x1b[J");
+            frame.push('\r');
         } else {
             if self.first_render {
                 frame.push('\n');
@@ -2083,13 +2264,7 @@ impl FrameRenderer {
 
         let (dim, bold, cyan, green, yellow, rev, reset) = if self.use_color {
             (
-                "\x1b[2m",
-                "\x1b[1m",
-                "\x1b[36m",
-                "\x1b[32m",
-                "\x1b[33m",
-                "\x1b[7m",
-                "\x1b[0m",
+                "\x1b[2m", "\x1b[1m", "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[7m", "\x1b[0m",
             )
         } else {
             ("", "", "", "", "", "", "")
@@ -2109,11 +2284,18 @@ impl FrameRenderer {
             && !state.menu_dismissed
             && state.picker_kind.is_some()
             && !state.wiki_items.is_empty();
-        let slash_open = !explicit_search
-            && !done_open
-            && !meet_open
-            && !picker_open
-            && !state.filtered_commands().is_empty();
+        let slash_commands = if !explicit_search && !done_open && !meet_open && !picker_open {
+            state.filtered_commands()
+        } else {
+            Vec::new()
+        };
+        let slash_open = !slash_commands.is_empty();
+        let defer_date = if state.is_deferring() {
+            let today = chrono::Local::now().date_naive();
+            dates::parse_date_expr(&state.buffer, today)
+        } else {
+            None
+        };
         let matches_visible = !done_open
             && !meet_open
             && !picker_open
@@ -2142,24 +2324,22 @@ impl FrameRenderer {
         frame.push_str(reset);
         frame.push('\n');
 
-        let (prompt_glyph, prompt_cols) = if state.is_inline_editing() {
-            ("  editing \u{203a} ".to_string(), 12usize)
+        let prompt_glyph = if state.is_inline_editing() {
+            "  editing \u{203a} ".to_string()
         } else if state.is_deferring() {
-            ("  defer \u{203a} ".to_string(), 10usize)
+            "  defer \u{203a} ".to_string()
         } else if explicit_search {
-            ("  ? ".to_string(), 4usize)
+            "  ? ".to_string()
         } else if let ComposerMode::Meeting { indent_level, .. } = &state.mode {
             let indent = "  ".repeat(*indent_level);
-            (
-                format!("  {indent}\u{1f4dd} \u{203a} "),
-                7 + indent_level * 2,
-            )
+            format!("  {indent}\u{1f4dd} \u{203a} ")
         } else if let Some(scope) = scope {
             let name = scope.kind().label();
-            (format!("  {name} › "), 5 + name.len())
+            format!("  {name} › ")
         } else {
-            ("  \u{203a} ".to_string(), 4usize)
+            "  \u{203a} ".to_string()
         };
+        let prompt_cols = display_width(&prompt_glyph);
         let cont_spaces = " ".repeat(prompt_cols);
 
         let right_tag = if state.is_inline_editing() {
@@ -2171,8 +2351,7 @@ impl FrameRenderer {
                 "edit".to_string()
             }
         } else if state.is_deferring() {
-            let today = chrono::Local::now().date_naive();
-            dates::parse_date_expr(&state.buffer, today)
+            defer_date
                 .map(|d| d.format("%b %-d").to_string())
                 .unwrap_or_else(|| "defer".to_string())
         } else if let Some(r) = &state.task_recurrence {
@@ -2257,23 +2436,24 @@ impl FrameRenderer {
                     .cursor
                     .saturating_sub(line_start_offset)
                     .min(line.len());
-                let start_col = if cursor_in_line {
-                    line[..before_cursor]
-                        .chars()
-                        .count()
-                        .saturating_sub(capacity)
+                let start_byte = if cursor_in_line {
+                    let before = &line[..before_cursor];
+                    let mut w = display_width(before);
+                    let mut sb = before_cursor;
+                    for (idx, ch) in before.char_indices() {
+                        if w <= capacity && (idx == 0 || char_display_width(ch) > 0) {
+                            sb = idx;
+                            break;
+                        }
+                        w = w.saturating_sub(char_display_width(ch));
+                        sb = idx + ch.len_utf8();
+                    }
+                    sb
                 } else {
                     0
                 };
-                let start_byte = line
-                    .char_indices()
-                    .nth(start_col)
-                    .map_or(line.len(), |(i, _)| i);
-                let end_byte = line[start_byte..]
-                    .char_indices()
-                    .nth(capacity)
-                    .map_or(line.len(), |(i, _)| start_byte + i);
-                (&line[start_byte..end_byte], start_byte)
+                let (clipped, _) = clip_to_display_width(&line[start_byte..], capacity);
+                (clipped, start_byte)
             } else if idx == 0 && explicit_search {
                 (line.strip_prefix('?').unwrap_or(line), 0)
             } else {
@@ -2303,13 +2483,20 @@ impl FrameRenderer {
                 frame.push_str(visible_text);
             }
 
+            let visible_cols = display_width(visible_text);
             let mut ghost_len = 0usize;
             if idx == 0 && !explicit_search && visible_text.len() == line.len() {
-                if let Some(ghost) = state.slash_ghost_suffix() {
-                    let ghost_cols = ghost.chars().count();
-                    if state.scope.is_none()
-                        || prompt_cols + visible_text.chars().count() + ghost_cols < width
-                    {
+                let ghost_suffix = if state.cursor == state.buffer.len() && state.buffer.len() >= 2
+                {
+                    slash_commands
+                        .first()
+                        .and_then(|first| first.name.strip_prefix(&state.buffer))
+                } else {
+                    None
+                };
+                if let Some(ghost) = ghost_suffix {
+                    let ghost_cols = display_width(ghost);
+                    if state.scope.is_none() || prompt_cols + visible_cols + ghost_cols < width {
                         ghost_len = ghost_cols;
                         frame.push_str(dim);
                         frame.push_str(ghost);
@@ -2320,32 +2507,38 @@ impl FrameRenderer {
 
             if cursor_in_line {
                 let raw_rel = &state.buffer[line_start_offset + hidden_bytes..state.cursor];
-                let rel_chars = if idx == 0 && explicit_search {
-                    raw_rel.strip_prefix('?').unwrap_or(raw_rel).chars().count()
+                let rel_cols = if idx == 0 && explicit_search {
+                    display_width(raw_rel.strip_prefix('?').unwrap_or(raw_rel))
                 } else {
-                    raw_rel.chars().count()
+                    display_width(raw_rel)
                 };
-                let abs_col = prompt_cols + rel_chars;
+                let abs_col = prompt_cols + rel_cols;
                 target_cursor_row = total_rows + (abs_col / width);
                 target_cursor_col = abs_col % width;
             }
 
-            let used_cols = prompt_cols + visible_text.chars().count() + ghost_len;
-            let tag_cols = right_tag.chars().count();
+            let used_cols = prompt_cols + visible_cols + ghost_len;
+            let tag_cols = display_width(&right_tag);
+            let mut row_filled_width = used_cols > 0 && used_cols.is_multiple_of(width);
             if idx == 0 && !right_tag.is_empty() && used_cols + tag_cols + 3 <= width {
                 let pad = width - used_cols - tag_cols - 2;
                 frame.push_str(&" ".repeat(pad));
                 frame.push_str(dim);
                 frame.push_str(&right_tag);
                 frame.push_str(reset);
+                row_filled_width = false;
             }
 
-            let visual_rows = if used_cols == 0 {
-                1
-            } else {
-                ((used_cols - 1) / width) + 1
-            };
+            let extra_wrap_row = used_cols > 0 && used_cols.is_multiple_of(width);
+            let visual_rows = (used_cols / width) + 1;
             total_rows += visual_rows;
+            if !row_filled_width {
+                frame.push_str("\x1b[K");
+            }
+            if extra_wrap_row {
+                frame.push('\n');
+                frame.push_str("\x1b[K");
+            }
             frame.push('\n');
 
             offset = line_end_offset + 1;
@@ -2415,8 +2608,7 @@ impl FrameRenderer {
                 "enter save \u{00b7} esc cancel".into(),
             )
         } else if let Some((_, label)) = &state.deferring {
-            let today = chrono::Local::now().date_naive();
-            if let Some(d) = dates::parse_date_expr(&state.buffer, today) {
+            if let Some(d) = defer_date {
                 (
                     format!(
                         "defer \u{2192} {} ({})",
@@ -2448,7 +2640,8 @@ impl FrameRenderer {
                     parent_preview,
                     ..
                 } => {
-                    let short: String = parent_preview.chars().take(width.saturating_sub(44)).collect();
+                    let (short, _) =
+                        clip_to_display_width(parent_preview, width.saturating_sub(44));
                     (
                         format!("zoom \u{00b7} {date_label} \u{203a} {short}"),
                         "esc / shift+tab exit zoom".into(),
@@ -2460,7 +2653,9 @@ impl FrameRenderer {
                     unlinked,
                     ..
                 } => (
-                    format!("[[{title}]] \u{00b7} {backlinks} backlinks \u{00b7} {unlinked} unlinked"),
+                    format!(
+                        "[[{title}]] \u{00b7} {backlinks} backlinks \u{00b7} {unlinked} unlinked"
+                    ),
                     "\u{2191} edit \u{00b7} tab nest \u{00b7} /today".into(),
                 ),
                 ComposerMode::Day { iso_date, label } => (
@@ -2492,18 +2687,23 @@ impl FrameRenderer {
         };
 
         frame.push('\n');
-        let right_cols = right_hint.chars().count();
+        let right_cols = display_width(&right_hint);
         let max_left = width.saturating_sub(right_cols + 6);
-        let clipped_left: String = left_status.chars().take(max_left).collect();
+        let (clipped_left, left_cols) = clip_to_display_width(&left_status, max_left);
         frame.push_str("  ");
         frame.push_str(dim);
-        frame.push_str(&clipped_left);
-        if !right_hint.is_empty() && 2 + clipped_left.chars().count() + right_cols + 4 <= width {
-            let pad = width - 2 - clipped_left.chars().count() - right_cols - 2;
+        frame.push_str(clipped_left);
+        let mut status_cols = 2 + left_cols;
+        if !right_hint.is_empty() && 2 + left_cols + right_cols + 4 <= width {
+            let pad = width - 2 - left_cols - right_cols - 2;
             frame.push_str(&" ".repeat(pad));
             frame.push_str(&right_hint);
+            status_cols = width - 2;
         }
         frame.push_str(reset);
+        if status_cols < width {
+            frame.push_str("\x1b[K");
+        }
         total_rows += 1;
 
         let available_rows = if state.scope.is_some() {
@@ -2607,7 +2807,7 @@ impl FrameRenderer {
                 total_rows += 1;
             }
         } else if slash_open {
-            let menu = state.filtered_commands();
+            let menu = &slash_commands;
             let total_matches = menu.len();
             let selected = state.selected_idx.min(total_matches - 1);
             let window_start = if selected >= MAX_MENU_ITEMS {
@@ -2697,14 +2897,30 @@ impl FrameRenderer {
                 if done {
                     frame.push_str(dim);
                 }
-                frame.extend(row.chars().filter(|ch| !ch.is_control()).take(row_width));
+                let mut used_row_cols = width - row_width;
+                for ch in row.chars().filter(|ch| !ch.is_control()) {
+                    let cw = char_display_width(ch);
+                    if used_row_cols + cw > width {
+                        break;
+                    }
+                    frame.push(ch);
+                    used_row_cols += cw;
+                }
                 frame.push_str(reset);
+                if used_row_cols < width {
+                    frame.push_str("\x1b[K");
+                }
                 total_rows += 1;
             }
         }
 
-        let last_row = total_rows - 1;
-        let rows_up = last_row.saturating_sub(target_cursor_row);
+        let bottom_row = if self.rendered_rows > total_rows {
+            frame.push_str("\n\x1b[J");
+            total_rows
+        } else {
+            total_rows - 1
+        };
+        let rows_up = bottom_row.saturating_sub(target_cursor_row);
         if rows_up > 0 {
             frame.push_str(&format!("\x1b[{rows_up}A"));
         }
@@ -2729,7 +2945,11 @@ fn cycle_selected_idx(idx: &mut usize, len: usize, up: bool) {
         return;
     }
     *idx = if up {
-        if *idx == 0 { len - 1 } else { *idx - 1 }
+        if *idx == 0 {
+            len - 1
+        } else {
+            *idx - 1
+        }
     } else {
         (*idx + 1) % len
     };
@@ -2748,9 +2968,7 @@ fn menu_window(total_matches: usize, selected_idx: usize) -> (usize, usize, usiz
 
 fn is_task_buffer(buffer: &str) -> bool {
     let trimmed = buffer.trim_start();
-    is_task_prefix(trimmed)
-        || trimmed.starts_with("/todo ")
-        || checkbox::has_trailing_todo(buffer)
+    is_task_prefix(trimmed) || trimmed.starts_with("/todo ") || checkbox::has_trailing_todo(buffer)
 }
 
 fn is_task_prefix(trimmed: &str) -> bool {
@@ -2822,15 +3040,154 @@ fn append_menu_row(
     rev: &str,
     reset: &str,
 ) {
-    let clipped: String = row_text.chars().take(width).collect();
+    let (clipped, cols) = clip_to_display_width(row_text, width);
     if is_sel {
-        let rest: String = clipped.chars().skip(1).collect();
+        let rest = clipped
+            .chars()
+            .next()
+            .map_or("", |c| &clipped[c.len_utf8()..]);
         frame.push_str(&format!("{rev}{cyan}\u{25b8}{reset}{rev}{rest}{reset}"));
     } else {
         frame.push_str(dim);
-        frame.push_str(&clipped);
+        frame.push_str(clipped);
         frame.push_str(reset);
     }
+    if cols < width {
+        frame.push_str("\x1b[K");
+    }
+}
+
+pub fn char_display_width(ch: char) -> usize {
+    if ch.is_control() || ch == '\u{00AD}' || ch == '\u{FEFF}' {
+        return 0;
+    }
+    let cp = ch as u32;
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xE0100..=0xE01EF
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x231A..=0x231B
+            | 0x2329..=0x232A
+            | 0x23E9..=0x23EC
+            | 0x23F0
+            | 0x23F3
+            | 0x25FD..=0x25FE
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x16FE0..=0x16FE4
+            | 0x17000..=0x187FF
+            | 0x18800..=0x18AFF
+            | 0x18D00..=0x18D7F
+            | 0x1B000..=0x1B2FF
+            | 0x1F004
+            | 0x1F0CF
+            | 0x1F18E
+            | 0x1F191..=0x1F19A
+            | 0x1F200..=0x1F2FF
+            | 0x1F300..=0x1F64F
+            | 0x1F680..=0x1F6FF
+            | 0x1F900..=0x1F9FF
+            | 0x1FA00..=0x1FAFF
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+pub fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn clip_to_display_width(s: &str, max_cols: usize) -> (&str, usize) {
+    let mut cols = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let w = char_display_width(ch);
+        if cols + w > max_cols {
+            break;
+        }
+        cols += w;
+        end = idx + ch.len_utf8();
+    }
+    (&s[..end], cols)
+}
+
+fn in_open_fence(text: &str) -> bool {
+    text.lines()
+        .filter(|line| line.trim_start().starts_with("```"))
+        .count()
+        % 2
+        == 1
 }
 
 fn prev_char_boundary(s: &str, idx: usize) -> usize {
@@ -2849,12 +3206,294 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
     i.min(s.len())
 }
 
+#[cfg(any(unix, windows))]
+mod tty_vt {
+    use std::io;
+    use std::sync::Mutex;
+
+    use super::KeyEvent;
+
+    pub(super) enum ReadByte {
+        Byte(u8),
+        Eof,
+        Resized,
+    }
+
+    pub(super) struct BufStdin {
+        pub(super) buf: [u8; 4096],
+        pub(super) pos: usize,
+        pub(super) len: usize,
+    }
+
+    impl BufStdin {
+        pub(super) const fn new() -> Self {
+            Self {
+                buf: [0u8; 4096],
+                pos: 0,
+                len: 0,
+            }
+        }
+
+        pub(super) fn pop(&mut self) -> Option<u8> {
+            if self.pos < self.len {
+                let b = self.buf[self.pos];
+                self.pos += 1;
+                if self.pos == self.len {
+                    self.pos = 0;
+                    self.len = 0;
+                }
+                Some(b)
+            } else {
+                None
+            }
+        }
+    }
+
+    pub(super) static STDIN_BUF: Mutex<BufStdin> = Mutex::new(BufStdin::new());
+
+    pub(super) fn read_key_event<FB, FT>(
+        mut read_blocking: FB,
+        mut read_timeout: FT,
+    ) -> io::Result<Option<KeyEvent>>
+    where
+        FB: FnMut() -> io::Result<ReadByte>,
+        FT: FnMut(i32) -> io::Result<Option<u8>>,
+    {
+        loop {
+            let first = match read_blocking()? {
+                ReadByte::Byte(b) => b,
+                ReadByte::Eof => return Ok(None),
+                ReadByte::Resized => return Ok(Some(KeyEvent::Resize)),
+            };
+
+            let ev = match first {
+                b'\r' => Some(KeyEvent::Enter),
+                b'\n' => Some(KeyEvent::Newline),
+                0x01 => Some(KeyEvent::CtrlA),
+                0x02 => Some(KeyEvent::Left),
+                0x03 => Some(KeyEvent::CtrlC),
+                0x04 => Some(KeyEvent::CtrlD),
+                0x05 => Some(KeyEvent::CtrlE),
+                0x06 => Some(KeyEvent::Right),
+                0x07 => Some(KeyEvent::CtrlG),
+                0x08 | 0x7f => Some(KeyEvent::Backspace),
+                0x09 => Some(KeyEvent::Tab),
+                0x0b => Some(KeyEvent::CtrlK),
+                0x0c => Some(KeyEvent::CtrlL),
+                0x0e => Some(KeyEvent::CtrlN),
+                0x10 => Some(KeyEvent::CtrlP),
+                0x12 => Some(KeyEvent::CtrlR),
+                0x13 => Some(KeyEvent::CtrlS),
+                0x14 => Some(KeyEvent::CtrlT),
+                0x15 => Some(KeyEvent::CtrlU),
+                0x17 => Some(KeyEvent::CtrlW),
+                0x18 => Some(KeyEvent::CtrlX),
+                0x1a | 0x1f => Some(KeyEvent::CtrlZ),
+                0x1b => decode_escape(&mut read_timeout)?,
+                b if b < 0x20 => None,
+                b => Some(KeyEvent::Char(decode_utf8_char(b, &mut read_timeout)?)),
+            };
+
+            if let Some(key) = ev {
+                return Ok(Some(key));
+            }
+        }
+    }
+
+    fn decode_escape<FT>(read_timeout: &mut FT) -> io::Result<Option<KeyEvent>>
+    where
+        FT: FnMut(i32) -> io::Result<Option<u8>>,
+    {
+        let Some(next) = read_timeout(25)? else {
+            return Ok(Some(KeyEvent::Esc));
+        };
+
+        match next {
+            b'\r' | b'\n' => Ok(Some(KeyEvent::Newline)),
+            0x7f | 0x08 => Ok(Some(KeyEvent::CtrlW)),
+            b'b' | b'B' => Ok(Some(KeyEvent::WordLeft)),
+            b'f' | b'F' => Ok(Some(KeyEvent::WordRight)),
+            b'd' | b'D' => Ok(Some(KeyEvent::DeleteWordRight)),
+            b'O' => {
+                let Some(ch) = read_timeout(25)? else {
+                    return Ok(Some(KeyEvent::Esc));
+                };
+                Ok(match ch {
+                    b'H' => Some(KeyEvent::Home),
+                    b'F' => Some(KeyEvent::End),
+                    b'A' => Some(KeyEvent::Up),
+                    b'B' => Some(KeyEvent::Down),
+                    b'C' => Some(KeyEvent::Right),
+                    b'D' => Some(KeyEvent::Left),
+                    _ => None,
+                })
+            }
+            b'[' => decode_csi(read_timeout),
+            _ => Ok(None),
+        }
+    }
+
+    fn decode_csi<FT>(read_timeout: &mut FT) -> io::Result<Option<KeyEvent>>
+    where
+        FT: FnMut(i32) -> io::Result<Option<u8>>,
+    {
+        let mut seq = Vec::with_capacity(16);
+        while seq.len() < 32 {
+            let Some(b) = read_timeout(25)? else {
+                break;
+            };
+            seq.push(b);
+            if (0x40..=0x7e).contains(&b) {
+                break;
+            }
+        }
+
+        if seq == b"200~" {
+            return read_bracketed_paste(read_timeout).map(Some);
+        }
+
+        let s = String::from_utf8_lossy(&seq);
+        let ev = match s.as_ref() {
+            "A" => KeyEvent::Up,
+            "B" => KeyEvent::Down,
+            "C" => KeyEvent::Right,
+            "D" => KeyEvent::Left,
+            "H" | "1~" => KeyEvent::Home,
+            "F" | "4~" => KeyEvent::End,
+            "3~" => KeyEvent::Delete,
+            "5~" => KeyEvent::PageUp,
+            "6~" => KeyEvent::PageDown,
+            "Z" => KeyEvent::BackTab,
+            "1;2A" => KeyEvent::ShiftUp,
+            "1;2B" => KeyEvent::ShiftDown,
+            "1;3A" => KeyEvent::AltUp,
+            "1;3B" => KeyEvent::AltDown,
+            "1;3D" => KeyEvent::AltLeft,
+            "1;3C" => KeyEvent::AltRight,
+            "1;5D" | "1;9D" | "98;3u" | "98;9u" => KeyEvent::WordLeft,
+            "1;5C" | "1;9C" | "102;3u" | "102;9u" => KeyEvent::WordRight,
+            "3;3~" | "3;5~" | "100;3u" | "100;9u" => KeyEvent::DeleteWordRight,
+            "127;3u" | "127;5u" | "8;3u" | "8;5u" => KeyEvent::CtrlW,
+            "97;5u" => KeyEvent::CtrlA,
+            "98;5u" => KeyEvent::Left,
+            "99;5u" => KeyEvent::CtrlC,
+            "100;5u" => KeyEvent::CtrlD,
+            "101;5u" => KeyEvent::CtrlE,
+            "102;5u" => KeyEvent::Right,
+            "103;5u" => KeyEvent::CtrlG,
+            "107;5u" => KeyEvent::CtrlK,
+            "108;5u" => KeyEvent::CtrlL,
+            "110;5u" => KeyEvent::CtrlN,
+            "112;5u" => KeyEvent::CtrlP,
+            "114;5u" => KeyEvent::CtrlR,
+            "115;5u" => KeyEvent::CtrlS,
+            "116;5u" => KeyEvent::CtrlT,
+            "117;5u" => KeyEvent::CtrlU,
+            "119;5u" => KeyEvent::CtrlW,
+            "120;5u" => KeyEvent::CtrlX,
+            "122;5u" | "95;5u" | "47;5u" | "45;7u" => KeyEvent::CtrlZ,
+            "13u" => KeyEvent::Enter,
+            "27u" => KeyEvent::Esc,
+            "9u" => KeyEvent::Tab,
+            "9;2u" => KeyEvent::BackTab,
+            "127u" => KeyEvent::Backspace,
+            "27;2;32~" | "32;2u" => KeyEvent::Char(' '),
+            "13;2u" | "13;3u" | "13;5u" | "27;2;13~" | "27;3;13~" | "27;5;13~" => KeyEvent::Newline,
+            _ => return Ok(None),
+        };
+        Ok(Some(ev))
+    }
+
+    fn read_bracketed_paste<FT>(read_timeout: &mut FT) -> io::Result<KeyEvent>
+    where
+        FT: FnMut(i32) -> io::Result<Option<u8>>,
+    {
+        let mut bytes = Vec::new();
+        let end_marker = b"\x1b[201~";
+        let mut idle_retries = 0u8;
+        loop {
+            match read_timeout(250)? {
+                Some(b) => {
+                    idle_retries = 0;
+                    bytes.push(b);
+                    if bytes.ends_with(end_marker) {
+                        bytes.truncate(bytes.len() - end_marker.len());
+                        break;
+                    }
+                    if bytes.len() > 1024 * 1024 {
+                        break;
+                    }
+                }
+                None => {
+                    idle_retries += 1;
+                    if idle_retries >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(KeyEvent::Paste(text))
+    }
+
+    fn decode_utf8_char<FT>(first: u8, read_timeout: &mut FT) -> io::Result<char>
+    where
+        FT: FnMut(i32) -> io::Result<Option<u8>>,
+    {
+        let expected_len = if first & 0b1000_0000 == 0 {
+            1
+        } else if first & 0b1110_0000 == 0b1100_0000 {
+            2
+        } else if first & 0b1111_0000 == 0b1110_0000 {
+            3
+        } else if first & 0b1111_1000 == 0b1111_0000 {
+            4
+        } else {
+            return Ok(char::REPLACEMENT_CHARACTER);
+        };
+
+        let mut buf = [first, 0, 0, 0];
+        for slot in &mut buf[1..expected_len] {
+            let Some(b) = read_timeout(25)? else {
+                return Ok(char::REPLACEMENT_CHARACTER);
+            };
+            *slot = b;
+        }
+        Ok(std::str::from_utf8(&buf[..expected_len])
+            .ok()
+            .and_then(|s| s.chars().next())
+            .unwrap_or(char::REPLACEMENT_CHARACTER))
+    }
+}
+
 #[cfg(unix)]
 pub mod unix_tty {
     use std::io::{self, Write};
     use std::mem::MaybeUninit;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    use super::tty_vt::{self, ReadByte, STDIN_BUF};
     use super::KeyEvent;
+
+    static RESIZED: AtomicBool = AtomicBool::new(false);
+    static SIGWINCH_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handle_sigwinch(_sig: libc::c_int) {
+        RESIZED.store(true, Ordering::Release);
+    }
+
+    fn install_sigwinch_handler() {
+        if SIGWINCH_INSTALLED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handle_sigwinch as *const () as usize;
+            sa.sa_flags = 0;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
+        }
+    }
 
     pub struct RawTerminal {
         orig: libc::termios,
@@ -2868,7 +3507,10 @@ pub mod unix_tty {
                 return Err(io::Error::last_os_error());
             }
             let orig = unsafe { orig.assume_init() };
-            let mut term = Self { orig, active: false };
+            let mut term = Self {
+                orig,
+                active: false,
+            };
             term.apply_raw()?;
             Ok(term)
         }
@@ -2877,7 +3519,7 @@ pub mod unix_tty {
             if !self.active {
                 return;
             }
-            let _ = io::stdout().write_all(b"\x1b[>4;0m\x1b[?2004l\x1b[?25h");
+            let _ = io::stdout().write_all(b"\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[?25h");
             let _ = io::stdout().flush();
             unsafe {
                 libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
@@ -2893,6 +3535,7 @@ pub mod unix_tty {
         }
 
         fn apply_raw(&mut self) -> io::Result<()> {
+            install_sigwinch_handler();
             let mut raw = self.orig;
             raw.c_iflag &= !(libc::IXON | libc::ICRNL | libc::INLCR);
             raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
@@ -2902,7 +3545,7 @@ pub mod unix_tty {
             if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            let _ = io::stdout().write_all(b"\x1b[?2004h\x1b[>4;1m");
+            let _ = io::stdout().write_all(b"\x1b[?2004h\x1b[>4;1m\x1b[>1u");
             let _ = io::stdout().flush();
             self.active = true;
             Ok(())
@@ -2932,170 +3575,43 @@ pub mod unix_tty {
     }
 
     pub fn read_key_event() -> io::Result<Option<KeyEvent>> {
-        let Some(first) = read_byte_blocking()? else {
-            return Ok(None);
-        };
-
-        match first {
-            b'\r' => Ok(Some(KeyEvent::Enter)),
-            b'\n' => Ok(Some(KeyEvent::Newline)),
-            0x01 => Ok(Some(KeyEvent::CtrlA)),
-            0x03 => Ok(Some(KeyEvent::CtrlC)),
-            0x04 => Ok(Some(KeyEvent::CtrlD)),
-            0x05 => Ok(Some(KeyEvent::CtrlE)),
-            0x07 => Ok(Some(KeyEvent::CtrlG)),
-            0x08 | 0x7f => Ok(Some(KeyEvent::Backspace)),
-            0x09 => Ok(Some(KeyEvent::Tab)),
-            0x0b => Ok(Some(KeyEvent::CtrlK)),
-            0x0c => Ok(Some(KeyEvent::CtrlL)),
-            0x0e => Ok(Some(KeyEvent::CtrlN)),
-            0x10 => Ok(Some(KeyEvent::CtrlP)),
-            0x12 => Ok(Some(KeyEvent::CtrlR)),
-            0x13 => Ok(Some(KeyEvent::CtrlS)),
-            0x14 => Ok(Some(KeyEvent::CtrlT)),
-            0x15 => Ok(Some(KeyEvent::CtrlU)),
-            0x17 => Ok(Some(KeyEvent::CtrlW)),
-            0x18 => Ok(Some(KeyEvent::CtrlX)),
-            0x1b => decode_escape(),
-            b if b < 0x20 => read_key_event(),
-            b => decode_utf8_char(b).map(|c| Some(KeyEvent::Char(c))),
-        }
+        tty_vt::read_key_event(read_byte_blocking, read_byte_timeout)
     }
 
-    fn decode_escape() -> io::Result<Option<KeyEvent>> {
-        let Some(next) = read_byte_timeout(25)? else {
-            return Ok(Some(KeyEvent::Esc));
-        };
-
-        match next {
-            b'\r' | b'\n' => Ok(Some(KeyEvent::Newline)),
-            0x7f | 0x08 => Ok(Some(KeyEvent::CtrlW)),
-            b'b' => Ok(Some(KeyEvent::WordLeft)),
-            b'f' => Ok(Some(KeyEvent::WordRight)),
-            b'O' => {
-                let Some(ch) = read_byte_timeout(25)? else {
-                    return Ok(Some(KeyEvent::Esc));
-                };
-                Ok(Some(match ch {
-                    b'H' => KeyEvent::Home,
-                    b'F' => KeyEvent::End,
-                    b'A' => KeyEvent::Up,
-                    b'B' => KeyEvent::Down,
-                    b'C' => KeyEvent::Right,
-                    b'D' => KeyEvent::Left,
-                    _ => KeyEvent::Esc,
-                }))
-            }
-            b'[' => decode_csi(),
-            _ => Ok(Some(KeyEvent::Esc)),
+    fn read_byte_blocking() -> io::Result<ReadByte> {
+        if RESIZED.swap(false, Ordering::AcqRel) {
+            return Ok(ReadByte::Resized);
         }
-    }
-
-    fn decode_csi() -> io::Result<Option<KeyEvent>> {
-        let mut seq = Vec::with_capacity(16);
-        while seq.len() < 32 {
-            let Some(b) = read_byte_timeout(25)? else {
-                break;
-            };
-            seq.push(b);
-            if (0x40..=0x7e).contains(&b) {
-                break;
-            }
+        let mut guard = STDIN_BUF.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = guard.pop() {
+            return Ok(ReadByte::Byte(b));
         }
-
-        if seq == b"200~" {
-            return read_bracketed_paste();
-        }
-
-        let s = String::from_utf8_lossy(&seq);
-        let ev = match s.as_ref() {
-            "A" => KeyEvent::Up,
-            "B" => KeyEvent::Down,
-            "C" => KeyEvent::Right,
-            "D" => KeyEvent::Left,
-            "H" | "1~" => KeyEvent::Home,
-            "F" | "4~" => KeyEvent::End,
-            "3~" => KeyEvent::Delete,
-            "5~" => KeyEvent::PageUp,
-            "6~" => KeyEvent::PageDown,
-            "Z" => KeyEvent::BackTab,
-            "1;2A" => KeyEvent::ShiftUp,
-            "1;2B" => KeyEvent::ShiftDown,
-            "1;3A" => KeyEvent::AltUp,
-            "1;3B" => KeyEvent::AltDown,
-            "1;3D" => KeyEvent::AltLeft,
-            "1;3C" => KeyEvent::AltRight,
-            "1;5D" | "1;9D" => KeyEvent::WordLeft,
-            "1;5C" | "1;9C" => KeyEvent::WordRight,
-            "13u" => KeyEvent::Enter,
-            "27u" => KeyEvent::Esc,
-            "9u" => KeyEvent::Tab,
-            "9;2u" => KeyEvent::BackTab,
-            "127u" => KeyEvent::Backspace,
-            "27;2;32~" | "32;2u" => KeyEvent::Char(' '),
-            "13;2u" | "13;3u" | "13;5u" | "27;2;13~" | "27;3;13~" | "27;5;13~" => {
-                KeyEvent::Newline
-            }
-            _ => return read_key_event(),
-        };
-        Ok(Some(ev))
-    }
-
-    fn read_bracketed_paste() -> io::Result<Option<KeyEvent>> {
-        let mut bytes = Vec::new();
-        let end_marker = b"\x1b[201~";
-        while let Some(b) = read_byte_timeout(250)? {
-            bytes.push(b);
-            if bytes.ends_with(end_marker) {
-                bytes.truncate(bytes.len() - end_marker.len());
-                break;
-            }
-            if bytes.len() > 1024 * 1024 {
-                break;
-            }
-        }
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        Ok(Some(KeyEvent::Paste(text)))
-    }
-
-    fn decode_utf8_char(first: u8) -> io::Result<char> {
-        let expected_len = if first & 0b1000_0000 == 0 {
-            1
-        } else if first & 0b1110_0000 == 0b1100_0000 {
-            2
-        } else if first & 0b1111_0000 == 0b1110_0000 {
-            3
-        } else if first & 0b1111_1000 == 0b1111_0000 {
-            4
-        } else {
-            return Ok(char::REPLACEMENT_CHARACTER);
-        };
-
-        let mut buf = [first, 0, 0, 0];
-        for slot in &mut buf[1..expected_len] {
-            let Some(b) = read_byte_timeout(25)? else {
-                return Ok(char::REPLACEMENT_CHARACTER);
-            };
-            *slot = b;
-        }
-        Ok(std::str::from_utf8(&buf[..expected_len])
-            .ok()
-            .and_then(|s| s.chars().next())
-            .unwrap_or(char::REPLACEMENT_CHARACTER))
-    }
-
-    fn read_byte_blocking() -> io::Result<Option<u8>> {
-        let mut b = [0u8; 1];
         loop {
-            let n = unsafe { libc::read(libc::STDIN_FILENO, b.as_mut_ptr().cast(), 1) };
-            if n == 1 {
-                return Ok(Some(b[0]));
+            let n = unsafe {
+                libc::read(
+                    libc::STDIN_FILENO,
+                    guard.buf.as_mut_ptr().cast(),
+                    guard.buf.len(),
+                )
+            };
+            if n > 0 {
+                guard.len = n as usize;
+                guard.pos = 1;
+                let b = guard.buf[0];
+                if guard.pos == guard.len {
+                    guard.pos = 0;
+                    guard.len = 0;
+                }
+                return Ok(ReadByte::Byte(b));
             }
             if n == 0 {
-                return Ok(None);
+                return Ok(ReadByte::Eof);
             }
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
+                if RESIZED.swap(false, Ordering::AcqRel) {
+                    return Ok(ReadByte::Resized);
+                }
                 continue;
             }
             return Err(err);
@@ -3103,6 +3619,12 @@ pub mod unix_tty {
     }
 
     pub fn has_pending_input() -> bool {
+        {
+            let guard = STDIN_BUF.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.pos < guard.len {
+                return true;
+            }
+        }
         let mut pfd = libc::pollfd {
             fd: libc::STDIN_FILENO,
             events: libc::POLLIN,
@@ -3113,6 +3635,10 @@ pub mod unix_tty {
     }
 
     fn read_byte_timeout(timeout_ms: i32) -> io::Result<Option<u8>> {
+        let mut guard = STDIN_BUF.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = guard.pop() {
+            return Ok(Some(b));
+        }
         let mut pfd = libc::pollfd {
             fd: libc::STDIN_FILENO,
             events: libc::POLLIN,
@@ -3130,10 +3656,431 @@ pub mod unix_tty {
             if rc == 0 {
                 return Ok(None);
             }
-            return read_byte_blocking();
+            let n = unsafe {
+                libc::read(
+                    libc::STDIN_FILENO,
+                    guard.buf.as_mut_ptr().cast(),
+                    guard.buf.len(),
+                )
+            };
+            if n > 0 {
+                guard.len = n as usize;
+                guard.pos = 1;
+                let b = guard.buf[0];
+                if guard.pos == guard.len {
+                    guard.pos = 0;
+                    guard.len = 0;
+                }
+                return Ok(Some(b));
+            }
+            if n == 0 {
+                return Ok(None);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
         }
     }
 }
+
+#[cfg(windows)]
+pub mod win_tty {
+    use std::ffi::c_void;
+    use std::io::{self, Write};
+
+    use super::tty_vt::{self, ReadByte, STDIN_BUF};
+    use super::KeyEvent;
+
+    type Handle = *mut c_void;
+
+    const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+
+    const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
+    const ENABLE_LINE_INPUT: u32 = 0x0002;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const KEY_EVENT: u16 = 0x0001;
+    const WINDOW_BUFFER_SIZE_EVENT: u16 = 0x0004;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct SmallRect {
+        left: i16,
+        top: i16,
+        right: i16,
+        bottom: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ConsoleScreenBufferInfo {
+        dw_size: Coord,
+        dw_cursor_position: Coord,
+        w_attributes: u16,
+        sr_window: SmallRect,
+        dw_maximum_window_size: Coord,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct KeyEventRecord {
+        b_key_down: i32,
+        w_repeat_count: u16,
+        w_virtual_key_code: u16,
+        w_virtual_scan_code: u16,
+        unicode_char: u16,
+        dw_control_key_state: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union InputEvent {
+        key: KeyEventRecord,
+        raw: [u32; 4],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct InputRecord {
+        event_type: u16,
+        event: InputEvent,
+    }
+
+    impl Default for InputRecord {
+        fn default() -> Self {
+            Self {
+                event_type: 0,
+                event: InputEvent { raw: [0; 4] },
+            }
+        }
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> Handle;
+        fn GetConsoleMode(h_console_handle: Handle, lp_mode: *mut u32) -> i32;
+        fn SetConsoleMode(h_console_handle: Handle, dw_mode: u32) -> i32;
+        fn GetConsoleScreenBufferInfo(
+            h_console_output: Handle,
+            lp_console_screen_buffer_info: *mut ConsoleScreenBufferInfo,
+        ) -> i32;
+        fn ReadFile(
+            h_file: Handle,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn PeekConsoleInputW(
+            h_console_input: Handle,
+            lp_buffer: *mut InputRecord,
+            n_length: u32,
+            lp_number_of_events_read: *mut u32,
+        ) -> i32;
+        fn ReadConsoleInputW(
+            h_console_input: Handle,
+            lp_buffer: *mut InputRecord,
+            n_length: u32,
+            lp_number_of_events_read: *mut u32,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+    }
+
+    pub struct RawTerminal {
+        in_handle: Handle,
+        out_handle: Handle,
+        orig_in_mode: u32,
+        orig_out_mode: u32,
+        active: bool,
+    }
+
+    unsafe impl Send for RawTerminal {}
+
+    impl RawTerminal {
+        pub fn enter() -> io::Result<Self> {
+            let in_handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            let out_handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+            if in_handle.is_null()
+                || in_handle == INVALID_HANDLE_VALUE
+                || out_handle.is_null()
+                || out_handle == INVALID_HANDLE_VALUE
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let mut orig_in_mode = 0u32;
+            if unsafe { GetConsoleMode(in_handle, &mut orig_in_mode) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut orig_out_mode = 0u32;
+            if unsafe { GetConsoleMode(out_handle, &mut orig_out_mode) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut term = Self {
+                in_handle,
+                out_handle,
+                orig_in_mode,
+                orig_out_mode,
+                active: false,
+            };
+            term.apply_raw()?;
+            Ok(term)
+        }
+
+        pub fn suspend(&mut self) {
+            if !self.active {
+                return;
+            }
+            let _ = io::stdout().write_all(b"\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[?25h");
+            let _ = io::stdout().flush();
+            unsafe {
+                SetConsoleMode(self.in_handle, self.orig_in_mode);
+                SetConsoleMode(self.out_handle, self.orig_out_mode);
+            }
+            self.active = false;
+        }
+
+        pub fn resume(&mut self) -> io::Result<()> {
+            if self.active {
+                return Ok(());
+            }
+            self.apply_raw()
+        }
+
+        fn apply_raw(&mut self) -> io::Result<()> {
+            let raw_in = (self.orig_in_mode
+                & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT))
+                | ENABLE_VIRTUAL_TERMINAL_INPUT;
+            if unsafe { SetConsoleMode(self.in_handle, raw_in) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let raw_out = self.orig_out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+            if unsafe { SetConsoleMode(self.out_handle, raw_out) } == 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    SetConsoleMode(self.in_handle, self.orig_in_mode);
+                }
+                return Err(err);
+            }
+            let _ = io::stdout().write_all(b"\x1b[?2004h\x1b[>4;1m\x1b[>1u");
+            let _ = io::stdout().flush();
+            self.active = true;
+            Ok(())
+        }
+    }
+
+    impl Drop for RawTerminal {
+        fn drop(&mut self) {
+            self.suspend();
+        }
+    }
+
+    pub fn term_width() -> usize {
+        term_size().0
+    }
+
+    pub fn term_size() -> (usize, usize) {
+        let out_handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        if !out_handle.is_null() && out_handle != INVALID_HANDLE_VALUE {
+            let mut info = ConsoleScreenBufferInfo::default();
+            if unsafe { GetConsoleScreenBufferInfo(out_handle, &mut info) } != 0 {
+                let cols = (info.sr_window.right - info.sr_window.left + 1).max(0) as usize;
+                let rows = (info.sr_window.bottom - info.sr_window.top + 1).max(0) as usize;
+                if cols > 0 && rows > 0 {
+                    return (cols, rows);
+                }
+            }
+        }
+        (80, 24)
+    }
+
+    pub fn read_key_event() -> io::Result<Option<KeyEvent>> {
+        tty_vt::read_key_event(read_byte_blocking, read_byte_timeout)
+    }
+
+    enum ConsoleReady {
+        VtBytesReady,
+        Resized,
+        TimedOut,
+    }
+
+    fn drain_non_vt_console_events(in_handle: Handle, allow_resize: bool) -> ConsoleReady {
+        let mut rec = InputRecord::default();
+        let mut read = 0u32;
+        loop {
+            let peek_ok = unsafe { PeekConsoleInputW(in_handle, &mut rec, 1, &mut read) };
+            if peek_ok == 0 {
+                // Non-console input handle (e.g. pipe/mintty): defer directly to WaitForSingleObject/ReadFile.
+                return ConsoleReady::VtBytesReady;
+            }
+            if read == 0 {
+                return ConsoleReady::TimedOut;
+            }
+            if rec.event_type == KEY_EVENT {
+                let key = unsafe { rec.event.key };
+                if key.b_key_down != 0 && key.unicode_char != 0 {
+                    return ConsoleReady::VtBytesReady;
+                }
+            }
+            let mut consumed = InputRecord::default();
+            let mut consumed_n = 0u32;
+            let _ = unsafe { ReadConsoleInputW(in_handle, &mut consumed, 1, &mut consumed_n) };
+            if allow_resize && rec.event_type == WINDOW_BUFFER_SIZE_EVENT {
+                return ConsoleReady::Resized;
+            }
+        }
+    }
+
+    fn wait_for_vt_ready(
+        in_handle: Handle,
+        timeout: Option<std::time::Duration>,
+        allow_resize: bool,
+    ) -> io::Result<ConsoleReady> {
+        let deadline = timeout.map(|d| std::time::Instant::now() + d);
+        loop {
+            match drain_non_vt_console_events(in_handle, allow_resize) {
+                ConsoleReady::VtBytesReady => return Ok(ConsoleReady::VtBytesReady),
+                ConsoleReady::Resized => return Ok(ConsoleReady::Resized),
+                ConsoleReady::TimedOut => {}
+            }
+            let wait_ms = match deadline {
+                None => INFINITE,
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        return Ok(ConsoleReady::TimedOut);
+                    }
+                    rem.as_millis().min(u32::MAX as u128) as u32
+                }
+            };
+            let wait = unsafe { WaitForSingleObject(in_handle, wait_ms) };
+            if wait == WAIT_TIMEOUT {
+                return Ok(ConsoleReady::TimedOut);
+            }
+            if wait != WAIT_OBJECT_0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+
+    pub fn has_pending_input() -> bool {
+        {
+            let guard = STDIN_BUF.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.pos < guard.len {
+                return true;
+            }
+        }
+        let in_handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if in_handle.is_null() || in_handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        matches!(
+            drain_non_vt_console_events(in_handle, false),
+            ConsoleReady::VtBytesReady
+        ) && unsafe { WaitForSingleObject(in_handle, 0) == WAIT_OBJECT_0 }
+    }
+
+    fn read_byte_blocking() -> io::Result<ReadByte> {
+        let mut guard = STDIN_BUF.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = guard.pop() {
+            return Ok(ReadByte::Byte(b));
+        }
+        let in_handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if in_handle.is_null() || in_handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        if matches!(
+            wait_for_vt_ready(in_handle, None, true)?,
+            ConsoleReady::Resized
+        ) {
+            return Ok(ReadByte::Resized);
+        }
+        let mut read_bytes = 0u32;
+        let ok = unsafe {
+            ReadFile(
+                in_handle,
+                guard.buf.as_mut_ptr(),
+                guard.buf.len() as u32,
+                &mut read_bytes,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if read_bytes == 0 {
+            return Ok(ReadByte::Eof);
+        }
+        guard.len = read_bytes as usize;
+        guard.pos = 1;
+        let b = guard.buf[0];
+        if guard.pos == guard.len {
+            guard.pos = 0;
+            guard.len = 0;
+        }
+        Ok(ReadByte::Byte(b))
+    }
+
+    fn read_byte_timeout(timeout_ms: i32) -> io::Result<Option<u8>> {
+        let mut guard = STDIN_BUF.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = guard.pop() {
+            return Ok(Some(b));
+        }
+        let in_handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if in_handle.is_null() || in_handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let timeout = std::time::Duration::from_millis(timeout_ms.max(0) as u64);
+        match wait_for_vt_ready(in_handle, Some(timeout), false)? {
+            ConsoleReady::TimedOut => return Ok(None),
+            ConsoleReady::VtBytesReady | ConsoleReady::Resized => {}
+        }
+        let mut read_bytes = 0u32;
+        let ok = unsafe {
+            ReadFile(
+                in_handle,
+                guard.buf.as_mut_ptr(),
+                guard.buf.len() as u32,
+                &mut read_bytes,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if read_bytes == 0 {
+            return Ok(None);
+        }
+        guard.len = read_bytes as usize;
+        guard.pos = 1;
+        let b = guard.buf[0];
+        if guard.pos == guard.len {
+            guard.pos = 0;
+            guard.len = 0;
+        }
+        Ok(Some(b))
+    }
+}
+
+#[cfg(unix)]
+pub use unix_tty as tty;
+#[cfg(windows)]
+pub use win_tty as tty;
 
 #[cfg(test)]
 mod tests {
@@ -3423,7 +4370,10 @@ mod tests {
         state.apply_key(KeyEvent::Paste("/links".into()), &mut cb);
         assert_eq!(
             state.apply_key(KeyEvent::Enter, &mut cb),
-            ComposerOutcome::ScopeCapture { kind: ScopeKind::Tasks, text: "/links".into() }
+            ComposerOutcome::ScopeCapture {
+                kind: ScopeKind::Tasks,
+                text: "/links".into()
+            }
         );
     }
 
@@ -3526,30 +4476,20 @@ mod tests {
     fn omnibar_live_matches_submit_or_open_and_ctrl_s_forces_capture() {
         let mut state = ComposerState::new("Dec 3".into());
         let mut cb = MockCb::default();
+
+        // Capture-first Today mode: plain typing never triggers omnibar live search.
         for ch in "thin".chars() {
             state.apply_key(KeyEvent::Char(ch), &mut cb);
         }
-        assert_eq!(state.live_matches.len(), 1);
+        assert!(!state.is_omnibar_lookup_eligible());
+        assert!(state.live_matches.is_empty());
         assert_eq!(state.selected_match, None);
-
-        // Pressing Enter without arrowing down submits "thin" for natural recall-or-capture.
         assert_eq!(
             state.apply_key(KeyEvent::Enter, &mut cb),
             ComposerOutcome::Submit("thin".into())
         );
 
-        // Typing "thin" and pressing Down then Enter opens the selected hit directly.
-        for ch in "thin".chars() {
-            state.apply_key(KeyEvent::Char(ch), &mut cb);
-        }
-        state.apply_key(KeyEvent::Down, &mut cb);
-        assert_eq!(state.selected_match, Some(0));
-        assert!(matches!(
-            state.apply_key(KeyEvent::Enter, &mut cb),
-            ComposerOutcome::OpenSearchHit(_)
-        ));
-
-        // Typing "thin" and pressing Ctrl+S forces capture even when matches exist.
+        // Ctrl+S still forces capture directly.
         for ch in "thin".chars() {
             state.apply_key(KeyEvent::Char(ch), &mut cb);
         }
@@ -3557,6 +4497,18 @@ mod tests {
             state.apply_key(KeyEvent::CtrlS, &mut cb),
             ComposerOutcome::ForceCapture("thin".into())
         );
+
+        // Explicit `?` search (or Ctrl+R) triggers live search and opens the selected hit.
+        state.apply_key(KeyEvent::CtrlR, &mut cb);
+        for ch in "thin".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(state.live_matches.len(), 1);
+        assert_eq!(state.selected_match, Some(0));
+        assert!(matches!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::OpenSearchHit(_)
+        ));
     }
 
     #[test]
@@ -3629,7 +4581,10 @@ mod tests {
         }
         assert_eq!(state.picker_kind, Some(LinkPickerKind::Tag));
         assert!(state.live_matches.is_empty());
-        assert!(state.wiki_items.iter().any(|i| i.is_create && i.title == "Tes"));
+        assert!(state
+            .wiki_items
+            .iter()
+            .any(|i| i.is_create && i.title == "Tes"));
         state.apply_key(KeyEvent::Enter, &mut cb);
         assert_eq!(state.buffer, "Tag #Tes ");
 
@@ -3795,10 +4750,21 @@ mod tests {
         assert_eq!(state.buffer, "draft");
 
         state.apply_key(KeyEvent::Esc, &mut cb);
+        // Without has_undo, empty Esc is a silent no-op.
+        assert!(!state.has_undo);
         assert_eq!(
             state.apply_key(KeyEvent::Esc, &mut cb),
             ComposerOutcome::Continue
         );
+        assert!(state.notice.is_none());
+
+        // With has_undo, double Esc arms and triggers UndoLast.
+        state.set_has_undo(true);
+        assert_eq!(
+            state.apply_key(KeyEvent::Esc, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert!(state.notice.is_some());
         assert_eq!(
             state.apply_key(KeyEvent::Esc, &mut cb),
             ComposerOutcome::UndoLast
@@ -3908,7 +4874,7 @@ mod tests {
         };
         assert!(submitted.contains("[[20"), "got {submitted}");
 
-        // Multiline slash paste stays literal with no menu or date mutation
+        // Multiline slash paste stays literal via ForceCapture with no menu or date mutation
         state.apply_key(
             KeyEvent::Paste("/usr/local/bin\nrun tomorrow".into()),
             &mut cb,
@@ -3917,7 +4883,7 @@ mod tests {
         assert!(state.task_date.is_none());
         assert_eq!(
             state.apply_key(KeyEvent::Enter, &mut cb),
-            ComposerOutcome::Submit("/usr/local/bin\nrun tomorrow".into())
+            ComposerOutcome::ForceCapture("/usr/local/bin\nrun tomorrow".into())
         );
 
         // Alt+Left/Right navigates when prompt is empty, moves by word when non-empty
@@ -3991,7 +4957,10 @@ mod tests {
         let mut cb = MockCb::default();
 
         // Slack-style Up on empty buffer opens last entry for edit.
-        assert_eq!(state.apply_key(KeyEvent::Up, &mut cb), ComposerOutcome::EditLast);
+        assert_eq!(
+            state.apply_key(KeyEvent::Up, &mut cb),
+            ComposerOutcome::EditLast
+        );
 
         // Ctrl+P / Ctrl+N recall command history even from empty buffer.
         state.apply_key(KeyEvent::CtrlP, &mut cb);
@@ -4036,12 +5005,7 @@ mod tests {
         state.set_mode(ComposerMode::Today {
             date: "Dec 5".into(),
         });
-        state.enter_inline_edit(
-            "#1".into(),
-            "[ ] Review plan".into(),
-            true,
-            &mut cb,
-        );
+        state.enter_inline_edit("#1".into(), "[ ] Review plan".into(), true, &mut cb);
         assert!(state.is_inline_editing());
         assert!(state.filtered_commands().is_empty());
 
@@ -4398,5 +5362,243 @@ mod tests {
             ComposerOutcome::Continue
         );
         assert_eq!(state.buffer, "/meet Standup tomorrow 10:00 - 11:00");
+    }
+
+    #[test]
+    fn ctrl_g_during_inline_edit_preserves_edited_text_and_restores_scope_draft() {
+        let mut state = ComposerState::new("Dec 8".into());
+        let mut cb = MockCb::default();
+        state.enter_scope(scoped_tasks(2), "saved query".into(), &mut cb);
+        state.enter_inline_edit("#1".into(), "original".into(), false, &mut cb);
+        for ch in " edited".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(
+            state.apply_key(KeyEvent::CtrlG, &mut cb),
+            ComposerOutcome::OpenEditor("original edited".into())
+        );
+        assert!(!state.is_inline_editing());
+        assert_eq!(state.buffer, "saved query");
+    }
+
+    #[test]
+    fn vt_escape_decoding_ignores_unknown_alt_and_maps_ctrl_bf_and_delete_word_right() {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        fn decode_seq(bytes: &[u8]) -> Vec<KeyEvent> {
+            let q = RefCell::new(bytes.iter().copied().collect::<VecDeque<u8>>());
+            let mut out = Vec::new();
+            while !q.borrow().is_empty() {
+                let ev = tty_vt::read_key_event(
+                    || {
+                        Ok(match q.borrow_mut().pop_front() {
+                            Some(b) => tty_vt::ReadByte::Byte(b),
+                            None => tty_vt::ReadByte::Eof,
+                        })
+                    },
+                    |_ms| Ok(q.borrow_mut().pop_front()),
+                )
+                .unwrap();
+                if let Some(k) = ev {
+                    out.push(k);
+                }
+            }
+            out
+        }
+
+        // Unknown Alt+x and unknown SS3 ESC O P are ignored instead of firing Esc.
+        assert_eq!(decode_seq(b"\x1bx\x1bOPa"), vec![KeyEvent::Char('a')]);
+        // ESC B, ESC F, ESC d, ESC D, CSI 3;3~, Ctrl+B, Ctrl+F, Ctrl+Z, Ctrl+_.
+        assert_eq!(
+            decode_seq(b"\x1bB\x1bF\x1bd\x1bD\x1b[3;3~\x02\x06\x1a\x1f"),
+            vec![
+                KeyEvent::WordLeft,
+                KeyEvent::WordRight,
+                KeyEvent::DeleteWordRight,
+                KeyEvent::DeleteWordRight,
+                KeyEvent::DeleteWordRight,
+                KeyEvent::Left,
+                KeyEvent::Right,
+                KeyEvent::CtrlZ,
+                KeyEvent::CtrlZ,
+            ]
+        );
+    }
+
+    #[test]
+    fn in_buffer_draft_undo_ctrl_z_restores_edits_and_cleared_drafts() {
+        let mut state = ComposerState::new("Dec 8".into());
+        let mut cb = MockCb::default();
+
+        for ch in "hello world".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        state.apply_key(KeyEvent::CtrlW, &mut cb);
+        assert_eq!(state.buffer, "hello ");
+
+        // Ctrl+Z restores before Ctrl+W.
+        state.apply_key(KeyEvent::CtrlZ, &mut cb);
+        assert_eq!(state.buffer, "hello world");
+
+        // Esc clear can be undone with Ctrl+Z.
+        state.apply_key(KeyEvent::Esc, &mut cb);
+        assert!(state.buffer.is_empty());
+        state.apply_key(KeyEvent::CtrlZ, &mut cb);
+        assert_eq!(state.buffer, "hello world");
+
+        // Ctrl+C clear can also be undone with Ctrl+Z.
+        state.apply_key(KeyEvent::CtrlC, &mut cb);
+        assert!(state.buffer.is_empty());
+        state.apply_key(KeyEvent::CtrlZ, &mut cb);
+        assert_eq!(state.buffer, "hello world");
+
+        // DeleteWordRight from Home deletes "hello" and can be undone.
+        state.apply_key(KeyEvent::Home, &mut cb);
+        state.apply_key(KeyEvent::DeleteWordRight, &mut cb);
+        assert_eq!(state.buffer, " world");
+        state.apply_key(KeyEvent::CtrlZ, &mut cb);
+        assert_eq!(state.buffer, "hello world");
+
+        // Submit clears draft_undo.
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit("hello world".into())
+        );
+        state.apply_key(KeyEvent::CtrlZ, &mut cb);
+        assert!(state.buffer.is_empty());
+    }
+
+    #[test]
+    fn exact_width_wrap_and_unicode_display_width_render_cleanly() {
+        assert_eq!(char_display_width('a'), 1);
+        assert_eq!(char_display_width('\u{0301}'), 0); // combining acute
+        assert_eq!(char_display_width('\u{200D}'), 0); // ZWJ
+        assert_eq!(char_display_width('\u{FE0F}'), 0); // variation selector
+        assert_eq!(char_display_width('\u{1F4DD}'), 2); // 📝
+        assert_eq!(char_display_width('中'), 2);
+        assert_eq!(display_width("a\u{0301}📝中"), 5);
+
+        let mut state = ComposerState::new("Dec 8".into());
+        let mut cb = MockCb::default();
+        // Width 32, prompt_cols = 4 -> 28 ASCII chars makes used_cols == 32 (exact width).
+        for ch in "abcdefghijklmnopqrstuvwxyz12".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        let mut renderer = FrameRenderer::with_color(false);
+        let mut out = Vec::new();
+        renderer.render(&mut out, &state, 32).unwrap();
+        // Top hairline (1) + 2 rows reserved for wrapped input (2) + bottom hairline (1) + status (1) = 5.
+        assert_eq!(renderer.rendered_rows, 5);
+        assert_eq!(renderer.cursor_row_from_top, 2);
+    }
+
+    #[test]
+    fn cursor_motion_refreshes_popups_and_dismissed_date_phrase_is_granular() {
+        let mut state = ComposerState::new("Dec 8".into());
+        let mut cb = MockCb::default();
+
+        for ch in "See [[Thi]] tomorrow".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert!(state.wiki_items.is_empty());
+        // Moving cursor back inside `[[Thi]]` opens the wikilink picker.
+        state.apply_key(KeyEvent::WordLeft, &mut cb);
+        state.apply_key(KeyEvent::Left, &mut cb);
+        state.apply_key(KeyEvent::Left, &mut cb);
+        state.apply_key(KeyEvent::Left, &mut cb);
+        assert_eq!(state.picker_kind, Some(LinkPickerKind::Wikilink));
+        assert!(!state.wiki_items.is_empty());
+
+        // Moving back to end closes the wikilink picker.
+        state.apply_key(KeyEvent::End, &mut cb);
+        assert_eq!(state.picker_kind, None);
+
+        // Granular date dismissal: dismissing "tomorrow" still detects "Friday" typed later.
+        state.clear_buffer();
+        for ch in "[] review tomorrow".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert!(state.task_date.is_some());
+        state.apply_key(KeyEvent::Esc, &mut cb);
+        assert!(state.task_date.is_none());
+
+        for ch in " and ship Friday".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert!(state.task_date.is_some());
+        let ComposerOutcome::Submit(submitted) = state.apply_key(KeyEvent::Enter, &mut cb) else {
+            panic!("expected submit");
+        };
+        assert!(submitted.starts_with("[] review tomorrow and ship [["));
+    }
+
+    #[test]
+    fn scope_alt_nav_ctrl_e_and_delete_task_behave_accurately() {
+        let mut state = ComposerState::new("Dec 8".into());
+        let mut cb = MockCb::default();
+        state.enter_scope(scoped_tasks(3), String::new(), &mut cb);
+
+        // Empty Tasks scope: Delete and Ctrl+D emit ScopeDeleteTask for selected row.
+        assert_eq!(
+            state.apply_key(KeyEvent::Delete, &mut cb),
+            ComposerOutcome::ScopeDeleteTask { ref_id: "0".into() }
+        );
+        assert_eq!(
+            state.apply_key(KeyEvent::CtrlD, &mut cb),
+            ComposerOutcome::ScopeDeleteTask { ref_id: "0".into() }
+        );
+
+        // Non-empty Scope buffer: Alt+Left/Right move by word, not NavBack/NavForward.
+        for ch in "task 0001".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(
+            state.apply_key(KeyEvent::AltLeft, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert_eq!(state.cursor, 5);
+
+        // Select row 0 while cursor is in middle of buffer: first Ctrl+E moves cursor to EOL, second edits.
+        state.apply_key(KeyEvent::Down, &mut cb);
+        assert_eq!(
+            state.apply_key(KeyEvent::CtrlE, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert_eq!(state.cursor, state.buffer.len());
+        assert!(matches!(
+            state.apply_key(KeyEvent::CtrlE, &mut cb),
+            ComposerOutcome::ScopeEditItem(_)
+        ));
+    }
+
+    #[test]
+    fn insert_newline_smart_skips_empty_and_fenced_code_blocks() {
+        let mut state = ComposerState::new("Dec 8".into());
+        let mut cb = MockCb::default();
+
+        // Empty line 0 -> plain newline, not "\n  - ".
+        state.apply_key(KeyEvent::Newline, &mut cb);
+        assert_eq!(state.buffer, "\n");
+        state.clear_buffer();
+
+        // Line 0 starting with ``` -> plain newline.
+        for ch in "```rust".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        state.apply_key(KeyEvent::Newline, &mut cb);
+        assert_eq!(state.buffer, "```rust\n");
+        state.clear_buffer();
+
+        // Single-line slash paste triggers ForceCapture, and typing clears pasted_literal.
+        state.apply_key(KeyEvent::Paste("/usr/local/bin".into()), &mut cb);
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::ForceCapture("/usr/local/bin".into())
+        );
+
+        state.apply_key(KeyEvent::Paste("/tod".into()), &mut cb);
+        state.apply_key(KeyEvent::Char('o'), &mut cb);
+        assert!(!state.pasted_literal);
     }
 }

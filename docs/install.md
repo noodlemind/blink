@@ -16,8 +16,9 @@ blink
 What happens:
 
 1. npm installs the package, which already contains the native binary for every supported platform
-2. `bin/blink.js` selects and runs the binary matching your OS/arch
-3. No postinstall and no separate binary download
+2. On Unix, a best-effort `postinstall` replaces npm's `blink` shim with a direct symlink to `binaries/<platform>-<arch>/blink` when the package sits under `node_modules`
+3. `bin/blink.js` stays in the package and still launches that binary, so `npx` and `npm install --ignore-scripts` keep working
+4. The postinstall script does not download anything, and a symlink failure does not fail the install
 
 Supported platforms:
 
@@ -56,6 +57,26 @@ npm uninstall -g @noodlemind/blink
 npm install -g @clype/blink
 ```
 
+## Direct binary (no Node)
+
+Release assets on [noodlemind/blink](https://github.com/noodlemind/blink/releases) are `blink-macos-arm64`, `blink-macos-x86_64`, `blink-linux-x86_64`, and `blink-windows-x86_64.exe`.
+
+macOS and Linux, from a checkout:
+
+```bash
+sh scripts/install.sh
+```
+
+The script installs `blink` into `~/.local/bin`. Set `BLINK_INSTALL_DIR` to choose another directory, and `BLINK_VERSION` (for example `v0.9.0`) to pin a tag. The default is the latest release.
+
+Windows (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/install.ps1
+```
+
+That writes `blink.exe` under `%LOCALAPPDATA%\blink`.
+
 ## From source (developers)
 
 Requires [Rust](https://rustup.rs):
@@ -64,10 +85,10 @@ Requires [Rust](https://rustup.rs):
 git clone https://github.com/noodlemind/blink.git
 cd blink
 cargo build --release
-./target/release/blink "hello"
+./target/release/blink ++ "hello"
 ```
 
-When developing inside the repo, `bin/blink.js` automatically uses `target/release/blink` if present.
+When developing inside the repo, `bin/blink` checks `binaries/<os>-<arch>/blink`, then `target/release/blink`, then `target/debug/blink`. `bin/blink.js` uses the same order.
 
 ## Hotkeys
 

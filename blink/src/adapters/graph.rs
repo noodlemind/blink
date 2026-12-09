@@ -4,9 +4,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use blink_core::markdown::{
-    extract_links, extract_title, file_date, leading_spaces, normalize_node_key,
-    note_stem_title, parse_blocks, parse_entries, parse_frontmatter, strip_bullet_prefix,
-    strip_inline_code,
+    extract_links, extract_title, file_date, leading_spaces, normalize_node_key, note_stem_title,
+    parse_blocks, parse_entries, parse_frontmatter, strip_bullet_prefix,
 };
 #[cfg(not(feature = "sqlite-index"))]
 use blink_core::markdown::{is_zettel_content, unwrap_node_target};
@@ -336,7 +335,8 @@ pub fn linked_references_markdown(
             }
         }
         let blocks = parse_blocks(&content, &file);
-        let line_map: HashMap<u32, &str> = blocks.iter().map(|b| (b.line, b.text.as_str())).collect();
+        let line_map: HashMap<u32, &str> =
+            blocks.iter().map(|b| (b.line, b.text.as_str())).collect();
 
         for block in &blocks {
             let matches = extract_links(&block.text)
@@ -377,11 +377,11 @@ pub fn unlinked_references_markdown(
         return Ok(Vec::new());
     }
     let mut terms = Vec::new();
-    if title.trim().chars().count() >= 3 {
+    if is_eligible_unlinked_term(title) {
         terms.push(title.trim().to_string());
     }
     for a in aliases {
-        if a.trim().chars().count() >= 3 {
+        if is_eligible_unlinked_term(a) {
             terms.push(a.trim().to_string());
         }
     }
@@ -459,8 +459,15 @@ fn collect_immediate_children_str(lines: &[&str], source_line: u32) -> Vec<Strin
 }
 
 #[cfg(not(feature = "sqlite-index"))]
+fn is_eligible_unlinked_term(raw: &str) -> bool {
+    let t = raw.trim();
+    let count = t.chars().count();
+    count >= 3 || (count == 2 && t.chars().all(|c| c.is_ascii_uppercase()))
+}
+
+#[cfg(not(feature = "sqlite-index"))]
 fn line_is_unlinked_match(line: &str, term: &str, canonical: &str, aliases: &[String]) -> bool {
-    let cleaned = strip_inline_code(line);
+    let cleaned = strip_inline_code_byte_preserving(line);
     let mut linked = HashSet::new();
     for l in extract_links(&cleaned) {
         linked.insert(normalize_node_key(&l.target));
@@ -476,7 +483,8 @@ fn line_is_unlinked_match(line: &str, term: &str, canonical: &str, aliases: &[St
     find_whole_word_range(&cleaned, term).is_some()
 }
 
-/// Add `alias` to a Zettel Markdown note's YAML frontmatter atomically, avoiding duplicates.
+/// Add `alias` to a Zettel Markdown note's YAML frontmatter atomically, avoiding duplicates
+/// while preserving all existing frontmatter keys, ordering, and comments.
 pub fn add_alias_to_note_file(path: &Path, alias: &str) -> io::Result<Vec<String>> {
     let clean = alias.trim();
     if clean.is_empty() || clean.contains('\n') || clean.contains('\r') {
@@ -486,7 +494,7 @@ pub fn add_alias_to_note_file(path: &Path, alias: &str) -> io::Result<Vec<String
         ));
     }
     let raw = fs::read_to_string(path)?;
-    let (mut fm, body_start_idx) = parse_frontmatter(&raw);
+    let (mut fm, _) = parse_frontmatter(&raw);
     let canonical_title = fm.title.clone().unwrap_or_else(|| note_stem_title(path));
     let clean_norm = normalize_node_key(clean);
     if normalize_node_key(&canonical_title) == clean_norm
@@ -500,40 +508,82 @@ pub fn add_alias_to_note_file(path: &Path, alias: &str) -> io::Result<Vec<String
     fm.aliases.push(clean.to_string());
 
     let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut out = String::new();
-    out.push_str("---");
-    out.push_str(newline);
-    if let Some(id) = fm.id {
-        out.push_str(&format!("id: {id}{newline}"));
-    }
-    out.push_str(&format!(
-        "title: {}{newline}",
-        yaml_scalar(&canonical_title)
-    ));
-    if let Some(created) = fm.created {
-        out.push_str(&format!("created: {created}{newline}"));
-    }
-    if !fm.aliases.is_empty() {
-        let items: Vec<String> = fm.aliases.iter().map(|a| yaml_scalar(a)).collect();
-        out.push_str(&format!("aliases: [{}]{newline}", items.join(", ")));
-    }
-    if !fm.tags.is_empty() {
-        let items: Vec<String> = fm.tags.iter().map(|t| yaml_scalar(t)).collect();
-        out.push_str(&format!("tags: [{}]{newline}", items.join(", ")));
-    }
-    out.push_str("---");
-    out.push_str(newline);
+    let items: Vec<String> = fm.aliases.iter().map(|a| yaml_scalar(a)).collect();
+    let aliases_line = format!("aliases: [{}]", items.join(", "));
+    let lines: Vec<&str> = raw.lines().collect();
 
-    let body_lines: Vec<&str> = raw.lines().skip(body_start_idx).collect();
-    if !body_lines.is_empty() {
-        out.push_str(&body_lines.join(newline));
-        if raw.ends_with('\n') {
-            out.push_str(newline);
+    let end_idx = if lines.first().map(|l| l.trim()) == Some("---") {
+        lines
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(idx, l)| (l.trim() == "---").then_some(idx))
+    } else {
+        None
+    };
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 4);
+    if let Some(end) = end_idx {
+        let mut i = 0usize;
+        let mut replaced_aliases = false;
+        while i < end {
+            if i > 0 && !replaced_aliases {
+                let trimmed = lines[i].trim_start();
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    if k.trim() == "aliases" {
+                        let indent_len = lines[i].len() - trimmed.len();
+                        let indent = &lines[i][..indent_len];
+                        out_lines.push(format!("{indent}{aliases_line}"));
+                        i += 1;
+                        if v.trim().is_empty() {
+                            while i < end {
+                                let next_trimmed = lines[i].trim_start();
+                                let is_item = next_trimmed.starts_with("- ") || next_trimmed == "-";
+                                let is_blank_before_item = next_trimmed.is_empty()
+                                    && lines
+                                        .get(i + 1)
+                                        .is_some_and(|n| n.trim_start().starts_with("- "));
+                                if is_item || is_blank_before_item {
+                                    i += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        replaced_aliases = true;
+                        continue;
+                    }
+                }
+            }
+            out_lines.push(lines[i].to_string());
+            i += 1;
+        }
+        if !replaced_aliases {
+            out_lines.push(aliases_line);
+        }
+        for line in &lines[end..] {
+            out_lines.push((*line).to_string());
+        }
+    } else {
+        out_lines.push("---".to_string());
+        out_lines.push(format!("title: {}", yaml_scalar(&canonical_title)));
+        out_lines.push(aliases_line);
+        out_lines.push("---".to_string());
+        for line in lines {
+            out_lines.push(line.to_string());
         }
     }
 
+    let mut out = out_lines.join(newline);
+    if raw.ends_with('\n') || out_lines.is_empty() {
+        out.push_str(newline);
+    }
+
     let parent = path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "note path has no parent directory")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "note path has no parent directory",
+        )
     })?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(out.as_bytes())?;
@@ -571,12 +621,48 @@ fn file_display_label(path: &std::path::Path) -> String {
         .to_string()
 }
 
-/// Extract `[label](https?://...)` and bare `https?://...` URLs from a line of text.
+fn strip_inline_code_byte_preserving(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_code = false;
+    for ch in line.chars() {
+        if ch == '`' {
+            in_code = !in_code;
+            out.push(' ');
+        } else if in_code {
+            for _ in 0..ch.len_utf8() {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn strip_code_blocks_for_urls(text: &str) -> String {
+    let mut out_lines = Vec::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        out_lines.push(strip_inline_code_byte_preserving(line));
+    }
+    out_lines.join("\n")
+}
+
+/// Extract `[label](https?://...)` and bare `https?://...` URLs from text,
+/// skipping fenced/inline code and balancing parentheses inside URLs.
 pub fn extract_urls(text: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
-    let mut masked = text.to_string();
+    let clean_text = strip_code_blocks_for_urls(text);
+    let mut masked = clean_text.clone();
 
-    // Pass 1: Markdown links `[label](https?://...)`
+    // Pass 1: Markdown links `[label](https?://...)` with balanced parentheses
     let mut search_from = 0usize;
     while let Some(rel_open) = masked[search_from..].find('[') {
         let open = search_from + rel_open;
@@ -591,12 +677,28 @@ pub fn extract_urls(text: &str) -> Vec<(String, Option<String>)> {
             search_from = open + 1;
             continue;
         }
-        let Some(rel_close) = masked[url_start..].find(')') else {
-            break;
+        let mut depth = 1usize;
+        let mut close_opt = None;
+        for (off, ch) in masked[url_start..].char_indices() {
+            if ch.is_whitespace() {
+                break;
+            }
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+                if depth == 0 {
+                    close_opt = Some(url_start + off);
+                    break;
+                }
+            }
+        }
+        let Some(close) = close_opt else {
+            search_from = open + 1;
+            continue;
         };
-        let close = url_start + rel_close;
-        let label = text[open + 1..mid].trim();
-        let url = text[url_start..close].trim();
+        let label = clean_text[open + 1..mid].trim();
+        let url = clean_text[url_start..close].trim();
         if !url.is_empty() && !url.chars().any(char::is_whitespace) {
             out.push((
                 url.to_string(),
@@ -635,7 +737,7 @@ pub fn extract_urls(text: &str) -> Vec<(String, Option<String>)> {
             }
         }
         let raw = &masked[abs_start..abs_end];
-        let trimmed = raw.trim_end_matches(['.', ',', ';', ')', ']', '!']);
+        let trimmed = trim_bare_url_trailing(raw);
         if !trimmed.is_empty() && !out.iter().any(|(u, _)| u == trimmed) {
             out.push((trimmed.to_string(), None));
         }
@@ -643,6 +745,30 @@ pub fn extract_urls(text: &str) -> Vec<(String, Option<String>)> {
     }
 
     out
+}
+
+fn trim_bare_url_trailing(raw: &str) -> &str {
+    let mut end = raw.len();
+    loop {
+        let cur = &raw[..end];
+        let Some(last) = cur.chars().next_back() else {
+            break;
+        };
+        if matches!(last, '.' | ',' | ';' | ']' | '!' | '?') {
+            end -= last.len_utf8();
+            continue;
+        }
+        if last == ')' {
+            let opens = cur.bytes().filter(|&b| b == b'(').count();
+            let closes = cur.bytes().filter(|&b| b == b')').count();
+            if closes > opens {
+                end -= 1;
+                continue;
+            }
+        }
+        break;
+    }
+    &raw[..end]
 }
 
 /// Scan notebook Markdown files for saved web links (newest files first), optionally filtered by `query`.
@@ -668,6 +794,8 @@ pub fn list_saved_links(
         };
         let source_label = file_display_label(&file);
         let entries = parse_entries(&read.body, &file);
+        let entry_map: HashMap<&str, &blink_core::Entry> =
+            entries.iter().map(|e| (e.docid.as_str(), e)).collect();
         let blocks = parse_blocks(&read.body, &file);
         let line_map: HashMap<u32, &str> =
             blocks.iter().map(|b| (b.line, b.text.as_str())).collect();
@@ -682,9 +810,8 @@ pub fn list_saved_links(
                 .and_then(|pl| line_map.get(&pl).copied())
                 .map(extract_title)
                 .unwrap_or_default();
-            let entry_title = entries
-                .iter()
-                .find(|e| e.docid == block.docid)
+            let entry_title = entry_map
+                .get(block.docid.as_str())
                 .map(|e| e.title.as_str())
                 .unwrap_or("");
             let block_clean = strip_urls_for_context(&block.text);
@@ -752,7 +879,7 @@ pub fn link_unlinked_reference(
 ) -> Result<PathBuf, CoreError> {
     let line_res = reader.read(&ReadRequest::line_range(&hit.path, hit.line, hit.line, 0))?;
     let original = line_res.body;
-    let masked = strip_inline_code(&original);
+    let masked = strip_inline_code_byte_preserving(&original);
     let Some((start, end)) = find_whole_word_range(&masked, &hit.matched_term) else {
         return Err(CoreError::Conflict(
             "matched phrase no longer present on line".into(),
@@ -760,11 +887,12 @@ pub fn link_unlinked_reference(
     };
 
     let matched_slice = &original[start..end];
-    let replacement_link = if normalize_node_key(matched_slice) == normalize_node_key(canonical_title) {
-        format!("[[{canonical_title}]]")
-    } else {
-        format!("[[{canonical_title}|{matched_slice}]]")
-    };
+    let replacement_link =
+        if normalize_node_key(matched_slice) == normalize_node_key(canonical_title) {
+            format!("[[{canonical_title}]]")
+        } else {
+            format!("[[{canonical_title}|{matched_slice}]]")
+        };
 
     let mut updated = String::with_capacity(original.len() + canonical_title.len() + 4);
     updated.push_str(&original[..start]);
@@ -796,9 +924,24 @@ pub fn promote_block(
 
     let lines: Vec<&str> = res.body.lines().collect();
     let first_line = lines.first().copied().unwrap_or("");
-    let cleaned_root = extract_title(first_line);
+    let existing_cb_ref = crate::adapters::checkbox::extract_checkbox_ref(first_line);
+    let first_without_ref = crate::adapters::checkbox::hide_checkbox_ref(first_line);
+    let root_no_bullet =
+        strip_bullet_prefix(first_without_ref.trim_start()).unwrap_or(first_without_ref.trim());
+    let cb_marker = ["[ ] ", "[x] ", "[X] "]
+        .into_iter()
+        .find(|m| root_no_bullet.starts_with(m));
+    let cleaned_root = {
+        let t = extract_title(&first_without_ref);
+        t.strip_prefix("[ ] ")
+            .or_else(|| t.strip_prefix("[x] "))
+            .or_else(|| t.strip_prefix("[X] "))
+            .unwrap_or(&t)
+            .trim()
+            .to_string()
+    };
 
-    let title = title_override
+    let raw_title = title_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -809,6 +952,7 @@ pub fn promote_block(
                 cleaned_root.clone()
             }
         });
+    let title = sanitize_promote_title(&raw_title);
 
     let mut body_parts = Vec::new();
     if title_override.is_some() && !cleaned_root.is_empty() {
@@ -835,19 +979,28 @@ pub fn promote_block(
         aliases: Vec::new(),
     })?;
 
-    // Preserve any leading HH:MM timestamp on the daily bullet when linking back.
+    // Preserve any leading HH:MM timestamp or checkbox marker/+ref on the daily bullet when linking back.
     let no_bullet = strip_bullet_prefix(first_line.trim_start()).unwrap_or(first_line.trim());
-    let daily_replacement = if let Some(hhmm) = extract_hhmm_prefix(no_bullet) {
+    let daily_replacement = if let Some(marker) = cb_marker {
+        match existing_cb_ref {
+            Some(ref_id) => format!("- {marker}[[{title}]] ^{ref_id}"),
+            None => format!("- {marker}[[{title}]]"),
+        }
+    } else if let Some(hhmm) = extract_hhmm_prefix(no_bullet) {
         format!("- {hhmm} [[{title}]]")
     } else {
         format!("- [[{title}]]")
     };
 
-    mutator.mutate(&Mutation::ReplaceEntry {
+    if let Err(err) = mutator.mutate(&Mutation::ReplaceEntry {
         docid: resolved_id,
         expected_body: res.body,
         new_body: daily_replacement,
-    })?;
+    }) {
+        let _ = fs::remove_file(&created.path);
+        let _ = fs::remove_file(blink_core::paths::sidecar_path(&created.path));
+        return Err(err);
+    }
 
     Ok(PromoteReceipt {
         title,
@@ -855,6 +1008,21 @@ pub fn promote_block(
         source_path: res.path,
         note_docid: created.new_docid,
     })
+}
+
+fn sanitize_promote_title(raw: &str) -> String {
+    let cleaned = raw
+        .replace("[[", "")
+        .replace("]]", "")
+        .replace('|', "-")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        "Untitled Note".to_string()
+    } else {
+        cleaned
+    }
 }
 
 fn extract_hhmm_prefix(s: &str) -> Option<&str> {
@@ -873,22 +1041,34 @@ fn extract_hhmm_prefix(s: &str) -> Option<&str> {
 }
 
 fn find_whole_word_range(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    let trimmed_needle = needle.trim();
     let h_lower = haystack.to_ascii_lowercase();
-    let n_lower = needle.trim().to_ascii_lowercase();
+    let n_lower = trimmed_needle.to_ascii_lowercase();
     if n_lower.is_empty() || h_lower.len() != haystack.len() {
         return None;
     }
-    let bytes = h_lower.as_bytes();
+    let exact_case_acronym = trimmed_needle.chars().count() == 2
+        && trimmed_needle.chars().all(|c| c.is_ascii_uppercase());
     let mut start = 0usize;
     while let Some(rel) = h_lower[start..].find(&n_lower) {
         let abs = start + rel;
         let end = abs + n_lower.len();
-        let left_ok = abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
-        let right_ok = end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-        if left_ok && right_ok {
-            return Some((abs, end));
+        if haystack.is_char_boundary(abs) && haystack.is_char_boundary(end) {
+            let left_ok = haystack[..abs]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+            let right_ok = haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+            let case_ok = !exact_case_acronym || &haystack[abs..end] == trimmed_needle;
+            if left_ok && right_ok && case_ok {
+                return Some((abs, end));
+            }
         }
-        start = abs + 1;
+        let step = h_lower[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
     }
     None
 }
@@ -896,5 +1076,148 @@ fn find_whole_word_range(haystack: &str, needle: &str) -> Option<(usize, usize)>
 // Re-export helpers so dead-code warnings don't fire across feature splits.
 #[allow(dead_code)]
 fn _keep_imports_used() {
-    let _ = (file_date, leading_spaces, parse_blocks, parse_frontmatter, note_stem_title);
+    let _ = (
+        file_date,
+        leading_spaces,
+        parse_blocks,
+        parse_frontmatter,
+        note_stem_title,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blink_core::paths::NotebookPaths;
+    use blink_core::{CapturePort, CaptureRequest, MarkdownSubstrate};
+
+    #[test]
+    fn add_alias_preserves_custom_frontmatter_and_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(
+            &path,
+            "---\n# custom header comment\nid: 202612081000\ntitle: Auth Flow\nauthor: Alice\naliases:\n  - OAuth\ntags: [security]\n---\n\nBody text.\n",
+        )
+        .unwrap();
+
+        let aliases = add_alias_to_note_file(&path, "SSO").unwrap();
+        assert_eq!(aliases, vec!["OAuth", "SSO"]);
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("# custom header comment"));
+        assert!(updated.contains("author: Alice"));
+        assert!(updated.contains("aliases: [OAuth, SSO]"));
+        assert!(updated.contains("tags: [security]"));
+        assert!(updated.ends_with("Body text.\n"));
+    }
+
+    #[test]
+    fn link_unlinked_handles_utf8_inline_code_and_unicode_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = MarkdownSubstrate::new(NotebookPaths::new(dir.path().to_path_buf()));
+        let rec = sub
+            .capture(&CaptureRequest::raw(
+                "- Check `café 🚀` and “Rust” plus AI notes",
+            ))
+            .unwrap();
+
+        let hit = UnlinkedHit {
+            docid: rec.docid.clone(),
+            path: rec.filepath.clone(),
+            source_label: "today".into(),
+            line: rec.line_start,
+            line_text: rec.note_text.clone(),
+            matched_term: "Rust".into(),
+        };
+        link_unlinked_reference(&sub, &sub, &hit, "Rust").unwrap();
+        let content = fs::read_to_string(&rec.filepath).unwrap();
+        assert!(content.contains("`café 🚀` and “[[Rust]]” plus AI notes"));
+
+        assert!(find_whole_word_range("éRust", "Rust").is_none());
+        assert_eq!(find_whole_word_range("AI tools", "AI"), Some((0, 2)));
+        assert_eq!(find_whole_word_range("ai tools", "AI"), None);
+    }
+
+    #[test]
+    fn extract_urls_skips_code_and_balances_parens() {
+        let text = "See `https://ignored.example` and https://en.wikipedia.org/wiki/Rust_(programming_language) and (https://example.com/a(b)).\n```\nhttps://fenced.example\n```\n[Wiki](https://en.wikipedia.org/wiki/C_(programming_language))";
+        let urls = extract_urls(text);
+        assert_eq!(
+            urls,
+            vec![
+                (
+                    "https://en.wikipedia.org/wiki/C_(programming_language)".to_string(),
+                    Some("Wiki".to_string())
+                ),
+                (
+                    "https://en.wikipedia.org/wiki/Rust_(programming_language)".to_string(),
+                    None
+                ),
+                ("https://example.com/a(b)".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn promote_block_sanitizes_title_preserves_checkbox_and_rolls_back_on_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = MarkdownSubstrate::new(NotebookPaths::new(dir.path().to_path_buf()));
+        let rec = sub
+            .capture(&CaptureRequest::raw(
+                "- [ ] Design | Auth ]] flow ^a1b2c3d4e5f60718\n  - detail line",
+            ))
+            .unwrap();
+
+        let receipt = promote_block(&sub, &sub, &rec.docid, None).unwrap();
+        assert!(!receipt.title.contains('|'));
+        assert!(!receipt.title.contains("]]"));
+        assert!(!receipt.title.contains("[ ]"));
+        assert!(!receipt.title.contains('^'));
+        let daily = fs::read_to_string(&rec.filepath).unwrap();
+        assert!(daily.contains(&format!("- [ ] [[{}]] ^a1b2c3d4e5f60718", receipt.title)));
+
+        // CAS conflict on ReplaceEntry removes the newly created note file.
+        struct StaleReader(PathBuf, String);
+        impl ReadPort for StaleReader {
+            fn read(&self, _req: &ReadRequest) -> Result<blink_core::ReadResult, CoreError> {
+                Ok(blink_core::ReadResult {
+                    docid: Some(self.1.clone()),
+                    path: self.0.clone(),
+                    line_start: 1,
+                    line_end: 1,
+                    body: "- stale content that does not match disk".into(),
+                })
+            }
+            fn list_files(&self, _days: Option<u32>) -> Result<Vec<PathBuf>, CoreError> {
+                Ok(vec![])
+            }
+        }
+
+        let rec2 = sub
+            .capture(&CaptureRequest::raw("- Live entry on disk"))
+            .unwrap();
+        let notes_dir = sub.paths().notes_dir();
+        let count_before = fs::read_dir(&notes_dir).unwrap().count();
+        let stale = StaleReader(rec2.filepath.clone(), rec2.docid.clone());
+        let err = promote_block(&stale, &sub, &rec2.docid, Some("Orphan Cleanup")).unwrap_err();
+        assert!(matches!(err, CoreError::Conflict(_)));
+        let count_after = fs::read_dir(&notes_dir).unwrap().count();
+        assert_eq!(count_before, count_after);
+    }
+
+    #[cfg(not(feature = "sqlite-index"))]
+    #[test]
+    fn unlinked_references_allows_uppercase_acronyms() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = MarkdownSubstrate::new(NotebookPaths::new(dir.path().to_path_buf()));
+        sub.capture(&CaptureRequest::raw("- Using AI tools in IT today"))
+            .unwrap();
+        sub.capture(&CaptureRequest::raw("- Lowercase it should not match"))
+            .unwrap();
+
+        let ai_hits = unlinked_references_markdown(&sub, "AI", &[], None, 10).unwrap();
+        assert_eq!(ai_hits.len(), 1);
+        let it_hits = unlinked_references_markdown(&sub, "IT", &[], None, 10).unwrap();
+        assert_eq!(it_hits.len(), 1);
+    }
 }

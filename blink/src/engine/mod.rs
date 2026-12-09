@@ -2,10 +2,13 @@
 
 pub mod types;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::{fs, io};
 
+#[cfg(feature = "sqlite-index")]
+use blink_core::markdown::compute_docid;
 use blink_core::markdown::{
     file_date, normalize_node_key, parse_entries, parse_frontmatter, strip_bullet_prefix,
     unwrap_node_target,
@@ -81,12 +84,25 @@ impl Blink {
         &self.substrate
     }
 
+    pub fn set_sync_ttl(&self, ttl: Duration) {
+        #[cfg(feature = "sqlite-index")]
+        self.index.set_sync_ttl(ttl);
+        #[cfg(not(feature = "sqlite-index"))]
+        let _ = ttl;
+    }
+
+    pub fn invalidate_sync(&self) {
+        #[cfg(feature = "sqlite-index")]
+        self.index.invalidate_sync();
+    }
+
     pub fn capture(&self, text: &str) -> io::Result<NoteRef> {
         let expanded = dates::expand_natural_date_links(text, chrono::Local::now().date_naive());
         let rec = self
             .substrate
             .capture(&CaptureRequest::timestamped(expanded))
             .map_err(core_to_io_error)?;
+        self.invalidate_sync();
         Ok(map_capture_record(rec))
     }
 
@@ -96,6 +112,7 @@ impl Blink {
             .substrate
             .capture(&CaptureRequest::raw(expanded))
             .map_err(core_to_io_error)?;
+        self.invalidate_sync();
         Ok(map_capture_record(rec))
     }
 
@@ -113,11 +130,7 @@ impl Blink {
         Ok(map_capture_record(rec))
     }
 
-    pub fn capture_raw_for_date(
-        &self,
-        date: chrono::NaiveDate,
-        text: &str,
-    ) -> io::Result<NoteRef> {
+    pub fn capture_raw_for_date(&self, date: chrono::NaiveDate, text: &str) -> io::Result<NoteRef> {
         let expanded = dates::expand_natural_date_links(text, chrono::Local::now().date_naive());
         let rec = self
             .substrate
@@ -215,35 +228,54 @@ impl Blink {
         opts: RecallOptions,
     ) -> Result<Vec<SearchResult>, Box<dyn std::error::Error>> {
         if opts.no_index {
-            return ripgrep::search(&self.paths.active_notebook, &self.substrate, query, opts.limit);
+            return ripgrep::search(
+                &self.paths.active_notebook,
+                &self.substrate,
+                query,
+                opts.limit,
+            );
         }
 
-        if let Some(node_key) = is_single_tag_query(query).or_else(|| is_single_mention_query(query))
+        if let Some(node_key) =
+            is_single_tag_query(query).or_else(|| is_single_mention_query(query))
         {
-            let linked = if let Some(node) = self.resolve_node(node_key)? {
-                self.linked_references_for(&node.title, &node.aliases)?
-            } else {
-                let matching = self.list_nodes(node_key, 10)?;
-                if matching.is_empty() {
-                    self.linked_references_for(node_key, &[])?
+            #[cfg(feature = "sqlite-index")]
+            {
+                let linked =
+                    self.index
+                        .recall_linked_for_query(&self.substrate, node_key, opts.limit)?;
+                return Ok(linked
+                    .into_iter()
+                    .map(|hit| backlink_to_search_result(hit.into(), opts.explain))
+                    .collect());
+            }
+            #[cfg(not(feature = "sqlite-index"))]
+            {
+                let linked = if let Some(node) = self.resolve_node(node_key)? {
+                    self.linked_references_for(&node.title, &node.aliases)?
                 } else {
-                    let mut collected = Vec::new();
-                    let mut seen = HashSet::new();
-                    for node in matching {
-                        for hit in self.linked_references_for(&node.title, &node.aliases)? {
-                            if seen.insert((hit.source_path.clone(), hit.source_line)) {
-                                collected.push(hit);
+                    let matching = self.list_nodes(node_key, 10)?;
+                    if matching.is_empty() {
+                        self.linked_references_for(node_key, &[])?
+                    } else {
+                        let mut collected = Vec::new();
+                        let mut seen = HashSet::new();
+                        for node in matching {
+                            for hit in self.linked_references_for(&node.title, &node.aliases)? {
+                                if seen.insert((hit.source_path.clone(), hit.source_line)) {
+                                    collected.push(hit);
+                                }
                             }
                         }
+                        collected
                     }
-                    collected
-                }
-            };
-            return Ok(linked
-                .into_iter()
-                .take(opts.limit as usize)
-                .map(|hit| backlink_to_search_result(hit, opts.explain))
-                .collect());
+                };
+                return Ok(linked
+                    .into_iter()
+                    .take(opts.limit as usize)
+                    .map(|hit| backlink_to_search_result(hit, opts.explain))
+                    .collect());
+            }
         }
 
         #[cfg(feature = "sqlite-index")]
@@ -257,9 +289,7 @@ impl Blink {
 
         #[cfg(not(feature = "sqlite-index"))]
         {
-            let hits = self
-                .substrate
-                .find(&FindQuery::text(query, opts.limit))?;
+            let hits = self.substrate.find(&FindQuery::text(query, opts.limit))?;
             Ok(hits
                 .into_iter()
                 .map(|h| hit_to_result(h, opts.explain))
@@ -293,11 +323,7 @@ impl Blink {
         Ok(hits.into_iter().map(|h| hit_to_result(h, false)).collect())
     }
 
-    pub fn get(
-        &self,
-        docid: &str,
-        context: u32,
-    ) -> Result<GetResult, Box<dyn std::error::Error>> {
+    pub fn get(&self, docid: &str, context: u32) -> Result<GetResult, Box<dyn std::error::Error>> {
         #[cfg(feature = "sqlite-index")]
         if context == 0 {
             if let Ok(Some(hit)) = self.index.get_by_docid(&self.substrate, docid) {
@@ -308,13 +334,29 @@ impl Blink {
             }
         }
 
-        let res = self.substrate.read(&ReadRequest::docid(docid, context))?;
-        Ok(GetResult {
-            docid: res
-                .docid
-                .unwrap_or_else(|| docid.trim_start_matches('#').to_string()),
-            body: res.body,
-        })
+        match self.substrate.read(&ReadRequest::docid(docid, context)) {
+            Ok(res) => Ok(GetResult {
+                docid: res
+                    .docid
+                    .unwrap_or_else(|| docid.trim_start_matches('#').to_string()),
+                body: res.body,
+            }),
+            Err(read_err) => {
+                if let Ok(Some(task)) = self.find_checkbox_by_ref(docid) {
+                    let res = self.substrate.read(&ReadRequest::line_range(
+                        &task.path,
+                        task.line,
+                        task.line,
+                        context,
+                    ))?;
+                    return Ok(GetResult {
+                        docid: task.ref_id.chars().take(6).collect(),
+                        body: res.body,
+                    });
+                }
+                Err(read_err.into())
+            }
+        }
     }
 
     pub fn list_nodes(
@@ -343,7 +385,10 @@ impl Blink {
         }
         #[cfg(feature = "sqlite-index")]
         {
-            Ok(self.index.resolve_node(&self.substrate, clean)?.map(Into::into))
+            Ok(self
+                .index
+                .resolve_node(&self.substrate, clean)?
+                .map(Into::into))
         }
         #[cfg(not(feature = "sqlite-index"))]
         {
@@ -381,6 +426,24 @@ impl Blink {
             return Err("node name cannot be empty".into());
         }
 
+        #[cfg(feature = "sqlite-index")]
+        let (resolved, mut linked, unlinked) = {
+            let (res_opt, linked_raw, unlinked_raw) =
+                self.index.open_node_bundle(&self.substrate, clean, 5)?;
+            (
+                res_opt.map(Into::into),
+                linked_raw
+                    .into_iter()
+                    .map(Into::into)
+                    .collect::<Vec<BacklinkHit>>(),
+                unlinked_raw
+                    .into_iter()
+                    .map(Into::into)
+                    .collect::<Vec<UnlinkedHit>>(),
+            )
+        };
+
+        #[cfg(not(feature = "sqlite-index"))]
         let resolved = self.resolve_node(clean)?;
 
         let node = resolved.unwrap_or_else(|| NodeSummary {
@@ -402,24 +465,17 @@ impl Blink {
             None
         };
 
+        #[cfg(not(feature = "sqlite-index"))]
         let mut linked = self.linked_references_for(&node.title, &node.aliases)?;
-        for hit in &mut linked {
-            meeting::enrich_meeting_backlink_children(&self.substrate, hit);
-        }
 
-        #[cfg(feature = "sqlite-index")]
-        let unlinked: Vec<UnlinkedHit> = self
-            .index
-            .unlinked_references(
+        let mut meeting_cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        for hit in &mut linked {
+            meeting::enrich_meeting_backlink_children_cached(
                 &self.substrate,
-                &node.title,
-                &node.aliases,
-                node.path.as_deref(),
-                5,
-            )?
-            .into_iter()
-            .map(Into::into)
-            .collect();
+                hit,
+                &mut meeting_cache,
+            );
+        }
 
         #[cfg(not(feature = "sqlite-index"))]
         let unlinked: Vec<UnlinkedHit> = graph::unlinked_references_markdown(
@@ -482,7 +538,26 @@ impl Blink {
         query: &str,
         limit: u32,
     ) -> Result<Vec<SavedLink>, Box<dyn std::error::Error>> {
-        Ok(graph::list_saved_links(&self.substrate, query, limit)?)
+        #[cfg(feature = "sqlite-index")]
+        {
+            let urls = self.index.list_urls(&self.substrate, query, limit)?;
+            Ok(urls
+                .into_iter()
+                .map(|u| SavedLink {
+                    source_label: blink_index_sqlite::file_display_label(&u.path),
+                    docid: u.docid,
+                    path: u.path,
+                    line: u.line,
+                    url: u.url,
+                    label: u.label,
+                    context: u.context,
+                })
+                .collect())
+        }
+        #[cfg(not(feature = "sqlite-index"))]
+        {
+            Ok(graph::list_saved_links(&self.substrate, query, limit)?)
+        }
     }
 
     pub fn link_unlinked(
@@ -490,7 +565,8 @@ impl Blink {
         hit: &UnlinkedHit,
         canonical_title: &str,
     ) -> Result<PathBuf, CoreError> {
-        let path = graph::link_unlinked_reference(&self.substrate, &self.substrate, hit, canonical_title)?;
+        let path =
+            graph::link_unlinked_reference(&self.substrate, &self.substrate, hit, canonical_title)?;
         self.refresh_paths(std::slice::from_ref(&path));
         Ok(path)
     }
@@ -500,7 +576,8 @@ impl Blink {
         docid: &str,
         title_override: Option<&str>,
     ) -> Result<PromoteReceipt, CoreError> {
-        let receipt = graph::promote_block(&self.substrate, &self.substrate, docid, title_override)?;
+        let receipt =
+            graph::promote_block(&self.substrate, &self.substrate, docid, title_override)?;
         self.refresh_paths(&[receipt.note_path.clone(), receipt.source_path.clone()]);
         Ok(receipt)
     }
@@ -534,7 +611,11 @@ impl Blink {
     }
 
     pub fn flush_fallback(&self) -> io::Result<u32> {
-        flush_fallback(&self.paths, &self.substrate)
+        let count = flush_fallback(&self.paths, &self.substrate)?;
+        if count > 0 {
+            self.invalidate_sync();
+        }
+        Ok(count)
     }
 
     pub fn begin_session(&self, title: String) -> io::Result<SessionContext> {
@@ -542,11 +623,17 @@ impl Blink {
     }
 
     pub fn save_session(&self, ctx: &SessionContext) -> io::Result<()> {
-        session::save_session(&self.substrate, ctx)
+        session::save_session(&self.substrate, ctx)?;
+        self.invalidate_sync();
+        Ok(())
     }
 
     pub fn recover_sessions(&self) -> io::Result<u32> {
-        session::recover_all(&self.paths, &self.substrate)
+        let count = session::recover_all(&self.paths, &self.substrate)?;
+        if count > 0 {
+            self.invalidate_sync();
+        }
+        Ok(count)
     }
 
     pub fn list_meeting_suggestions(
@@ -554,6 +641,10 @@ impl Blink {
         query: &str,
         today: chrono::NaiveDate,
     ) -> Vec<MeetingSuggestion> {
+        #[cfg(feature = "sqlite-index")]
+        if let Ok(indexed) = self.index.list_meetings(&self.substrate) {
+            return suggestions_from_indexed_meetings(indexed, query, today);
+        }
         meeting::list_meeting_suggestions(&self.substrate, query, today)
     }
 
@@ -576,12 +667,19 @@ impl Blink {
         Ok(note.line_start)
     }
 
-    pub fn list_open_checkboxes(
-        &self,
-        opts: CheckboxListOptions,
-    ) -> io::Result<Vec<CheckboxItem>> {
-        let (items, migrated) =
-            checkbox::list_open(&self.substrate, &self.substrate, opts).map_err(core_to_io_error)?;
+    pub fn list_open_checkboxes(&self, opts: CheckboxListOptions) -> io::Result<Vec<CheckboxItem>> {
+        #[cfg(feature = "sqlite-index")]
+        if let Ok(tasks) = self
+            .index
+            .list_tasks(&self.substrate, false, Some(opts.days))
+        {
+            let mut items = indexed_tasks_to_checkbox_items(tasks);
+            checkbox::sort_chronologically(&mut items);
+            items.truncate(opts.limit as usize);
+            return Ok(items);
+        }
+        let (items, migrated) = checkbox::list_open(&self.substrate, &self.substrate, opts)
+            .map_err(core_to_io_error)?;
         self.refresh_paths(&migrated);
         Ok(items)
     }
@@ -607,11 +705,49 @@ impl Blink {
         self.list_scope_checkboxes(false, &self.load_task_order())
     }
 
+    pub fn find_checkbox_by_ref(&self, raw_ref: &str) -> io::Result<Option<CheckboxItem>> {
+        let needle = raw_ref
+            .trim()
+            .trim_start_matches('#')
+            .trim_start_matches('^')
+            .to_ascii_lowercase();
+        if !(4..=16).contains(&needle.len()) || !needle.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let items = self.list_scope_checkboxes(true, &[])?;
+        let mut exact = items
+            .iter()
+            .filter(|item| item.ref_id.eq_ignore_ascii_case(&needle))
+            .cloned()
+            .collect::<Vec<_>>();
+        if exact.len() == 1 {
+            return Ok(exact.pop());
+        }
+        if exact.len() > 1 {
+            return Ok(None);
+        }
+        let mut prefix = items
+            .into_iter()
+            .filter(|item| item.ref_id.to_ascii_lowercase().starts_with(&needle))
+            .collect::<Vec<_>>();
+        if prefix.len() == 1 {
+            Ok(prefix.pop())
+        } else {
+            Ok(None)
+        }
+    }
+
     pub(crate) fn list_scope_checkboxes(
         &self,
         include_done: bool,
         order: &[String],
     ) -> io::Result<Vec<CheckboxItem>> {
+        #[cfg(feature = "sqlite-index")]
+        if let Ok(tasks) = self.index.list_tasks(&self.substrate, include_done, None) {
+            let mut items = indexed_tasks_to_checkbox_items(tasks);
+            checkbox::sort_tasks(&mut items, order, |item| item);
+            return Ok(items);
+        }
         let opts = CheckboxListOptions {
             days: u32::MAX,
             limit: u32::MAX,
@@ -716,8 +852,7 @@ impl Blink {
     }
 
     pub fn complete_checkbox_item(&self, ref_or_text: &str) -> Result<CheckboxItem, CompleteError> {
-        self.complete_checkbox_receipt(ref_or_text)
-            .map(|r| r.item)
+        self.complete_checkbox_receipt(ref_or_text).map(|r| r.item)
     }
 
     pub fn complete_checkbox(&self, ref_or_text: &str) -> Result<(), CompleteError> {
@@ -742,9 +877,11 @@ impl Blink {
         })
     }
 
-    pub fn list_rollover_checkboxes(&self, today: chrono::NaiveDate) -> io::Result<Vec<CheckboxItem>> {
-        let open = checkbox::list_open_fast(&self.substrate, CheckboxListOptions::default())
-            .map_err(core_to_io_error)?;
+    pub fn list_rollover_checkboxes(
+        &self,
+        today: chrono::NaiveDate,
+    ) -> io::Result<Vec<CheckboxItem>> {
+        let open = self.list_open_checkboxes(CheckboxListOptions::default())?;
         Ok(open
             .into_iter()
             .filter(|item| {
@@ -770,7 +907,10 @@ impl Blink {
         }
         let note_path = match view.node.path.filter(|p| p.exists()) {
             Some(p) => p,
-            None => self.create_note(&view.node.title, "", Vec::new(), Vec::new())?.filepath,
+            None => {
+                self.create_note(&view.node.title, "", Vec::new(), Vec::new())?
+                    .filepath
+            }
         };
         let aliases = graph::add_alias_to_note_file(&note_path, clean_alias)?;
         self.refresh_paths(std::slice::from_ref(&note_path));
@@ -791,14 +931,179 @@ impl Blink {
 
     pub fn refresh_paths(&self, paths: &[PathBuf]) {
         #[cfg(feature = "sqlite-index")]
-        if blink_core::DerivedIndex::is_available(&self.index) {
-            for path in paths {
-                let _ = blink_core::DerivedIndex::refresh_file(&self.index, &self.substrate, path);
+        {
+            self.index.invalidate_sync();
+            if blink_core::DerivedIndex::is_available(&self.index) {
+                for path in paths {
+                    let _ =
+                        blink_core::DerivedIndex::refresh_file(&self.index, &self.substrate, path);
+                }
             }
         }
         #[cfg(not(feature = "sqlite-index"))]
         let _ = paths;
     }
+}
+
+#[cfg(feature = "sqlite-index")]
+fn indexed_tasks_to_checkbox_items(
+    mut tasks: Vec<blink_index_sqlite::IndexedTask>,
+) -> Vec<CheckboxItem> {
+    tasks.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+    let mut seen = HashSet::with_capacity(tasks.len());
+    tasks
+        .into_iter()
+        .map(|t| {
+            let ref_id = if seen.insert(t.ref_id.clone()) {
+                t.ref_id
+            } else {
+                compute_docid(&t.path, t.line, "")
+            };
+            CheckboxItem {
+                done: t.done,
+                priority: t.priority,
+                text: t.text,
+                path: t.path,
+                line: t.line,
+                ref_id,
+            }
+        })
+        .collect()
+}
+
+#[cfg(feature = "sqlite-index")]
+fn suggestions_from_indexed_meetings(
+    indexed: Vec<blink_index_sqlite::IndexedMeeting>,
+    query: &str,
+    today: chrono::NaiveDate,
+) -> Vec<MeetingSuggestion> {
+    use crate::adapters::meeting::MeetingSuggestionKind;
+    use std::cmp::Reverse;
+
+    let words: Vec<String> = meeting::normalize_meeting_key(query)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+
+    struct Row {
+        m: blink_index_sqlite::IndexedMeeting,
+        date: chrono::NaiveDate,
+        match_key: String,
+    }
+
+    let mut bucket1: Vec<Row> = Vec::new();
+    let mut bucket2: Vec<Row> = Vec::new();
+    let mut active_keys: HashSet<String> = HashSet::new();
+    let mut past_by_key: HashMap<String, Row> = HashMap::new();
+
+    for m in indexed {
+        let Ok(date) = chrono::NaiveDate::parse_from_str(&m.date, "%Y-%m-%d") else {
+            continue;
+        };
+        let match_key = meeting::normalize_meeting_key(&m.raw_title);
+        if !words.iter().all(|w| match_key.contains(w)) {
+            continue;
+        }
+        let row = Row { m, date, match_key };
+        if row.date > today {
+            active_keys.insert(row.match_key.clone());
+            bucket1.push(row);
+        } else if row.date == today {
+            active_keys.insert(row.match_key.clone());
+            if row.m.notes_count == 0 && !row.m.ended {
+                bucket1.push(row);
+            } else {
+                bucket2.push(row);
+            }
+        } else {
+            let replace = past_by_key
+                .get(&row.match_key)
+                .is_none_or(|prev| (row.date, row.m.line_start) > (prev.date, prev.m.line_start));
+            if replace {
+                past_by_key.insert(row.match_key.clone(), row);
+            }
+        }
+    }
+
+    bucket1.sort_by(|a, b| {
+        a.date
+            .cmp(&b.date)
+            .then_with(|| a.m.time_label.cmp(&b.m.time_label))
+            .then_with(|| a.m.line_start.cmp(&b.m.line_start))
+    });
+    bucket2.sort_by(|a, b| {
+        a.m.time_label
+            .cmp(&b.m.time_label)
+            .then_with(|| a.m.line_start.cmp(&b.m.line_start))
+    });
+
+    let mut bucket3: Vec<Row> = past_by_key
+        .into_values()
+        .filter(|r| !active_keys.contains(&r.match_key))
+        .collect();
+    bucket3.sort_by_key(|r| (Reverse(r.date), Reverse(r.m.line_start)));
+
+    let format_meta = |m: &blink_index_sqlite::IndexedMeeting, section: MeetingSection| -> String {
+        match (m.prep_count, m.notes_count) {
+            (0, 0) => section.label().to_string(),
+            (p, 0) => format!("{p} prep"),
+            (0, n) => format!("{n} notes"),
+            (p, n) => format!("{p} prep, {n} notes"),
+        }
+    };
+
+    let mut suggestions = Vec::new();
+    for r in bucket1 {
+        let section = if r.date > today {
+            MeetingSection::Prep
+        } else {
+            MeetingSection::Notes
+        };
+        let date_label =
+            meeting::format_relative_date_time(r.date, today, r.m.time_label.as_deref());
+        let meta = format_meta(&r.m, section);
+        suggestions.push(MeetingSuggestion {
+            kind: MeetingSuggestionKind::Existing {
+                path: r.m.path,
+                date: r.date,
+                meeting_line: r.m.line_start,
+                section,
+            },
+            raw_title: r.m.raw_title,
+            display_title: r.m.title,
+            date_label,
+            meta,
+        });
+    }
+    for r in bucket2 {
+        let section = MeetingSection::Notes;
+        let date_label =
+            meeting::format_relative_date_time(r.date, today, r.m.time_label.as_deref());
+        let meta = format_meta(&r.m, section);
+        suggestions.push(MeetingSuggestion {
+            kind: MeetingSuggestionKind::Existing {
+                path: r.m.path,
+                date: r.date,
+                meeting_line: r.m.line_start,
+                section,
+            },
+            raw_title: r.m.raw_title,
+            display_title: r.m.title,
+            date_label,
+            meta,
+        });
+    }
+    for r in bucket3 {
+        suggestions.push(MeetingSuggestion {
+            kind: MeetingSuggestionKind::RecurringTitle { last_date: r.date },
+            raw_title: r.m.raw_title,
+            display_title: r.m.title,
+            date_label: "\u{21bb}".to_string(),
+            meta: format!("last: {}", r.date.format("%b %-d")),
+        });
+    }
+
+    suggestions
 }
 
 impl Default for Blink {
@@ -856,11 +1161,7 @@ fn is_single_sigil_query(
     }
     if let Some(inner) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         let clean = inner.trim();
-        if clean.is_empty()
-            || clean.contains('[')
-            || clean.contains(']')
-            || clean.contains('\n')
-        {
+        if clean.is_empty() || clean.contains('[') || clean.contains(']') || clean.contains('\n') {
             return None;
         }
         return Some(clean);
@@ -944,9 +1245,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = Blink::with_home(dir.path().to_path_buf());
         engine.capture("facade note").unwrap();
-        let hits = engine
-            .recall("facade", RecallOptions::default())
-            .unwrap();
+        let hits = engine.recall("facade", RecallOptions::default()).unwrap();
         assert!(!hits.is_empty());
     }
 

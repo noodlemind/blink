@@ -145,7 +145,12 @@ impl ReadRequest {
         }
     }
 
-    pub fn line_range(path: impl Into<PathBuf>, line_start: u32, line_end: u32, context: u32) -> Self {
+    pub fn line_range(
+        path: impl Into<PathBuf>,
+        line_start: u32,
+        line_end: u32,
+        context: u32,
+    ) -> Self {
         Self {
             target: ReadTarget::LineRange {
                 path: path.into(),

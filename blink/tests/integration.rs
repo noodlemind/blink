@@ -113,7 +113,9 @@ fn zettel_create_promote_and_link_unlinked_roundtrip() {
     let rec = engine
         .capture("Fleeting thought on Zettelkasten\n  - atomic notes compound over time")
         .unwrap();
-    engine.capture("Unlinked mention of Atomic Notes here").unwrap();
+    engine
+        .capture("Unlinked mention of Atomic Notes here")
+        .unwrap();
 
     let promoted = engine
         .promote_block(&rec.docid, Some("Atomic Notes"))
@@ -145,9 +147,7 @@ fn hash_tag_recall_excludes_untagged_prose_and_unifies_nodes() {
         .capture("Just Testing the local script without a tag")
         .unwrap();
     engine.capture("Tracked item under #Testing").unwrap();
-    engine
-        .capture("Linked page reference [[Testing]]")
-        .unwrap();
+    engine.capture("Linked page reference [[Testing]]").unwrap();
 
     let nodes = engine.list_nodes("Testing", 10).unwrap();
     assert_eq!(nodes.len(), 1);
@@ -205,7 +205,10 @@ fn mentions_urls_and_future_day_scheduling_work_end_to_end() {
     assert_eq!(links[0].url, "https://confluence/domain/page/entity");
     assert!(links[0].context.contains("Review SER Data Conversion Plan"));
     let fts_url = engine
-        .recall("https://confluence/domain/page/entity", RecallOptions::default())
+        .recall(
+            "https://confluence/domain/page/entity",
+            RecallOptions::default(),
+        )
         .unwrap();
     assert_eq!(fts_url.len(), 1);
 
@@ -225,7 +228,9 @@ fn mentions_urls_and_future_day_scheduling_work_end_to_end() {
         .all(|r| !r.body.contains("Standup reminder for tomorrow")));
 
     // Partial prefix search (e.g. /search mich) matches @Michael & stemmed queries match
-    engine.capture("Follow up with @Michael on rollout").unwrap();
+    engine
+        .capture("Follow up with @Michael on rollout")
+        .unwrap();
     engine.capture("Testing tasks in progress").unwrap();
     let mich_hits = engine.recall("mich", RecallOptions::default()).unwrap();
     assert_eq!(mich_hits.len(), 1);
@@ -258,7 +263,9 @@ fn mentions_urls_and_future_day_scheduling_work_end_to_end() {
 
     let simpson_view = engine.open_node("@[Michael Simpson]").unwrap();
     assert_eq!(simpson_view.linked.len(), 1);
-    assert!(simpson_view.linked[0].line_text.contains("database cutover"));
+    assert!(simpson_view.linked[0]
+        .line_text
+        .contains("database cutover"));
 }
 
 #[test]
@@ -331,7 +338,12 @@ fn cli_home_command_cli_flag_and_tilde_expansion() {
 
     // `--home <override>` beats saved config
     let cap_override = Command::new(bin)
-        .args(["--home", &override_dir.path().to_string_lossy(), "++", "flag override note"])
+        .args([
+            "--home",
+            &override_dir.path().to_string_lossy(),
+            "++",
+            "flag override note",
+        ])
         .env("HOME", fake_home.path())
         .env("XDG_CONFIG_HOME", xdg_dir.path())
         .env_remove("BLINK_HOME")
