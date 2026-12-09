@@ -61,7 +61,7 @@ Capture writes the file before any index work. The CLI calls `Blink`; it does no
 | `blink meet [title]` | line session; EOF saves a non-empty buffer |
 | `blink open <query>` | top match in `$VISUAL` then `$EDITOR` (conflict-guarded writeback) |
 | `todo` / `task` / `todos` / `tasks` | list, add, or `done` |
-| `doc <op>` | structured document API: `put`, `get`, `amend`, `supersede`, `retire`, `list`, `search`, `links`, `trail`, `notebooks`, `batch` |
+| `doc <op>` | structured document API: `put`, `get`, `amend`, `supersede`, `retire`, `list`, `search`, `links`, `graph`, `path`, `trail`, `notebooks`, `batch` |
 | `--notebook <name\|path>` / `BLINK_NOTEBOOK` | target a named/hierarchical notebook (e.g. `project/repo`) or path |
 | `--json` / `--batch` / `--` | structured JSON envelope (`doc`, `--batch`, `--where`/`--prefix` search), NDJSON batch stream, stop option parsing |
 | `home`, `doctor`, `reindex`, `flush`, `ext` | store, diagnostics, index, fallback spool, external `blink-<name>` (forwards `--home`/`--notebook`) |

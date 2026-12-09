@@ -3,8 +3,11 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
+use blink::adapters::doc_graph::{render_dot, render_mermaid};
 use blink::adapters::trail::TrailEventInput;
-use blink::engine::{Blink, SupersedeRequest};
+use blink::engine::{
+    Blink, GraphDirection, GraphFormat, GraphQueryOptions, SupersedeRequest,
+};
 use blink_core::fs_safe::MAX_NOTE_BYTES;
 use blink_core::paths::resolve_blink_home;
 use blink_core::{CoreError, PropOp, YamlValue};
@@ -363,18 +366,91 @@ fn call_tool(
         }
         "blink_doc_links" => {
             let target = req_str(args, "target", nb)?;
-            let depth = args
-                .get("depth")
-                .and_then(Value::as_u64)
-                .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
-                .unwrap_or(1);
-            if depth == 0 {
-                return Err(tool_error("E_INVALID_INPUT", nb, "`depth` must be >= 1"));
-            }
+            let depth = parse_pos_u32(args.get("depth"), "depth", nb, 1)?;
+            let direction = parse_mcp_direction(args, nb)?;
+            let kinds = parse_mcp_kinds(args);
             let edges = engine
-                .doc_links(target, depth)
+                .doc_links_filtered(target, depth, direction, &kinds)
                 .map_err(|e| boxed_err_payload(nb, e))?;
             Ok(untrusted_ok(nb, json!({ "edges": edges })))
+        }
+        "blink_doc_graph" => {
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let depth = parse_pos_u32(args.get("depth"), "depth", nb, 1)?;
+            let limit = parse_pos_u32(args.get("limit"), "limit", nb, 200)?;
+            let direction = parse_mcp_direction(args, nb)?;
+            let format = parse_mcp_format(args, nb)?;
+            let kinds = parse_mcp_kinds(args);
+            let prefix = args
+                .get("prefix")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let where_filters = parse_filters(args.get("where"));
+            let orphans = args
+                .get("orphans")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let dangling = args
+                .get("dangling")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let cycles = args
+                .get("cycles")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let result = engine
+                .doc_graph(&GraphQueryOptions {
+                    target,
+                    depth,
+                    direction,
+                    kinds,
+                    prefix,
+                    where_filters,
+                    orphans,
+                    dangling,
+                    cycles,
+                    limit,
+                })
+                .map_err(|e| boxed_err_payload(nb, e))?;
+            let mut data = serde_json::to_value(&result)
+                .map_err(|e| tool_error("E_IO", nb, e.to_string()))?;
+            if let Some(obj) = data.as_object_mut() {
+                match format {
+                    GraphFormat::Mermaid => {
+                        obj.insert("format".into(), Value::String("mermaid".into()));
+                        obj.insert("rendered".into(), Value::String(render_mermaid(&result)));
+                    }
+                    GraphFormat::Dot => {
+                        obj.insert("format".into(), Value::String("dot".into()));
+                        obj.insert("rendered".into(), Value::String(render_dot(&result)));
+                    }
+                    GraphFormat::Json | GraphFormat::Text => {}
+                }
+            }
+            Ok(untrusted_ok(nb, data))
+        }
+        "blink_doc_path" => {
+            let from = req_str(args, "from", nb)?;
+            let to = req_str(args, "to", nb)?;
+            let max_depth = parse_pos_u32(
+                args.get("max_depth").or_else(|| args.get("depth")),
+                "max_depth",
+                nb,
+                6,
+            )?;
+            let direction = parse_mcp_direction(args, nb)?;
+            let kinds = parse_mcp_kinds(args);
+            let res = engine
+                .doc_path(from, to, direction, &kinds, max_depth)
+                .map_err(|e| boxed_err_payload(nb, e))?;
+            let data = serde_json::to_value(&res)
+                .map_err(|e| tool_error("E_IO", nb, e.to_string()))?;
+            Ok(untrusted_ok(nb, data))
         }
         "blink_doc_trail_append" => {
             let target = req_str(args, "target", nb)?.to_string();
@@ -555,7 +631,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "blink_doc_links",
-            "description": "Traverse body and frontmatter graph edges up to depth 5.",
+            "description": "Traverse body and frontmatter graph edges up to depth 5 with optional direction and edge kind filters.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -564,9 +640,54 @@ fn tool_definitions() -> Value {
                         "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)"
                     },
                     "target": { "type": "string" },
-                    "depth": { "type": "integer" }
+                    "depth": { "type": "integer" },
+                    "direction": { "type": "string", "enum": ["in", "out", "both"] },
+                    "kinds": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["target"]
+            }
+        },
+        {
+            "name": "blink_doc_graph",
+            "description": "Query a hydrated subgraph (or full notebook graph), export Mermaid/DOT, or check orphans, dangling links, and cycles.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "notebook": {
+                        "type": "string",
+                        "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)"
+                    },
+                    "target": { "type": "string" },
+                    "depth": { "type": "integer" },
+                    "direction": { "type": "string", "enum": ["in", "out", "both"] },
+                    "kinds": { "type": "array", "items": { "type": "string" } },
+                    "prefix": { "type": "string" },
+                    "where": { "type": "object" },
+                    "format": { "type": "string", "enum": ["json", "mermaid", "dot"] },
+                    "orphans": { "type": "boolean" },
+                    "dangling": { "type": "boolean" },
+                    "cycles": { "type": "boolean" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "blink_doc_path",
+            "description": "Find shortest path between two documents or targets with optional direction and edge kind filters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "notebook": {
+                        "type": "string",
+                        "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)"
+                    },
+                    "from": { "type": "string" },
+                    "to": { "type": "string" },
+                    "max_depth": { "type": "integer" },
+                    "direction": { "type": "string", "enum": ["in", "out", "both"] },
+                    "kinds": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["from", "to"]
             }
         },
         {
@@ -785,6 +906,69 @@ fn parse_filters(val: Option<&Value>) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+fn parse_pos_u32(val: Option<&Value>, field: &str, nb: &str, default: u32) -> Result<u32, Value> {
+    let Some(v) = val else {
+        return Ok(default);
+    };
+    let n = v
+        .as_u64()
+        .ok_or_else(|| tool_error("E_INVALID_INPUT", nb, format!("`{field}` must be an integer")))?;
+    if n == 0 {
+        return Err(tool_error(
+            "E_INVALID_INPUT",
+            nb,
+            format!("`{field}` must be >= 1"),
+        ));
+    }
+    Ok(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+fn parse_mcp_kinds(args: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = args.get("kinds").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    if let Some(single) = args
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(single.to_string());
+    }
+    out
+}
+
+fn parse_mcp_direction(args: &Value, nb: &str) -> Result<GraphDirection, Value> {
+    match args.get("direction").and_then(Value::as_str) {
+        None => Ok(GraphDirection::Both),
+        Some(raw) => GraphDirection::parse(raw).ok_or_else(|| {
+            tool_error(
+                "E_INVALID_INPUT",
+                nb,
+                format!("invalid `direction` `{raw}` (expected in|out|both)"),
+            )
+        }),
+    }
+}
+
+fn parse_mcp_format(args: &Value, nb: &str) -> Result<GraphFormat, Value> {
+    match args.get("format").and_then(Value::as_str) {
+        None => Ok(GraphFormat::Json),
+        Some(raw) => GraphFormat::parse(raw).ok_or_else(|| {
+            tool_error(
+                "E_INVALID_INPUT",
+                nb,
+                format!("invalid `format` `{raw}` (expected json|mermaid|dot)"),
+            )
+        }),
+    }
 }
 
 fn write_json_line(writer: &mut io::BufWriter<io::StdoutLock<'_>>, val: &Value) -> io::Result<()> {

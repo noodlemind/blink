@@ -971,3 +971,224 @@ fn cli_hardening_sealed_trails_flags_batch_utf8_and_registry() {
         assert_eq!(fs::read_to_string(&out_file).unwrap(), "project/api");
     }
 }
+
+#[test]
+fn doc_graph_filtered_links_exports_hygiene_and_shortest_path() {
+    let home = tempfile::tempdir().unwrap();
+
+    // Build a small typed graph across 4 docs + 1 orphan:
+    // g/a --wikilink--> g/b --fm:supersedes--> g/c --fm:related--> g/a (cycle!)
+    // g/a also links to [[Missing Ref]] (dangling wikilink) and #tagonly (should NOT count as dangling by default)
+    let docs = [
+        (
+            "notes/ga.md",
+            "---\nid: g/a\ntitle: \"Alpha Node\"\nkind: plan\nstatus: active\n---\n\nRefs [[Beta Node]] [[Missing Ref]] #tagonly\n",
+        ),
+        (
+            "notes/gb.md",
+            "---\nid: g/b\ntitle: \"Beta Node\"\nkind: learning\nstatus: active\nsupersedes: g/c\n---\n\nbody b\n",
+        ),
+        (
+            "notes/gc.md",
+            "---\nid: g/c\ntitle: \"Gamma Node\"\nkind: learning\nstatus: retired\nrelated: g/a\n---\n\nbody c\n",
+        ),
+        (
+            "notes/orphan.md",
+            "---\nid: g/orphan\ntitle: \"Orphan Node\"\nkind: note\nstatus: draft\n---\n\nstandalone\n",
+        ),
+    ];
+    for (p, body) in docs {
+        let out = run_blink(
+            home.path(),
+            &["--json", "doc", "put", p, "--expect-rev", "none"],
+            Some(body),
+        );
+        assert_eq!(out.status.code(), Some(0), "put {p} failed");
+    }
+
+    // 1. Filtered `doc links --direction out|in --kind ...`
+    let out_fm = run_blink(
+        home.path(),
+        &[
+            "--json",
+            "doc",
+            "links",
+            "g/b",
+            "--direction",
+            "out",
+            "--kind",
+            "fm:*",
+        ],
+        None,
+    );
+    assert_eq!(out_fm.status.code(), Some(0));
+    let out_edges = parse_stdout_json(&out_fm)["data"]["edges"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(out_edges.len(), 1);
+    assert_eq!(out_edges[0]["kind"], "fm:supersedes");
+    assert_eq!(out_edges[0]["dst_path"], "notes/gc.md");
+
+    let in_wiki = run_blink(
+        home.path(),
+        &[
+            "--json",
+            "doc",
+            "links",
+            "g/b",
+            "--direction",
+            "in",
+            "--kind",
+            "wikilink",
+        ],
+        None,
+    );
+    assert_eq!(in_wiki.status.code(), Some(0));
+    let in_edges = parse_stdout_json(&in_wiki)["data"]["edges"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(in_edges.len(), 1);
+    assert_eq!(in_edges[0]["src_path"], "notes/ga.md");
+
+    // 2. Hydrated `doc graph` with hygiene (--orphans --dangling --cycles)
+    let full_graph = run_blink(
+        home.path(),
+        &[
+            "--json",
+            "doc",
+            "graph",
+            "--orphans",
+            "--dangling",
+            "--cycles",
+        ],
+        None,
+    );
+    assert_eq!(full_graph.status.code(), Some(0));
+    let g_data = &parse_stdout_json(&full_graph)["data"];
+    let nodes = g_data["nodes"].as_array().unwrap();
+    let alpha = nodes
+        .iter()
+        .find(|n| n["stable_id"] == "g/a")
+        .expect("alpha node hydrated");
+    assert_eq!(alpha["kind"], "plan");
+    assert_eq!(alpha["status"], "active");
+    assert_eq!(alpha["resolved"], true);
+
+    let orphans = g_data["orphans"].as_array().unwrap();
+    assert_eq!(orphans.len(), 1);
+    assert_eq!(orphans[0]["rel_path"], "notes/orphan.md");
+
+    let dangling = g_data["dangling"].as_array().unwrap();
+    assert_eq!(dangling.len(), 1);
+    assert_eq!(dangling[0]["kind"], "wikilink");
+    assert_eq!(dangling[0]["dst"], "missing ref");
+
+    let cycles = g_data["cycles"].as_array().unwrap();
+    assert_eq!(cycles.len(), 1);
+    let cyc: Vec<&str> = cycles[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(cyc, vec!["notes/ga.md", "notes/gb.md", "notes/gc.md"]);
+
+    // 3. Mermaid & DOT exports (raw text + --json rendered envelope)
+    let mmd_raw = run_blink(
+        home.path(),
+        &["doc", "graph", "g/a", "--depth", "2", "--format", "mermaid"],
+        None,
+    );
+    assert_eq!(mmd_raw.status.code(), Some(0));
+    let mmd_text = String::from_utf8_lossy(&mmd_raw.stdout);
+    assert!(mmd_text.starts_with("flowchart LR"));
+    assert!(mmd_text.contains("Alpha Node (notes/ga.md)"));
+
+    let dot_json = run_blink(
+        home.path(),
+        &["--json", "doc", "graph", "g/a", "--format", "dot"],
+        None,
+    );
+    assert_eq!(dot_json.status.code(), Some(0));
+    let dot_data = &parse_stdout_json(&dot_json)["data"];
+    assert_eq!(dot_data["format"], "dot");
+    assert!(dot_data["rendered"]
+        .as_str()
+        .unwrap()
+        .starts_with("digraph blink {"));
+
+    // 4. Shortest path (`doc path`) — directed vs kind-filtered vs unreachable
+    let path_ok = run_blink(
+        home.path(),
+        &["--json", "doc", "path", "g/a", "g/c", "--direction", "out"],
+        None,
+    );
+    assert_eq!(path_ok.status.code(), Some(0));
+    let p_data = &parse_stdout_json(&path_ok)["data"];
+    assert_eq!(p_data["found"], true);
+    assert_eq!(p_data["hops"], 2);
+    assert_eq!(p_data["edges"].as_array().unwrap().len(), 2);
+
+    let path_blocked = run_blink(
+        home.path(),
+        &[
+            "--json",
+            "doc",
+            "path",
+            "g/a",
+            "g/c",
+            "--direction",
+            "out",
+            "--kind",
+            "wikilink",
+        ],
+        None,
+    );
+    assert_eq!(path_blocked.status.code(), Some(0));
+    assert_eq!(parse_stdout_json(&path_blocked)["data"]["found"], false);
+
+    // 5. Batch `graph` and `path` + invalid strict flags
+    let batch_payload = concat!(
+        "{\"id\":\"g1\",\"op\":\"graph\",\"args\":{\"target\":\"g/a\",\"direction\":\"out\",\"format\":\"mermaid\",\"kinds\":[\"wikilink\",\"fm:*\"]}}\n",
+        "{\"id\":\"p1\",\"op\":\"path\",\"args\":{\"from\":\"g/a\",\"to\":\"g/c\",\"direction\":\"out\"}}\n",
+    );
+    let batch_out = run_blink_bytes(home.path(), &["--batch"], batch_payload.as_bytes());
+    assert_eq!(batch_out.status.code(), Some(0));
+    let batch_lines: Vec<Value> = String::from_utf8_lossy(&batch_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(batch_lines.len(), 2);
+    assert_eq!(batch_lines[0]["data"]["format"], "mermaid");
+    assert!(batch_lines[0]["data"]["rendered"]
+        .as_str()
+        .unwrap()
+        .contains("flowchart LR"));
+    assert_eq!(batch_lines[1]["data"]["hops"], 2);
+
+    let bad_dir = run_blink(
+        home.path(),
+        &["--json", "doc", "graph", "--direction", "sideways"],
+        None,
+    );
+    assert_eq!(bad_dir.status.code(), Some(2));
+    assert_eq!(parse_stdout_json(&bad_dir)["error"]["code"], "E_USAGE");
+
+    let bad_fmt = run_blink(
+        home.path(),
+        &["--json", "doc", "graph", "--format=yaml"],
+        None,
+    );
+    assert_eq!(bad_fmt.status.code(), Some(2));
+    assert_eq!(parse_stdout_json(&bad_fmt)["error"]["code"], "E_USAGE");
+
+    let empty_kind = run_blink(
+        home.path(),
+        &["--json", "doc", "links", "g/a", "--kind="],
+        None,
+    );
+    assert_eq!(empty_kind.status.code(), Some(2));
+    assert_eq!(parse_stdout_json(&empty_kind)["error"]["code"], "E_USAGE");
+}

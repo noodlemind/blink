@@ -711,3 +711,48 @@ fn hardening_prefix_boundary_case_insensitive_supersedes_delete_cleanup_and_trig
     assert_eq!(recovered_hits.len(), 1);
     assert_eq!(recovered_hits[0].rel_path, "learnings-other/b.md");
 }
+
+#[test]
+fn filtered_edge_traversal_and_graph_snapshot_work() {
+    use blink_index_sqlite::EdgeDirection;
+
+    let (sub, idx, _guard) = setup();
+    sub.mutate(&Mutation::PutFile {
+        path: std::path::PathBuf::from("notes/plan.md"),
+        content: "---\nid: p/1\ntitle: \"Plan 1\"\nkind: plan\n---\n\nSee [[Target Doc]] #ops\n".into(),
+        expect_rev: None,
+        create_only: true,
+    })
+    .unwrap();
+    sub.mutate(&Mutation::PutFile {
+        path: std::path::PathBuf::from("notes/target.md"),
+        content: "---\nid: d/1\ntitle: \"Target Doc\"\nsupersedes: p/1\n---\n\nbody\n".into(),
+        expect_rev: None,
+        create_only: true,
+    })
+    .unwrap();
+    idx.rebuild(&sub).unwrap();
+
+    // Outgoing from plan.md sees wikilink + tag (2 edges), incoming sees fm:supersedes from target.md (1 edge)
+    let out_all = idx
+        .file_edges_filtered(&sub, "p/1", 1, EdgeDirection::Out, &[])
+        .unwrap();
+    assert_eq!(out_all.len(), 2);
+
+    let out_wiki = idx
+        .file_edges_filtered(&sub, "p/1", 1, EdgeDirection::Out, &["wikilink".into()])
+        .unwrap();
+    assert_eq!(out_wiki.len(), 1);
+    assert_eq!(out_wiki[0].dst_path.as_deref(), Some("notes/target.md"));
+
+    let in_fm = idx
+        .file_edges_filtered(&sub, "p/1", 1, EdgeDirection::In, &["fm:*".into()])
+        .unwrap();
+    assert_eq!(in_fm.len(), 1);
+    assert_eq!(in_fm[0].src_path, "notes/target.md");
+    assert_eq!(in_fm[0].kind, "fm:supersedes");
+
+    let snap = idx.load_graph_snapshot(&sub).unwrap();
+    assert_eq!(snap.nodes.len(), 2);
+    assert_eq!(snap.edges.len(), 3);
+}

@@ -161,6 +161,7 @@ CREATE TABLE IF NOT EXISTS edges (
 );
 
 CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst, kind);
+CREATE INDEX IF NOT EXISTS idx_edges_dst_path ON edges(dst_path, kind);
 CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_path, kind);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
@@ -326,6 +327,45 @@ pub struct IndexedEdge {
     pub kind: String,
     pub dst: String,
     pub dst_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeDirection {
+    Out,
+    In,
+    Both,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedGraphNode {
+    pub rel_path: String,
+    pub stable_id: Option<String>,
+    pub title: String,
+    pub fm_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexedGraphSnapshot {
+    pub nodes: Vec<IndexedGraphNode>,
+    pub edges: Vec<IndexedEdge>,
+    pub aliases: Vec<(String, String)>,
+}
+
+pub fn edge_kind_matches(edge_kind: &str, filter_kinds: &[String]) -> bool {
+    if filter_kinds.is_empty() {
+        return true;
+    }
+    let ek = edge_kind.trim().to_ascii_lowercase();
+    filter_kinds.iter().any(|raw| {
+        let f = raw.trim().to_ascii_lowercase();
+        if f.is_empty() {
+            false
+        } else if let Some(prefix) = f.strip_suffix('*') {
+            ek.starts_with(prefix)
+        } else {
+            ek == f
+        }
+    })
 }
 
 pub type NodeBundle = (Option<NodeSummary>, Vec<BacklinkHit>, Vec<UnlinkedHit>);
@@ -681,6 +721,17 @@ impl SqliteIndex {
         target_rel_or_id: &str,
         depth: u32,
     ) -> Result<Vec<IndexedEdge>, IndexError> {
+        self.file_edges_filtered(reader, target_rel_or_id, depth, EdgeDirection::Both, &[])
+    }
+
+    pub fn file_edges_filtered(
+        &self,
+        reader: &dyn ReadPort,
+        target_rel_or_id: &str,
+        depth: u32,
+        direction: EdgeDirection,
+        kinds: &[String],
+    ) -> Result<Vec<IndexedEdge>, IndexError> {
         let trimmed = target_rel_or_id.trim();
         if trimmed.is_empty() {
             return Ok(Vec::new());
@@ -726,18 +777,34 @@ impl SqliteIndex {
                 frontier.push(norm);
             }
 
+            let sql = match direction {
+                EdgeDirection::Out => {
+                    "SELECT src_path, src_line, kind, dst, dst_path
+                     FROM edges
+                     WHERE src_path = ?1
+                     ORDER BY src_path ASC, src_line ASC, kind ASC, dst ASC"
+                }
+                EdgeDirection::In => {
+                    "SELECT src_path, src_line, kind, dst, dst_path
+                     FROM edges
+                     WHERE dst_path = ?1 OR (dst_path IS NULL AND dst = ?1)
+                     ORDER BY src_path ASC, src_line ASC, kind ASC, dst ASC"
+                }
+                EdgeDirection::Both => {
+                    "SELECT src_path, src_line, kind, dst, dst_path
+                     FROM edges
+                     WHERE src_path = ?1 OR dst_path = ?1 OR dst = ?1
+                     ORDER BY src_path ASC, src_line ASC, kind ASC, dst ASC"
+                }
+            };
+
             for _ in 0..max_depth {
                 if frontier.is_empty() {
                     break;
                 }
                 let mut next_frontier = Vec::new();
                 for node in &frontier {
-                    let mut stmt = store.conn.prepare(
-                        "SELECT src_path, src_line, kind, dst, dst_path
-                         FROM edges
-                         WHERE src_path = ?1 OR dst_path = ?1 OR dst = ?1
-                         ORDER BY src_path ASC, src_line ASC, kind ASC, dst ASC",
-                    )?;
+                    let mut stmt = store.conn.prepare(sql)?;
                     let rows = stmt.query_map(params![node], |row| {
                         Ok(IndexedEdge {
                             src_path: row.get(0)?,
@@ -749,6 +816,9 @@ impl SqliteIndex {
                     })?;
                     for edge_res in rows {
                         let edge = edge_res?;
+                        if !edge_kind_matches(&edge.kind, kinds) {
+                            continue;
+                        }
                         let key = (
                             edge.src_path.clone(),
                             edge.src_line,
@@ -756,15 +826,33 @@ impl SqliteIndex {
                             edge.dst.clone(),
                         );
                         if seen_edges.insert(key) {
-                            if seen_nodes.insert(edge.src_path.clone()) {
-                                next_frontier.push(edge.src_path.clone());
-                            }
-                            if let Some(ref dp) = edge.dst_path {
-                                if seen_nodes.insert(dp.clone()) {
-                                    next_frontier.push(dp.clone());
+                            match direction {
+                                EdgeDirection::Out => {
+                                    if let Some(ref dp) = edge.dst_path {
+                                        if seen_nodes.insert(dp.clone()) {
+                                            next_frontier.push(dp.clone());
+                                        }
+                                    } else if seen_nodes.insert(edge.dst.clone()) {
+                                        next_frontier.push(edge.dst.clone());
+                                    }
                                 }
-                            } else if seen_nodes.insert(edge.dst.clone()) {
-                                next_frontier.push(edge.dst.clone());
+                                EdgeDirection::In => {
+                                    if seen_nodes.insert(edge.src_path.clone()) {
+                                        next_frontier.push(edge.src_path.clone());
+                                    }
+                                }
+                                EdgeDirection::Both => {
+                                    if seen_nodes.insert(edge.src_path.clone()) {
+                                        next_frontier.push(edge.src_path.clone());
+                                    }
+                                    if let Some(ref dp) = edge.dst_path {
+                                        if seen_nodes.insert(dp.clone()) {
+                                            next_frontier.push(dp.clone());
+                                        }
+                                    } else if seen_nodes.insert(edge.dst.clone()) {
+                                        next_frontier.push(edge.dst.clone());
+                                    }
+                                }
                             }
                             out.push(edge);
                         }
@@ -773,7 +861,82 @@ impl SqliteIndex {
                 frontier = next_frontier;
             }
 
+            out.sort_by(|a, b| {
+                a.src_path
+                    .cmp(&b.src_path)
+                    .then_with(|| a.src_line.cmp(&b.src_line))
+                    .then_with(|| a.kind.cmp(&b.kind))
+                    .then_with(|| a.dst.cmp(&b.dst))
+            });
             Ok(out)
+        })
+    }
+
+    pub fn load_graph_snapshot(&self, reader: &dyn ReadPort) -> Result<IndexedGraphSnapshot, IndexError> {
+        self.with_synced_store(reader, |store| {
+            let mut nodes = Vec::new();
+            {
+                let mut stmt = store.conn.prepare(
+                    "SELECT rel_path, stable_id, title, fm_json FROM files ORDER BY rel_path ASC",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok(IndexedGraphNode {
+                        rel_path: row.get(0)?,
+                        stable_id: row.get(1)?,
+                        title: row.get(2)?,
+                        fm_json: row.get(3)?,
+                    })
+                })?;
+                for r in rows {
+                    nodes.push(r?);
+                }
+            }
+
+            let mut edges = Vec::new();
+            {
+                let mut stmt = store.conn.prepare(
+                    "SELECT src_path, src_line, kind, dst, dst_path
+                     FROM edges
+                     ORDER BY src_path ASC, src_line ASC, kind ASC, dst ASC",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok(IndexedEdge {
+                        src_path: row.get(0)?,
+                        src_line: row.get::<_, i64>(1)?.max(0) as u32,
+                        kind: row.get(2)?,
+                        dst: row.get(3)?,
+                        dst_path: row.get(4)?,
+                    })
+                })?;
+                for r in rows {
+                    edges.push(r?);
+                }
+            }
+
+            let mut aliases = Vec::new();
+            {
+                let mut stmt = store.conn.prepare(
+                    "SELECT path, value FROM fm_scalar
+                     WHERE LOWER(key) = 'aliases'
+                     ORDER BY path ASC, ord ASC",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for r in rows {
+                    let (rel_path, alias) = r?;
+                    let norm = normalize_node_key(&alias);
+                    if !norm.is_empty() {
+                        aliases.push((norm, rel_path));
+                    }
+                }
+            }
+
+            Ok(IndexedGraphSnapshot {
+                nodes,
+                edges,
+                aliases,
+            })
         })
     }
 
@@ -2466,6 +2629,10 @@ impl Store {
                     [],
                 )?;
             }
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_edges_dst_path ON edges(dst_path, kind)",
+                [],
+            )?;
             let trigger_count: i64 = self.conn.query_row(
                 "SELECT COUNT(*) FROM sqlite_master
                  WHERE type = 'trigger'

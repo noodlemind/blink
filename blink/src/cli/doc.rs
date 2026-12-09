@@ -7,8 +7,11 @@ use blink_core::{CoreError, PropOp, YamlValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::adapters::doc_graph::{render_dot, render_mermaid};
 use crate::adapters::trail::TrailEventInput;
-use crate::engine::{Blink, SupersedeRequest};
+use crate::engine::{
+    Blink, GraphDirection, GraphFormat, GraphQueryOptions, SupersedeRequest,
+};
 
 use super::app::CliOptions;
 use super::io::is_stdin_tty;
@@ -221,7 +224,7 @@ pub fn run_doc_command(
         return Err(CliError::usage(
             "doc",
             nb,
-            "missing subcommand: expected one of put|get|amend|supersede|retire|list|search|links|trail|notebooks|batch",
+            "missing subcommand: expected one of put|get|amend|supersede|retire|list|search|links|graph|path|trail|notebooks|batch",
         ));
     };
     let rest = &args[1..];
@@ -588,14 +591,23 @@ pub fn run_doc_command(
                 return Err(CliError::usage(
                     cmd,
                     nb,
-                    "unexpected extra arguments: usage: blink doc links <target> [--depth <n>]",
+                    "unexpected extra arguments: usage: blink doc links <target> [--depth <n>] [--direction in|out|both] [--kind <edge_kind>]",
                 ));
             }
             let target = rest.first().ok_or_else(|| {
-                CliError::usage(cmd, nb, "usage: blink doc links <target> [--depth <n>]")
+                CliError::usage(
+                    cmd,
+                    nb,
+                    "usage: blink doc links <target> [--depth <n>] [--direction in|out|both] [--kind <edge_kind>]",
+                )
             })?;
             let edges = engine
-                .doc_links(target, opts.depth.unwrap_or(1))
+                .doc_links_filtered(
+                    target,
+                    opts.depth.unwrap_or(1),
+                    opts.direction.unwrap_or(GraphDirection::Both),
+                    &opts.kinds,
+                )
                 .map_err(|e| CliError::from_boxed(cmd, nb, e))?;
             let data = json!({ "edges": edges });
             if opts.json {
@@ -608,6 +620,153 @@ pub fn run_doc_command(
                         "{}:{} -[{}]-> {}",
                         e.src_path,
                         e.src_line,
+                        e.kind,
+                        e.dst_path.as_deref().unwrap_or(&e.dst)
+                    );
+                }
+            }
+            Ok(())
+        }
+        "graph" => {
+            let cmd = "doc.graph";
+            if rest.len() > 1 {
+                return Err(CliError::usage(
+                    cmd,
+                    nb,
+                    "unexpected extra arguments: usage: blink doc graph [target] [--depth <n>] [--direction in|out|both] [--kind <k>] [--format text|json|mermaid|dot] [--orphans] [--dangling] [--cycles] [--limit <n>]",
+                ));
+            }
+            let target = rest.first().cloned();
+            let result = engine
+                .doc_graph(&GraphQueryOptions {
+                    target,
+                    depth: opts.depth.unwrap_or(1),
+                    direction: opts.direction.unwrap_or(GraphDirection::Both),
+                    kinds: opts.kinds.clone(),
+                    prefix: opts.prefix.clone(),
+                    where_filters: opts.where_filters.clone(),
+                    orphans: opts.orphans,
+                    dangling: opts.dangling,
+                    cycles: opts.cycles,
+                    limit: opts.limit.unwrap_or(200),
+                })
+                .map_err(|e| CliError::from_boxed(cmd, nb, e))?;
+            let fmt = opts.format.unwrap_or(if opts.json {
+                GraphFormat::Json
+            } else {
+                GraphFormat::Text
+            });
+            match fmt {
+                GraphFormat::Mermaid => {
+                    let rendered = render_mermaid(&result);
+                    if opts.json {
+                        let mut data = serde_json::to_value(&result)
+                            .map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
+                        if let Some(obj) = data.as_object_mut() {
+                            obj.insert("format".into(), Value::String("mermaid".into()));
+                            obj.insert("rendered".into(), Value::String(rendered));
+                        }
+                        emit_json_ok(cmd, nb, None, data);
+                    } else {
+                        print!("{rendered}");
+                    }
+                }
+                GraphFormat::Dot => {
+                    let rendered = render_dot(&result);
+                    if opts.json {
+                        let mut data = serde_json::to_value(&result)
+                            .map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
+                        if let Some(obj) = data.as_object_mut() {
+                            obj.insert("format".into(), Value::String("dot".into()));
+                            obj.insert("rendered".into(), Value::String(rendered));
+                        }
+                        emit_json_ok(cmd, nb, None, data);
+                    } else {
+                        print!("{rendered}");
+                    }
+                }
+                GraphFormat::Json => {
+                    let data = serde_json::to_value(&result)
+                        .map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
+                    emit_json_ok(cmd, nb, None, data);
+                }
+                GraphFormat::Text => {
+                    if result.nodes.is_empty() && result.edges.is_empty() {
+                        println!("empty graph");
+                    } else {
+                        println!("nodes ({}):", result.nodes.len());
+                        for n in &result.nodes {
+                            let tag = if n.resolved { "" } else { " [unresolved]" };
+                            println!(
+                                "  {}  \"{}\" (in={}, out={}){tag}",
+                                n.id, n.title, n.in_degree, n.out_degree
+                            );
+                        }
+                        println!("edges ({}):", result.edges.len());
+                        for e in &result.edges {
+                            println!(
+                                "  {}:{} -[{}]-> {}",
+                                e.src_path,
+                                e.src_line,
+                                e.kind,
+                                e.dst_path.as_deref().unwrap_or(&e.dst)
+                            );
+                        }
+                    }
+                    if let Some(ref orphans) = result.orphans {
+                        println!("orphans ({}):", orphans.len());
+                        for o in orphans {
+                            println!("  {}  \"{}\"", o.id, o.title);
+                        }
+                    }
+                    if let Some(ref dangling) = result.dangling {
+                        println!("dangling ({}):", dangling.len());
+                        for d in dangling {
+                            println!("  {}:{} -[{}]-> {}", d.src_path, d.src_line, d.kind, d.dst);
+                        }
+                    }
+                    if let Some(ref cycles) = result.cycles {
+                        println!("cycles ({}):", cycles.len());
+                        for c in cycles {
+                            println!("  {}", c.join(" -> "));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        "path" => {
+            let cmd = "doc.path";
+            if rest.len() != 2 {
+                return Err(CliError::usage(
+                    cmd,
+                    nb,
+                    "usage: blink doc path <from> <to> [--depth <n>] [--direction in|out|both] [--kind <k>]",
+                ));
+            }
+            let res = engine
+                .doc_path(
+                    &rest[0],
+                    &rest[1],
+                    opts.direction.unwrap_or(GraphDirection::Both),
+                    &opts.kinds,
+                    opts.depth.unwrap_or(6),
+                )
+                .map_err(|e| CliError::from_boxed(cmd, nb, e))?;
+            if opts.json || opts.format == Some(GraphFormat::Json) {
+                let data = serde_json::to_value(&res)
+                    .map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
+                emit_json_ok(cmd, nb, None, data);
+            } else if !res.found {
+                println!("no path found from `{}` to `{}`", res.from, res.to);
+            } else if res.hops == 0 {
+                println!("{} (0 hops)", res.from);
+            } else {
+                println!("{} ({} hops):", res.from, res.hops);
+                for e in &res.edges {
+                    println!(
+                        "  {} -[{}]-> {}",
+                        e.src_path,
                         e.kind,
                         e.dst_path.as_deref().unwrap_or(&e.dst)
                     );
@@ -1103,30 +1262,96 @@ fn exec_batch_op(engine: &Blink, op: &str, args: &Value) -> Result<(String, Valu
                 .get("target")
                 .and_then(Value::as_str)
                 .ok_or_else(|| CliError::invalid_input(cmd, nb, "links requires `args.target`"))?;
-            let depth = match args.get("depth") {
-                None => 1,
-                Some(v) => {
-                    let Some(n) = v.as_u64() else {
-                        return Err(CliError::invalid_input(
-                            cmd,
-                            nb,
-                            "`args.depth` must be a positive integer",
-                        ));
-                    };
-                    if n == 0 {
-                        return Err(CliError::invalid_input(
-                            cmd,
-                            nb,
-                            "`args.depth` must be >= 1",
-                        ));
-                    }
-                    u32::try_from(n).unwrap_or(u32::MAX)
-                }
-            };
+            let depth = parse_pos_u32_opt(args.get("depth"), "depth", cmd, nb, 1)?;
+            let direction = parse_direction_arg(args, cmd, nb)?;
+            let kinds = parse_kinds_arg(args);
             let edges = engine
-                .doc_links(target, depth)
+                .doc_links_filtered(target, depth, direction, &kinds)
                 .map_err(|e| CliError::from_boxed(cmd, nb, e))?;
             Ok((cmd.into(), json!({ "edges": edges })))
+        }
+        "graph" => {
+            let cmd = "doc.graph";
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let depth = parse_pos_u32_opt(args.get("depth"), "depth", cmd, nb, 1)?;
+            let limit = parse_pos_u32_opt(args.get("limit"), "limit", cmd, nb, 200)?;
+            let direction = parse_direction_arg(args, cmd, nb)?;
+            let format = parse_format_arg(args, cmd, nb)?;
+            let kinds = parse_kinds_arg(args);
+            let prefix = args
+                .get("prefix")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let where_filters = parse_batch_filters(args.get("where"));
+            let orphans = args
+                .get("orphans")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let dangling = args
+                .get("dangling")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let cycles = args
+                .get("cycles")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let result = engine
+                .doc_graph(&GraphQueryOptions {
+                    target,
+                    depth,
+                    direction,
+                    kinds,
+                    prefix,
+                    where_filters,
+                    orphans,
+                    dangling,
+                    cycles,
+                    limit,
+                })
+                .map_err(|e| CliError::from_boxed(cmd, nb, e))?;
+            let mut data = serde_json::to_value(&result)
+                .map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
+            if let Some(obj) = data.as_object_mut() {
+                match format {
+                    GraphFormat::Mermaid => {
+                        obj.insert("format".into(), Value::String("mermaid".into()));
+                        obj.insert("rendered".into(), Value::String(render_mermaid(&result)));
+                    }
+                    GraphFormat::Dot => {
+                        obj.insert("format".into(), Value::String("dot".into()));
+                        obj.insert("rendered".into(), Value::String(render_dot(&result)));
+                    }
+                    GraphFormat::Json | GraphFormat::Text => {}
+                }
+            }
+            Ok((cmd.into(), data))
+        }
+        "path" => {
+            let cmd = "doc.path";
+            let from = args
+                .get("from")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CliError::invalid_input(cmd, nb, "path requires `args.from`"))?;
+            let to = args
+                .get("to")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CliError::invalid_input(cmd, nb, "path requires `args.to`"))?;
+            let depth_val = args.get("max_depth").or_else(|| args.get("depth"));
+            let max_depth = parse_pos_u32_opt(depth_val, "max_depth", cmd, nb, 6)?;
+            let direction = parse_direction_arg(args, cmd, nb)?;
+            let kinds = parse_kinds_arg(args);
+            let res = engine
+                .doc_path(from, to, direction, &kinds, max_depth)
+                .map_err(|e| CliError::from_boxed(cmd, nb, e))?;
+            Ok((
+                cmd.into(),
+                serde_json::to_value(&res).map_err(|e| CliError::io(cmd, nb, e.to_string()))?,
+            ))
         }
         "trail_append" => {
             let cmd = "doc.trail.append";
@@ -1537,4 +1762,73 @@ pub fn parse_kv_filter_token(tok: &str) -> Option<(String, String)> {
         return None;
     }
     Some((k.to_string(), v.to_string()))
+}
+
+fn parse_pos_u32_opt(
+    val: Option<&Value>,
+    field: &str,
+    cmd: &str,
+    nb: &str,
+    default: u32,
+) -> Result<u32, CliError> {
+    let Some(v) = val else {
+        return Ok(default);
+    };
+    let Some(n) = v.as_u64() else {
+        return Err(CliError::invalid_input(
+            cmd,
+            nb,
+            format!("`args.{field}` must be a positive integer"),
+        ));
+    };
+    if n == 0 {
+        return Err(CliError::invalid_input(
+            cmd,
+            nb,
+            format!("`args.{field}` must be >= 1"),
+        ));
+    }
+    Ok(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+fn parse_kinds_arg(args: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = args.get("kinds").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    if let Some(single) = args
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(single.to_string());
+    }
+    out
+}
+
+fn parse_direction_arg(args: &Value, cmd: &str, nb: &str) -> Result<GraphDirection, CliError> {
+    match args.get("direction").and_then(Value::as_str) {
+        None => Ok(GraphDirection::Both),
+        Some(raw) => GraphDirection::parse(raw).ok_or_else(|| {
+            CliError::invalid_input(cmd, nb, format!("invalid `direction` `{raw}` (expected in|out|both)"))
+        }),
+    }
+}
+
+fn parse_format_arg(args: &Value, cmd: &str, nb: &str) -> Result<GraphFormat, CliError> {
+    match args.get("format").and_then(Value::as_str) {
+        None => Ok(GraphFormat::Json),
+        Some(raw) => GraphFormat::parse(raw).ok_or_else(|| {
+            CliError::invalid_input(
+                cmd,
+                nb,
+                format!("invalid `format` `{raw}` (expected json|mermaid|dot|text)"),
+            )
+        }),
+    }
 }

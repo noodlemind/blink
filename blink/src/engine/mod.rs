@@ -30,6 +30,7 @@ use blink_core::{
 
 use crate::adapters::checkbox::{self, create_checkbox_ref, hide_checkbox_ref};
 use crate::adapters::dates;
+use crate::adapters::doc_graph::{self, GraphSnapshot, RawGraphNode};
 use crate::adapters::fallback::{enqueue_fallback, enqueue_fallback_raw, flush_fallback};
 use crate::adapters::graph::{
     self, BacklinkHit, DayView, NodeKind, NodeSummary, NodeView, PromoteReceipt, SavedLink,
@@ -984,9 +985,26 @@ impl Blink {
         target: &str,
         depth: u32,
     ) -> Result<Vec<DocEdge>, Box<dyn std::error::Error>> {
+        self.doc_links_filtered(target, depth, GraphDirection::Both, &[])
+    }
+
+    pub fn doc_links_filtered(
+        &self,
+        target: &str,
+        depth: u32,
+        direction: GraphDirection,
+        kinds: &[String],
+    ) -> Result<Vec<DocEdge>, Box<dyn std::error::Error>> {
         #[cfg(feature = "sqlite-index")]
         {
-            let edges = self.index.file_edges(&self.substrate, target, depth)?;
+            let dir = match direction {
+                GraphDirection::Out => blink_index_sqlite::EdgeDirection::Out,
+                GraphDirection::In => blink_index_sqlite::EdgeDirection::In,
+                GraphDirection::Both => blink_index_sqlite::EdgeDirection::Both,
+            };
+            let edges = self
+                .index
+                .file_edges_filtered(&self.substrate, target, depth, dir, kinds)?;
             Ok(edges
                 .into_iter()
                 .map(|e| DocEdge {
@@ -1000,14 +1018,78 @@ impl Blink {
         }
         #[cfg(not(feature = "sqlite-index"))]
         {
-            let trimmed = target.trim();
-            if trimmed.is_empty() {
-                return Ok(Vec::new());
+            let snapshot = self.load_graph_snapshot()?;
+            Ok(doc_graph::filter_edges_bfs(
+                &snapshot, target, depth, direction, kinds,
+            ))
+        }
+    }
+
+    pub fn doc_graph(
+        &self,
+        opts: &GraphQueryOptions,
+    ) -> Result<DocGraphResult, Box<dyn std::error::Error>> {
+        let snapshot = self.load_graph_snapshot()?;
+        Ok(doc_graph::build_graph(&snapshot, opts))
+    }
+
+    pub fn doc_path(
+        &self,
+        from: &str,
+        to: &str,
+        direction: GraphDirection,
+        kinds: &[String],
+        max_depth: u32,
+    ) -> Result<DocPathResult, Box<dyn std::error::Error>> {
+        let snapshot = self.load_graph_snapshot()?;
+        Ok(doc_graph::find_shortest_path(
+            &snapshot, from, to, direction, kinds, max_depth,
+        ))
+    }
+
+    fn load_graph_snapshot(&self) -> Result<GraphSnapshot, Box<dyn std::error::Error>> {
+        #[cfg(feature = "sqlite-index")]
+        {
+            let raw = self.index.load_graph_snapshot(&self.substrate)?;
+            let mut snapshot = GraphSnapshot::default();
+            let mut alias_map: HashMap<String, Vec<String>> = HashMap::new();
+            for (norm_alias, rel_path) in raw.aliases {
+                alias_map.entry(rel_path).or_default().push(norm_alias);
             }
-            let max_depth = depth.clamp(1, 5);
+            for n in raw.nodes {
+                let frontmatter = serde_json::from_str(&n.fm_json)
+                    .unwrap_or_else(|_| serde_json::json!({}));
+                let aliases = alias_map.remove(&n.rel_path).unwrap_or_default();
+                snapshot.nodes.insert(
+                    n.rel_path.clone(),
+                    RawGraphNode {
+                        rel_path: n.rel_path,
+                        stable_id: n.stable_id,
+                        title: n.title,
+                        frontmatter,
+                        aliases,
+                    },
+                );
+            }
+            snapshot.edges = raw
+                .edges
+                .into_iter()
+                .map(|e| DocEdge {
+                    src_path: e.src_path,
+                    src_line: e.src_line,
+                    kind: e.kind,
+                    dst: e.dst,
+                    dst_path: e.dst_path,
+                })
+                .collect();
+            snapshot.build_resolver();
+            Ok(snapshot)
+        }
+        #[cfg(not(feature = "sqlite-index"))]
+        {
             let files = self.substrate.list_files(None)?;
             let mut docs = Vec::with_capacity(files.len());
-            let mut resolver: HashMap<String, String> = HashMap::new();
+            let mut snapshot = GraphSnapshot::default();
 
             for file in files {
                 let res = self.substrate.read(&ReadRequest::file(&file))?;
@@ -1023,46 +1105,31 @@ impl Blink {
                             .unwrap_or_else(|| note_stem_title(&res.path))
                     }
                 });
-                resolver.insert(res.rel_path.clone(), res.rel_path.clone());
-                if let Some(ref sid) = res.stable_id {
-                    resolver.insert(sid.clone(), res.rel_path.clone());
-                }
-                let norm_title = normalize_node_key(&title);
-                if !norm_title.is_empty() {
-                    resolver
-                        .entry(norm_title)
-                        .or_insert_with(|| res.rel_path.clone());
-                }
-                if let Some(aliases_val) = fm.get("aliases") {
-                    for (alias, _) in aliases_val.scalar_strings() {
-                        let norm_alias = normalize_node_key(&alias);
-                        if !norm_alias.is_empty() {
-                            resolver
-                                .entry(norm_alias)
-                                .or_insert_with(|| res.rel_path.clone());
-                        }
-                    }
-                }
+                let aliases: Vec<String> = fm
+                    .get("aliases")
+                    .map(|v| v.scalar_strings().into_iter().map(|(a, _)| a).collect())
+                    .unwrap_or_default();
+                let frontmatter = serde_json::from_str(&fm.to_json_string())
+                    .unwrap_or_else(|_| serde_json::json!({}));
+                snapshot.nodes.insert(
+                    res.rel_path.clone(),
+                    RawGraphNode {
+                        rel_path: res.rel_path.clone(),
+                        stable_id: res.stable_id.clone(),
+                        title,
+                        frontmatter,
+                        aliases,
+                    },
+                );
                 docs.push((res, fm));
             }
-
-            let resolve_dst_path = |dst: &str| -> Option<String> {
-                if let Some(rel) = resolver.get(dst) {
-                    return Some(rel.clone());
-                }
-                let norm = normalize_node_key(unwrap_node_target(dst));
-                if !norm.is_empty() {
-                    if let Some(rel) = resolver.get(&norm) {
-                        return Some(rel.clone());
-                    }
-                }
-                None
-            };
+            snapshot.build_resolver();
 
             let mut all_edges: Vec<DocEdge> = Vec::new();
             let mut seen_all: HashSet<(String, u32, String, String)> = HashSet::new();
             for (res, fm) in &docs {
                 for (k, v) in &fm.entries {
+                    let k_lower = k.to_ascii_lowercase();
                     for (scalar_val, _) in v.scalar_strings() {
                         let trimmed_val = scalar_val.trim();
                         let mut emitted_wikilink = false;
@@ -1072,10 +1139,10 @@ impl Blink {
                                 continue;
                             }
                             emitted_wikilink = true;
-                            let kind = format!("fm:{k}");
+                            let kind = format!("fm:{k_lower}");
                             let key = (res.rel_path.clone(), 0, kind.clone(), target_norm.clone());
                             if seen_all.insert(key) {
-                                let dst_path = resolve_dst_path(&target_norm);
+                                let dst_path = snapshot.resolve_dst_path(&target_norm);
                                 all_edges.push(DocEdge {
                                     src_path: res.rel_path.clone(),
                                     src_line: 0,
@@ -1085,7 +1152,7 @@ impl Blink {
                                 });
                             }
                         }
-                        if k.eq_ignore_ascii_case("tags") {
+                        if k_lower == "tags" {
                             let tag_norm = normalize_node_key(trimmed_val.trim_start_matches('#'));
                             if !tag_norm.is_empty() {
                                 let key = (
@@ -1095,7 +1162,7 @@ impl Blink {
                                     tag_norm.clone(),
                                 );
                                 if seen_all.insert(key) {
-                                    let dst_path = resolve_dst_path(&tag_norm);
+                                    let dst_path = snapshot.resolve_dst_path(&tag_norm);
                                     all_edges.push(DocEdge {
                                         src_path: res.rel_path.clone(),
                                         src_line: 0,
@@ -1110,15 +1177,15 @@ impl Blink {
                             && ((trimmed_val.ends_with(".md")
                                 && !trimmed_val.contains(char::is_whitespace))
                                 || matches!(
-                                    k.to_ascii_lowercase().as_str(),
+                                    k_lower.as_str(),
                                     "supersedes" | "superseded_by" | "parent" | "related"
                                 ))
                         {
-                            let kind = format!("fm:{k}");
+                            let kind = format!("fm:{k_lower}");
                             let dst = trimmed_val.to_string();
                             let key = (res.rel_path.clone(), 0, kind.clone(), dst.clone());
                             if seen_all.insert(key) {
-                                let dst_path = resolve_dst_path(&dst);
+                                let dst_path = snapshot.resolve_dst_path(&dst);
                                 all_edges.push(DocEdge {
                                     src_path: res.rel_path.clone(),
                                     src_line: 0,
@@ -1145,7 +1212,7 @@ impl Blink {
                         .to_string();
                         let key = (res.rel_path.clone(), block.line, kind.clone(), dst.clone());
                         if seen_all.insert(key) {
-                            let dst_path = resolve_dst_path(&dst);
+                            let dst_path = snapshot.resolve_dst_path(&dst);
                             all_edges.push(DocEdge {
                                 src_path: res.rel_path.clone(),
                                 src_line: block.line,
@@ -1157,82 +1224,15 @@ impl Blink {
                     }
                 }
             }
-
-            let mut frontier: Vec<String> = Vec::new();
-            let mut seen_nodes: HashSet<String> = HashSet::new();
-            if let Ok(doc) = self.read_doc_result(trimmed) {
-                if seen_nodes.insert(doc.rel_path.clone()) {
-                    frontier.push(doc.rel_path.clone());
-                }
-                if let Some(ref sid) = doc.stable_id {
-                    if seen_nodes.insert(sid.clone()) {
-                        frontier.push(sid.clone());
-                    }
-                }
-                let fm = parse_yaml_frontmatter(&doc.body);
-                if let Some(t) = fm.title() {
-                    let norm_t = normalize_node_key(&t);
-                    if !norm_t.is_empty() && seen_nodes.insert(norm_t.clone()) {
-                        frontier.push(norm_t);
-                    }
-                }
-            }
-            if seen_nodes.insert(trimmed.to_string()) {
-                frontier.push(trimmed.to_string());
-            }
-            let norm = normalize_node_key(unwrap_node_target(trimmed));
-            if !norm.is_empty() && seen_nodes.insert(norm.clone()) {
-                frontier.push(norm);
-            }
-
-            let mut seen_edges: HashSet<(String, u32, String, String)> = HashSet::new();
-            let mut out = Vec::new();
-
-            for _ in 0..max_depth {
-                if frontier.is_empty() {
-                    break;
-                }
-                let mut next_frontier = Vec::new();
-                for node in &frontier {
-                    for edge in &all_edges {
-                        let matches_node = edge.src_path == *node
-                            || edge.dst == *node
-                            || edge.dst_path.as_deref() == Some(node.as_str());
-                        if !matches_node {
-                            continue;
-                        }
-                        let key = (
-                            edge.src_path.clone(),
-                            edge.src_line,
-                            edge.kind.clone(),
-                            edge.dst.clone(),
-                        );
-                        if seen_edges.insert(key) {
-                            if seen_nodes.insert(edge.src_path.clone()) {
-                                next_frontier.push(edge.src_path.clone());
-                            }
-                            if let Some(ref dp) = edge.dst_path {
-                                if seen_nodes.insert(dp.clone()) {
-                                    next_frontier.push(dp.clone());
-                                }
-                            } else if seen_nodes.insert(edge.dst.clone()) {
-                                next_frontier.push(edge.dst.clone());
-                            }
-                            out.push(edge.clone());
-                        }
-                    }
-                }
-                frontier = next_frontier;
-            }
-
-            out.sort_by(|a, b| {
+            all_edges.sort_by(|a, b| {
                 a.src_path
                     .cmp(&b.src_path)
                     .then_with(|| a.src_line.cmp(&b.src_line))
                     .then_with(|| a.kind.cmp(&b.kind))
                     .then_with(|| a.dst.cmp(&b.dst))
             });
-            Ok(out)
+            snapshot.edges = all_edges;
+            Ok(snapshot)
         }
     }
 

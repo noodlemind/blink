@@ -10,7 +10,7 @@ use blink_core::paths::{
 use crate::adapters::checkbox::{create_checkbox_ref, normalize_checkbox_capture};
 #[cfg(feature = "bench")]
 use crate::bench;
-use crate::engine::{Blink, CaptureOutcome, CompleteError, RecallOptions};
+use crate::engine::{Blink, CaptureOutcome, CompleteError, GraphDirection, GraphFormat, RecallOptions};
 
 use super::block::{capture_from_editor, capture_from_stdin};
 use super::doc::{format_json_err, run_batch, run_doc_command, CliError};
@@ -43,6 +43,12 @@ pub struct CliOptions {
     pub prefix: Option<String>,
     pub backlinks: bool,
     pub depth: Option<u32>,
+    pub direction: Option<GraphDirection>,
+    pub kinds: Vec<String>,
+    pub format: Option<GraphFormat>,
+    pub orphans: bool,
+    pub dangling: bool,
+    pub cycles: bool,
     pub batch: bool,
     pub stdin_json: bool,
     pub no_update_old: bool,
@@ -376,6 +382,31 @@ fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             }
             continue;
         }
+        if let Some(raw_dir) = a.strip_prefix("--direction=") {
+            if let Some(d) = GraphDirection::parse(raw_dir) {
+                opts.direction = Some(d);
+            } else {
+                opts.unknown_flags.push(a);
+            }
+            continue;
+        }
+        if let Some(raw_kind) = a.strip_prefix("--kind=") {
+            let trimmed = raw_kind.trim();
+            if trimmed.is_empty() {
+                opts.unknown_flags.push(a);
+            } else {
+                opts.kinds.push(trimmed.to_string());
+            }
+            continue;
+        }
+        if let Some(raw_fmt) = a.strip_prefix("--format=") {
+            if let Some(f) = GraphFormat::parse(raw_fmt) {
+                opts.format = Some(f);
+            } else {
+                opts.unknown_flags.push(a);
+            }
+            continue;
+        }
         if let Some(v) = a.strip_prefix("--prefix=") {
             opts.prefix = Some(v.to_string());
             continue;
@@ -429,6 +460,9 @@ fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             "--no-index" => opts.no_index = true,
             "-q" | "--quiet" => opts.quiet = true,
             "--backlinks" => opts.backlinks = true,
+            "--orphans" => opts.orphans = true,
+            "--dangling" => opts.dangling = true,
+            "--cycles" => opts.cycles = true,
             "--batch" => opts.batch = true,
             "--stdin" => opts.stdin_json = true,
             "--no-update-old" => opts.no_update_old = true,
@@ -446,6 +480,42 @@ fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             "--limit" => {
                 if let Some(n) = iter.peek().and_then(|v| v.parse::<u32>().ok()) {
                     opts.limit = Some(n);
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--direction" => {
+                if let Some(d) = iter
+                    .peek()
+                    .filter(|v| !v.starts_with("--"))
+                    .and_then(|v| GraphDirection::parse(v))
+                {
+                    opts.direction = Some(d);
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--kind" => {
+                if let Some(next_val) = iter
+                    .peek()
+                    .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                    .cloned()
+                {
+                    opts.kinds.push(next_val.trim().to_string());
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--format" => {
+                if let Some(f) = iter
+                    .peek()
+                    .filter(|v| !v.starts_with("--"))
+                    .and_then(|v| GraphFormat::parse(v))
+                {
+                    opts.format = Some(f);
                     iter.next();
                 } else {
                     opts.unknown_flags.push(a);

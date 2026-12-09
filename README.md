@@ -105,7 +105,10 @@ blink --notebook project/api --json doc get auth/jwt --backlinks
 blink --notebook project/api --json doc amend auth/jwt --expect-rev <rev> --set status=active --add tags=security
 blink --notebook project/api --json doc search "rotation" --where kind=learning --where status=active --prefix notes/
 blink --notebook project/api --json doc list --where status=active --limit 20
-blink --notebook project/api --json doc links auth/jwt --depth 2
+blink --notebook project/api --json doc links auth/jwt --depth 2 --direction out --kind fm:*
+blink --notebook project/api --json doc graph auth/jwt --depth 2 --format mermaid
+blink --notebook project/api --json doc graph --orphans --dangling --cycles
+blink --notebook project/api --json doc path auth/jwt auth/v2 --direction out
 blink --notebook project/api --json doc supersede auth/jwt --expect-rev <rev> --to notes/auth-v2.md --op-id <id> < v2.md
 blink --notebook project/api --json doc retire auth/jwt --expect-rev <rev> --reason "obsolete"
 echo "verified rollout" | blink --notebook project/api --json doc trail append auth/jwt --op review --actor cli

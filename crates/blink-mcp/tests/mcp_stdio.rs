@@ -20,9 +20,12 @@ fn mcp_stdio_initialize_tools_and_untrusted_doc_roundtrip() {
         r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"blink_doc_trail_show","arguments":{"notebook":"project/mcp","target":"mcp/a"}}}"#,
         r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"blink_doc_links","arguments":{"notebook":"project/mcp","target":"mcp/a"}}}"#,
         r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"blink_doc_notebooks","arguments":{"notebook":"project/mcp"}}}"#,
-        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"blink_doc_put","arguments":{"notebook":"/","path":"tmp/pwn.md","content":"x","create_only":true}}}"#,
-        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"blink_doc_get","arguments":{"notebook":"./../../tmp","target":"foo"}}}"#,
-        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"blink_doc_list","arguments":{"notebook":"~/escape"}}}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"blink_doc_put","arguments":{"notebook":"project/mcp","path":"notes/target.md","content":"---\nid: mcp/target\ntitle: \"Target\"\nkind: note\nsupersedes: mcp/a\n---\n\nTarget body\n","create_only":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"blink_doc_graph","arguments":{"notebook":"project/mcp","target":"mcp/a","depth":2,"format":"mermaid","orphans":true,"dangling":true,"cycles":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"blink_doc_path","arguments":{"notebook":"project/mcp","from":"mcp/a","to":"mcp/target","direction":"both"}}}"#,
+        r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"blink_doc_put","arguments":{"notebook":"/","path":"tmp/pwn.md","content":"x","create_only":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"blink_doc_get","arguments":{"notebook":"./../../tmp","target":"foo"}}}"#,
+        r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"blink_doc_list","arguments":{"notebook":"~/escape"}}}"#,
     ];
 
     let stdin_payload = format!("{}\n", requests.join("\n"));
@@ -52,8 +55,8 @@ fn mcp_stdio_initialize_tools_and_untrusted_doc_roundtrip() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    // 13 requests with ids; notification must not emit a response.
-    assert_eq!(responses.len(), 13);
+    // 16 requests with ids; notification must not emit a response.
+    assert_eq!(responses.len(), 16);
 
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(responses[0]["result"]["serverInfo"]["name"], "blink-mcp");
@@ -131,8 +134,32 @@ fn mcp_stdio_initialize_tools_and_untrusted_doc_roundtrip() {
         .iter()
         .any(|n| n["name"] == "project/mcp"));
 
+    let graph_payload: Value = serde_json::from_str(
+        responses[11]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(graph_payload["data"]["format"], "mermaid");
+    assert!(graph_payload["data"]["rendered"]
+        .as_str()
+        .unwrap()
+        .contains("flowchart LR"));
+    assert!(graph_payload["data"]["orphans"].is_array());
+    assert!(graph_payload["data"]["dangling"].is_array());
+    assert!(graph_payload["data"]["cycles"].is_array());
+
+    let path_payload: Value = serde_json::from_str(
+        responses[12]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(path_payload["data"]["found"], true);
+    assert_eq!(path_payload["data"]["hops"], 1);
+
     // Untrusted filesystem notebook paths rejected by default
-    for idx in [10usize, 11, 12] {
+    for idx in [13usize, 14, 15] {
         assert_eq!(responses[idx]["result"]["isError"], true);
         let err_payload: Value = serde_json::from_str(
             responses[idx]["result"]["content"][0]["text"]
