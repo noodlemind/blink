@@ -1101,6 +1101,10 @@ impl ComposerState {
                     self.after_edit(cb);
                     return ComposerOutcome::Continue;
                 }
+                if self.apply_trailing_meet_in_buffer() {
+                    self.after_edit(cb);
+                    return ComposerOutcome::Continue;
+                }
                 if !self.is_inline_editing() && !self.is_deferring() && self.buffer.is_empty() {
                     return ComposerOutcome::IndentLast;
                 }
@@ -1353,6 +1357,7 @@ impl ComposerState {
 
                 self.apply_detected_task_date_to_buffer();
                 self.apply_trailing_todo_in_buffer();
+                self.apply_trailing_meet_in_buffer();
                 let submitted = std::mem::take(&mut self.buffer);
                 self.clear_buffer();
                 ComposerOutcome::Submit(submitted)
@@ -1784,6 +1789,21 @@ impl ComposerState {
         if self.is_inline_editing() {
             self.editing_is_task = true;
         }
+        true
+    }
+
+    fn apply_trailing_meet_in_buffer(&mut self) -> bool {
+        if self.pasted_literal
+            || self.is_inline_editing()
+            || matches!(self.mode, ComposerMode::Meeting { .. })
+        {
+            return false;
+        }
+        let Some(args) = meeting::strip_trailing_meet(&self.buffer) else {
+            return false;
+        };
+        self.buffer = format!("/meet {args}");
+        self.cursor = self.buffer.len();
         true
     }
 
@@ -4356,5 +4376,27 @@ mod tests {
                 section: MeetingSection::Prep,
             }
         );
+
+        // Trailing `/meet` converts into `/meet ...` on Enter and Tab.
+        state.clear_buffer();
+        for ch in "Product Requirement Discussion tomorrow 10:00 \u{2013} 13:00 /meet".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(
+            state.apply_key(KeyEvent::Enter, &mut cb),
+            ComposerOutcome::Submit(
+                "/meet Product Requirement Discussion tomorrow 10:00 \u{2013} 13:00".into()
+            )
+        );
+
+        state.clear_buffer();
+        for ch in "Standup tomorrow 10:00 - 11:00 /meet".chars() {
+            state.apply_key(KeyEvent::Char(ch), &mut cb);
+        }
+        assert_eq!(
+            state.apply_key(KeyEvent::Tab, &mut cb),
+            ComposerOutcome::Continue
+        );
+        assert_eq!(state.buffer, "/meet Standup tomorrow 10:00 - 11:00");
     }
 }
