@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/noodlemind/blink/compare/v0.9.0...v0.9.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* support trailing /meet syntax and meeting time ranges ([#99](https://github.com/noodlemind/blink/issues/99)) ([d88fa5f](https://github.com/noodlemind/blink/commit/d88fa5f0dac1168b025371ba2927e6ee8123eea1))
+
 ## [0.9.0](https://github.com/noodlemind/blink/compare/v0.8.0...v0.9.0) (2026-12-08)
 
 
