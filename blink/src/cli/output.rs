@@ -145,7 +145,9 @@ pub fn print_version() {
 pub fn print_help() {
     println!(
         "blink — capture and recall from the terminal\n\n  \
+         blink + <words>        save a thought\n  \
          blink ++ <words>       save a thought\n  \
+         blink ? <words>        find notes\n  \
          blink search <words>   find notes\n  \
          blink todo <words>     add a task\n  \
          blink todo             list open tasks\n  \
@@ -165,7 +167,7 @@ pub fn print_advanced_help() {
          blink todo add <text>   add a task (task/tasks are aliases)\n  \
          blink todo done <text|#ref> cross out an item\n  \
          blink get #id           fetch entry by docid\n  \
-         blink open <query>      open top match in $EDITOR\n  \
+         blink open <query>      open top match in $VISUAL or $EDITOR\n  \
          blink note <title>      create permanent zettel note\n  \
          blink nodes [query]     list zettels & linked nodes\n  \
          blink backlinks <title> show linked & unlinked references\n  \

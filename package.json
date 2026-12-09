@@ -18,12 +18,14 @@
     "bin/blink.js",
     "scripts/launch-native.js",
     "scripts/resolve-binary.js",
+    "scripts/link-native.js",
     "binaries/"
   ],
   "scripts": {
     "build": "cargo build --release",
     "lint": "cargo clippy --all-targets --all-features -- -D warnings",
     "test": "node --test test/resolve-binary.test.js test/check-binaries.test.js && cargo test --all",
+    "postinstall": "node scripts/link-native.js",
     "prepublishOnly": "node scripts/check-binaries.js"
   },
   "engines": {

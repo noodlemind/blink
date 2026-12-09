@@ -389,8 +389,7 @@ pub fn parse_blocks(content: &str, path: &Path) -> Vec<BlockNode> {
             continue;
         }
         let line_no = (idx + 1) as u32;
-        if is_html_comment_line(trimmed)
-            || (leading_spaces(line) == 0 && trimmed.starts_with('#'))
+        if is_html_comment_line(trimmed) || (leading_spaces(line) == 0 && trimmed.starts_with('#'))
         {
             continue;
         }

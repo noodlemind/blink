@@ -155,11 +155,9 @@ pub fn hide_checkbox_ref(line: &str) -> String {
     let trimmed_first = first.trim_end();
     let parsed = parse_checkbox_line_with_ref(trimmed_first).or_else(|| {
         let stripped = trimmed_first.trim_start();
-        (stripped.starts_with("[ ]")
-            || stripped.starts_with("[x]")
-            || stripped.starts_with("[X]"))
-        .then(|| parse_checkbox_line_with_ref(&format!("- {stripped}")))
-        .flatten()
+        (stripped.starts_with("[ ]") || stripped.starts_with("[x]") || stripped.starts_with("[X]"))
+            .then(|| parse_checkbox_line_with_ref(&format!("- {stripped}")))
+            .flatten()
     });
     let cleaned_first = if let Some((_, _, Some(ref_id))) = parsed {
         let suffix = format!(" {PERSISTED_REF_PREFIX}{ref_id}");
@@ -314,9 +312,12 @@ pub fn normalize_checkbox_capture(text: &str) -> Option<String> {
 
 /// Flip an open checkbox line to done, preserving indentation and bullet style.
 pub fn flip_checkbox_line(line: &str) -> Option<String> {
-    let idx = line.find("[ ]")?;
+    let start = checkbox_marker_offset(line)?;
+    if &line[start..start + 3] != "[ ]" {
+        return None;
+    }
     let mut flipped = line.to_string();
-    flipped.replace_range(idx..idx + 3, "[x]");
+    flipped.replace_range(start..start + 3, "[x]");
     Some(flipped)
 }
 
@@ -397,7 +398,8 @@ pub(crate) fn without_checkbox_priority(text: &str) -> String {
 
 fn priority_tags(text: &str) -> impl Iterator<Item = (usize, u8)> + '_ {
     text.match_indices('#').filter_map(|(index, _)| {
-        let [b'#', b'p' | b'P', digit @ b'1'..=b'3'] = text.as_bytes().get(index..index + 3)? else {
+        let [b'#', b'p' | b'P', digit @ b'1'..=b'3'] = text.as_bytes().get(index..index + 3)?
+        else {
             return None;
         };
         let left = text[..index].chars().next_back();
@@ -503,17 +505,27 @@ pub(crate) fn list_tasks_fast(
     Ok(items)
 }
 
-/// List open checkboxes composed purely from [`ReadPort`] and [`MutatePort`].
+/// List open checkboxes purely from [`ReadPort`] without mutating files on disk.
 ///
-/// Returns `(items, migrated_paths)` so callers can optionally refresh derived indices.
+/// Returns `(items, empty_migrated_paths)` for signature compatibility with callers that
+/// refresh derived indices; duplicate `^ref` migration runs on mutation paths and via [`migrate_duplicates`].
 pub fn list_open(
     reader: &dyn ReadPort,
-    mutator: &dyn MutatePort,
+    _mutator: &dyn MutatePort,
     opts: CheckboxListOptions,
 ) -> Result<(Vec<CheckboxItem>, Vec<PathBuf>), CoreError> {
-    let changed = migrate_duplicate_refs(reader, mutator)?;
-    let items = scan_open_checkboxes(reader, opts.days, opts.limit)?;
-    Ok((items, changed))
+    let (mut items, _) = scan_checkboxes(reader, opts.days, false, true)?;
+    sort_chronologically(&mut items);
+    items.truncate(opts.limit as usize);
+    Ok((items, Vec::new()))
+}
+
+/// Rewrite duplicate embedded `^ref` identifiers across the notebook so each task has a unique id.
+pub fn migrate_duplicates(
+    reader: &dyn ReadPort,
+    mutator: &dyn MutatePort,
+) -> Result<Vec<PathBuf>, CoreError> {
+    migrate_duplicate_refs(reader, mutator)
 }
 
 /// Complete a checkbox item by `#ref` (exact or unique prefix) or label (exact, substring,
@@ -734,7 +746,7 @@ fn scan_checkboxes(
     Ok((items, has_duplicates))
 }
 
-fn sort_chronologically(items: &mut [CheckboxItem]) {
+pub fn sort_chronologically(items: &mut [CheckboxItem]) {
     items.sort_by(|a, b| {
         file_date(&b.path)
             .cmp(&file_date(&a.path))
@@ -903,7 +915,8 @@ mod tests {
     fn list_and_complete_by_label() {
         let (sub, _guard) = temp_substrate();
         sub.capture(&CaptureRequest::raw("- [ ] buy milk")).unwrap();
-        sub.capture(&CaptureRequest::raw("- [ ] review PR")).unwrap();
+        sub.capture(&CaptureRequest::raw("- [ ] review PR"))
+            .unwrap();
 
         let (items, _) = list_open(&sub, &sub, CheckboxListOptions::default()).unwrap();
         assert_eq!(items.len(), 2);
@@ -980,19 +993,30 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_embedded_refs_are_migrated_before_listing() {
+    fn duplicate_embedded_refs_stay_readonly_during_listing_and_migrate_on_demand() {
         let (sub, _guard) = temp_substrate();
         let checkbox = create_checkbox_ref("- [ ] copied task");
         sub.capture(&CaptureRequest::raw(checkbox.clone())).unwrap();
         sub.capture(&CaptureRequest::raw(checkbox)).unwrap();
+        let before_path = sub.list_files(None).unwrap().into_iter().next().unwrap();
+        let before_content = fs::read_to_string(&before_path).unwrap();
 
-        let (items, _) = list_open(&sub, &sub, CheckboxListOptions::default()).unwrap();
+        let (items, migrated_on_list) =
+            list_open(&sub, &sub, CheckboxListOptions::default()).unwrap();
 
+        assert!(migrated_on_list.is_empty());
+        assert_eq!(fs::read_to_string(&before_path).unwrap(), before_content);
         assert_eq!(items.len(), 2);
         assert_ne!(items[0].ref_id, items[1].ref_id);
-        let content = fs::read_to_string(&items[0].path).unwrap();
-        assert!(content.contains(&format!("^{}", items[0].ref_id)));
-        assert!(content.contains(&format!("^{}", items[1].ref_id)));
+
+        let migrated = migrate_duplicates(&sub, &sub).unwrap();
+        assert_eq!(migrated.len(), 1);
+        let (after, _) = list_open(&sub, &sub, CheckboxListOptions::default()).unwrap();
+        assert_eq!(after.len(), 2);
+        assert_ne!(after[0].ref_id, after[1].ref_id);
+        let content = fs::read_to_string(&after[0].path).unwrap();
+        assert!(content.contains(&format!("^{}", after[0].ref_id)));
+        assert!(content.contains(&format!("^{}", after[1].ref_id)));
     }
 
     #[test]
@@ -1167,6 +1191,8 @@ mod tests {
             flip_checkbox_line("  * [ ] task"),
             Some("  * [x] task".into())
         );
+        assert_eq!(flip_checkbox_line("not a task [ ]"), None);
+        assert_eq!(flip_checkbox_line("- [x] already done [ ]"), None);
     }
 
     #[test]
@@ -1179,10 +1205,14 @@ mod tests {
     #[test]
     fn forgiving_substring_word_prefix_and_exact_priority_completion() {
         let (sub, _guard) = temp_substrate();
-        sub.capture(&CaptureRequest::raw("- [ ] Testing to add a new task /tomorrow ^7f63ddf820bf0744"))
-            .unwrap();
-        sub.capture(&CaptureRequest::raw("- [ ] Review the SER Data Conversion Plan"))
-            .unwrap();
+        sub.capture(&CaptureRequest::raw(
+            "- [ ] Testing to add a new task /tomorrow ^7f63ddf820bf0744",
+        ))
+        .unwrap();
+        sub.capture(&CaptureRequest::raw(
+            "- [ ] Review the SER Data Conversion Plan",
+        ))
+        .unwrap();
         sub.capture(&CaptureRequest::raw("- [ ] buy milk")).unwrap();
         sub.capture(&CaptureRequest::raw("- [ ] buy milk and eggs"))
             .unwrap();
@@ -1200,13 +1230,16 @@ mod tests {
         assert!(done_prefix.text.starts_with("Testing to add"));
 
         // Multi-word unordered match works on remaining open item.
-        sub.capture(&CaptureRequest::raw("- [ ] Deploy new analytics pipeline tomorrow"))
-            .unwrap();
+        sub.capture(&CaptureRequest::raw(
+            "- [ ] Deploy new analytics pipeline tomorrow",
+        ))
+        .unwrap();
         let (done_words, _, _, _) = complete(&sub, &sub, "analytics deploy").unwrap();
         assert!(done_words.text.contains("analytics pipeline"));
 
         // Ambiguous substring returns CompleteError::Ambiguous.
-        sub.capture(&CaptureRequest::raw("- [ ] another milk item")).unwrap();
+        sub.capture(&CaptureRequest::raw("- [ ] another milk item"))
+            .unwrap();
         let err = complete(&sub, &sub, "milk").unwrap_err();
         assert!(matches!(err, CompleteError::Ambiguous(items) if items.len() == 2));
     }
@@ -1321,9 +1354,15 @@ fn priority_uses_the_first_standalone_tag() {
     assert_eq!(parse_checkbox_priority("ship #p1"), Some(1));
     assert_eq!(parse_checkbox_priority("ship #P2 #p1"), Some(2));
     assert_eq!(parse_checkbox_priority("ship\t#p3"), Some(3));
-        assert_eq!(parse_checkbox_priority("ship #p1, then deploy"), Some(1));
-        assert_eq!(without_checkbox_priority("ship #p1, then deploy"), "ship, then deploy");
-        assert_eq!(without_checkbox_priority("review [[Project  Name]] #p2"), "review [[Project  Name]]");
+    assert_eq!(parse_checkbox_priority("ship #p1, then deploy"), Some(1));
+    assert_eq!(
+        without_checkbox_priority("ship #p1, then deploy"),
+        "ship, then deploy"
+    );
+    assert_eq!(
+        without_checkbox_priority("review [[Project  Name]] #p2"),
+        "review [[Project  Name]]"
+    );
     assert_eq!(parse_checkbox_priority("#p10 #p1-foo foo#p1 #p0 #p4"), None);
 }
 

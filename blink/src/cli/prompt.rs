@@ -1,6 +1,5 @@
 use std::io::{self, BufRead};
 
-use crate::adapters::session;
 use crate::engine::{apply_session_line, Blink, SessionAction};
 
 use super::output::print_capture;
@@ -17,6 +16,7 @@ pub fn run_meet(engine: &Blink, title: &str) -> Result<(), Box<dyn std::error::E
     let mut ctx = engine.begin_session(title.to_string())?;
     let stdin = io::stdin();
     eprintln!("session · /end to save · /help");
+    let mut finished = false;
 
     for line in stdin.lock().lines() {
         let line = line?;
@@ -30,11 +30,13 @@ pub fn run_meet(engine: &Blink, title: &str) -> Result<(), Box<dyn std::error::E
                     ctx.clear_recovery()?;
                     print_capture(false, false, None);
                 }
+                finished = true;
                 break;
             }
             SessionAction::Cancel => {
                 ctx.clear_recovery()?;
                 eprintln!("cancelled");
+                finished = true;
                 break;
             }
             SessionAction::Updated(msg) => {
@@ -45,14 +47,25 @@ pub fn run_meet(engine: &Blink, title: &str) -> Result<(), Box<dyn std::error::E
             SessionAction::Unknown(msg) => eprintln!("{msg}"),
         }
     }
+
+    // Ctrl-D / closed stdin: keep a non-empty session instead of dropping it.
+    if !finished && !ctx.cancelled && !ctx.buffer.is_empty() {
+        engine.save_session(&ctx)?;
+        ctx.clear_recovery()?;
+        print_capture(false, false, None);
+    } else if !finished {
+        ctx.clear_recovery()?;
+    }
+
     Ok(())
 }
 
 fn check_recovery(engine: &Blink) -> Result<(), Box<dyn std::error::Error>> {
-    let files = session::list_recovery_files(engine.paths())?;
-    for file in files {
-        eprintln!("recovery: {} (re-run with blink doctor)", file.display());
+    let restored = engine.recover_sessions()?;
+    if restored == 1 {
+        eprintln!("recovered 1 crashed session");
+    } else if restored > 1 {
+        eprintln!("recovered {restored} crashed sessions");
     }
-    let _ = engine.recover_sessions()?;
     Ok(())
 }

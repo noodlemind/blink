@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use blink_core::{CapturePort, CaptureRequest};
+use blink_core::{CapturePort, CaptureRequest, CaptureTarget};
 use chrono::Local;
 
 use crate::adapters::checkbox::{
@@ -10,6 +10,7 @@ use crate::adapters::checkbox::{
     extract_checkbox_ref, hide_checkbox_ref, normalize_checkbox_capture, reattach_checkbox_ref,
 };
 use crate::adapters::dates;
+use crate::adapters::meeting;
 
 use super::paths::AppPaths;
 
@@ -37,8 +38,7 @@ impl SessionContext {
         let recovery_path = paths
             .recovery_dir()
             .join(format!("{}.buf", Local::now().timestamp_millis()));
-        fs::write(&recovery_path, "")?;
-        Ok(Self {
+        let ctx = Self {
             title,
             start: Local::now(),
             buffer: Vec::new(),
@@ -47,18 +47,26 @@ impl SessionContext {
             indent_level: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-        })
+        };
+        ctx.persist_recovery()?;
+        Ok(ctx)
     }
 
     pub fn persist_recovery(&self) -> io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.recovery_path)?;
+        let parent = self.recovery_path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "recovery path has no parent")
+        })?;
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        let clean_title = self.title.replace(['\r', '\n'], " ");
+        writeln!(tmp, "# title: {clean_title}")?;
+        writeln!(tmp, "# started: {}", self.start.to_rfc3339())?;
+        writeln!(tmp, "# pid: {}", std::process::id())?;
         for line in &self.buffer {
-            writeln!(file, "{line}")?;
+            writeln!(tmp, "{line}")?;
         }
+        tmp.as_file().sync_all()?;
+        tmp.persist(&self.recovery_path).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -297,7 +305,7 @@ pub fn apply_session_line(ctx: &mut SessionContext, line: &str) -> SessionAction
         let entry = if let Some(converted) = convert_trailing_todo(line) {
             format_meeting_entry(&converted, ctx.indent_level, None, true, today)
         } else {
-            format_meeting_entry(line, ctx.indent_level, None, false, today)
+            format_meeting_entry(line, ctx.indent_level, None, true, today)
         };
         ctx.buffer.push(entry);
         return SessionAction::Continue;
@@ -423,8 +431,16 @@ pub fn apply_session_line(ctx: &mut SessionContext, line: &str) -> SessionAction
 pub fn save_session(capturer: &dyn CapturePort, ctx: &SessionContext) -> io::Result<()> {
     let start_str = ctx.start.format("%H:%M").to_string();
     let end_str = Local::now().format("%H:%M").to_string();
-    let header = format!("- \u{1f4dd} {} ({start_str}-{end_str})", ctx.title);
+    let base_title = if ctx.title.trim().is_empty() {
+        "Meeting"
+    } else {
+        ctx.title.trim()
+    };
+    let formatted_title = meeting::format_meeting_title(base_title);
+    let time_range = format!("{start_str}-{end_str}");
+    let header = meeting::format_meeting_header(&formatted_title, Some(&time_range));
     let mut lines = vec![header];
+    let mut note_lines = Vec::new();
     for item in &ctx.buffer {
         for sub in item.split('\n') {
             let lead = sub.bytes().take_while(|b| *b == b' ').count();
@@ -432,18 +448,126 @@ pub fn save_session(capturer: &dyn CapturePort, ctx: &SessionContext) -> io::Res
             if rest.trim().is_empty() {
                 continue;
             }
-            let pad = " ".repeat(2 + lead);
+            let pad = " ".repeat(4 + lead);
             if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
-                lines.push(format!("{pad}{rest}"));
+                note_lines.push(format!("{pad}{rest}"));
             } else {
-                lines.push(format!("{pad}- {rest}"));
+                note_lines.push(format!("{pad}- {rest}"));
             }
         }
     }
+    if !note_lines.is_empty() {
+        lines.push("  - Notes".to_string());
+        lines.extend(note_lines);
+    }
     capturer
-        .capture(&CaptureRequest::raw(lines.join("\n")))
+        .capture(
+            &CaptureRequest::raw(lines.join("\n"))
+                .with_target(CaptureTarget::Date(ctx.start.date_naive())),
+        )
         .map_err(|err| io::Error::other(err.to_string()))?;
     Ok(())
+}
+
+#[derive(Debug, Default)]
+struct ParsedRecoveryBuf {
+    title: Option<String>,
+    started: Option<chrono::DateTime<Local>>,
+    pid: Option<u32>,
+    body: Vec<String>,
+}
+
+fn parse_recovery_buf(content: &str) -> ParsedRecoveryBuf {
+    let mut parsed = ParsedRecoveryBuf::default();
+    let mut in_header = true;
+
+    for (idx, line) in content.lines().enumerate() {
+        if in_header && idx < 3 {
+            if parsed.title.is_none() {
+                if let Some(t) = line.strip_prefix("# title:") {
+                    let clean = t.trim();
+                    if !clean.is_empty() {
+                        parsed.title = Some(clean.to_string());
+                    }
+                    continue;
+                }
+            }
+            if parsed.started.is_none() {
+                if let Some(s) = line.strip_prefix("# started:") {
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s.trim()) {
+                        parsed.started = Some(dt.with_timezone(&Local));
+                    }
+                    continue;
+                }
+            }
+            if parsed.pid.is_none() {
+                if let Some(p) = line.strip_prefix("# pid:") {
+                    if let Ok(pid) = p.trim().parse::<u32>() {
+                        parsed.pid = Some(pid);
+                    }
+                    continue;
+                }
+            }
+            in_header = false;
+        }
+        parsed.body.push(line.to_string());
+    }
+
+    parsed
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid_t <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 checks process existence without delivering any signal.
+    let rc = unsafe { libc::kill(pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    type Handle = *mut std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> Handle;
+        fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    // SAFETY: OpenProcess returns null on error; valid handles are closed via CloseHandle.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return io::Error::last_os_error().raw_os_error() == Some(5);
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_pid_alive(_pid: u32) -> bool {
+    false
 }
 
 pub fn list_recovery_files(paths: &AppPaths) -> io::Result<Vec<PathBuf>> {
@@ -451,32 +575,50 @@ pub fn list_recovery_files(paths: &AppPaths) -> io::Result<Vec<PathBuf>> {
     if !dir.exists() {
         return Ok(vec![]);
     }
-    let mut files: Vec<PathBuf> = fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "buf"))
-        .collect();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() || path.extension().is_none_or(|ext| ext != "buf") {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let parsed = parse_recovery_buf(&content);
+        if parsed.body.iter().all(|l| l.trim().is_empty()) {
+            continue;
+        }
+        if parsed.pid.is_some_and(is_pid_alive) {
+            continue;
+        }
+        files.push(path);
+    }
     files.sort();
     Ok(files)
 }
 
-pub fn recover_session(
-    capturer: &dyn CapturePort,
-    buf_path: &Path,
-    title: &str,
-) -> io::Result<()> {
+pub fn recover_session(capturer: &dyn CapturePort, buf_path: &Path, title: &str) -> io::Result<()> {
     let content = fs::read_to_string(buf_path)?;
+    let parsed = parse_recovery_buf(&content);
+    let effective_title = if title == "Recovered session" {
+        parsed.title.unwrap_or_else(|| title.to_string())
+    } else {
+        title.to_string()
+    };
     let ctx = SessionContext {
-        title: title.to_string(),
-        start: Local::now(),
-        buffer: content.lines().map(String::from).collect(),
+        title: effective_title,
+        start: parsed.started.unwrap_or_else(Local::now),
+        buffer: parsed.body,
         cancelled: false,
         recovery_path: buf_path.to_path_buf(),
         indent_level: 0,
         undo_stack: Vec::new(),
         redo_stack: Vec::new(),
     };
-    save_session(capturer, &ctx)?;
+    if !ctx.buffer.iter().all(|l| l.trim().is_empty()) {
+        save_session(capturer, &ctx)?;
+    }
     ctx.clear_recovery()?;
     Ok(())
 }
@@ -586,7 +728,9 @@ mod tests {
 
         // /connect multi-word tag preserves embedded ^ref at end of line
         let updated = apply_session_line(&mut ctx, "/connect #[Engineering Team]");
-        assert!(matches!(updated, SessionAction::Updated(ref s) if s.contains("#[Engineering Team]")));
+        assert!(
+            matches!(updated, SessionAction::Updated(ref s) if s.contains("#[Engineering Team]"))
+        );
         let task_line = &ctx.buffer[2];
         assert!(task_line.starts_with("    - [ ] Send follow up #[Engineering Team] ^"));
 
@@ -629,7 +773,8 @@ mod tests {
             .active_notebook
             .join(format!("{}.md", Local::now().format("%Y-%m-%d")));
         let saved = sub.read(&ReadRequest::file(&today_path)).unwrap().body;
-        assert!(saved.contains("  - Top bullet\n    - Child bullet\n      - [ ] Send follow up #[Engineering Team] [[2026-12-07]] ^"));
+        assert!(saved.contains("- \u{1f4dd} [[Architecture]] ("));
+        assert!(saved.contains("  - Notes\n    - Top bullet\n      - Child bullet\n        - [ ] Send follow up #[Engineering Team] [[2026-12-07]] ^"));
     }
 
     #[test]
@@ -668,5 +813,58 @@ mod tests {
         assert!(preview.starts_with("- [ ] Plain subline [[2026-12-07]]"));
         assert!(ctx.buffer[2].starts_with("  - [ ] Plain subline [[2026-12-07]] ^"));
         assert!(extract_checkbox_ref(&ctx.buffer[2]).is_some());
+    }
+
+    #[test]
+    fn inline_checkbox_scheduling_meeting_unification_and_crash_recovery_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_home(dir.path().to_path_buf());
+        let mut ctx = SessionContext::new(&paths, "Sprint Planning".into()).unwrap();
+
+        // Inline checkbox (without /todo) gets task scheduling and ^ref
+        assert_eq!(
+            apply_session_line(&mut ctx, "[] Finalize roadmap tomorrow"),
+            SessionAction::Continue
+        );
+        let tomorrow = (Local::now().date_naive() + chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        assert!(ctx.buffer[0].contains(&format!("[[{tomorrow}]]")));
+        assert!(extract_checkbox_ref(&ctx.buffer[0]).is_some());
+
+        // persist_recovery writes header + skips live PID and empty files
+        ctx.persist_recovery().unwrap();
+        let rec_raw = fs::read_to_string(&ctx.recovery_path).unwrap();
+        assert!(rec_raw.contains("# title: Sprint Planning"));
+        assert!(rec_raw.contains("# started:"));
+        assert!(rec_raw.contains("# pid:"));
+        // Current PID is alive, so list_recovery_files skips this active session
+        assert!(list_recovery_files(&paths).unwrap().is_empty());
+
+        // Empty .buf file is skipped
+        let empty_buf = paths.recovery_dir().join("empty.buf");
+        fs::write(&empty_buf, "# title: Empty\n# pid: 99999999\n").unwrap();
+        assert!(list_recovery_files(&paths).unwrap().is_empty());
+
+        // Dead PID .buf file IS listed and recovered with its original title under Notes
+        let dead_buf = paths.recovery_dir().join("dead.buf");
+        fs::write(
+            &dead_buf,
+            "# title: Design Review\n# started: 2026-12-08T10:00:00+00:00\n# pid: 99999999\n- Discussed API\n",
+        )
+        .unwrap();
+        assert_eq!(list_recovery_files(&paths).unwrap(), vec![dead_buf.clone()]);
+
+        let sub = blink_core::MarkdownSubstrate::new(blink_core::paths::NotebookPaths::new(
+            paths.active_notebook.clone(),
+        ));
+        let recovered = recover_all(&paths, &sub).unwrap();
+        assert_eq!(recovered, 1);
+        assert!(!dead_buf.exists());
+
+        let records = crate::adapters::meeting::list_meeting_records(&sub).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].display_title, "Design Review");
+        assert_eq!(records[0].notes_count, 1);
     }
 }

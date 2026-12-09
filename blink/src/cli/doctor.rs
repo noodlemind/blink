@@ -10,10 +10,7 @@ pub fn print_doctor(report: &DoctorReport) {
         report.doc_count
     );
     println!("  index queue: {} pending", report.queue_pending);
-    println!(
-        "  fallback queue: {} pending",
-        report.fallback_pending
-    );
+    println!("  fallback queue: {} pending", report.fallback_pending);
     if report.recovery_pending > 0 {
         println!(
             "  recovery buffers: {} pending (run `/recover` in REPL)",
@@ -26,10 +23,7 @@ pub fn print_doctor(report: &DoctorReport) {
     }
 
     if report.flushed_queue > 0 {
-        println!(
-            "  flushed {} queued index entries",
-            report.flushed_queue
-        );
+        println!("  flushed {} queued index entries", report.flushed_queue);
     }
 
     if report.suggest_flush {

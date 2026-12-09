@@ -7,9 +7,9 @@ use blink_core::paths::{
     write_configured_home, HomeSource,
 };
 
+use crate::adapters::checkbox::{create_checkbox_ref, normalize_checkbox_capture};
 #[cfg(feature = "bench")]
 use crate::bench;
-use crate::adapters::checkbox::{create_checkbox_ref, normalize_checkbox_capture};
 use crate::engine::{Blink, CaptureOutcome, RecallOptions};
 
 use super::block::{capture_from_editor, capture_from_stdin};
@@ -117,7 +117,10 @@ fn run_home_command(
             let written = write_configured_home(&raw).map_err(|err| {
                 io::Error::new(
                     err.kind(),
-                    format!("cannot set blink home to `{}`: {err}", expand_tilde(&raw).display()),
+                    format!(
+                        "cannot set blink home to `{}`: {err}",
+                        expand_tilde(&raw).display()
+                    ),
                 )
             })?;
             let (effective, source) = resolve_blink_home_info(opts.home.as_deref());
@@ -240,7 +243,8 @@ fn dispatch(
             let outcome = match normalize_checkbox_capture(&text) {
                 Some(normalized) => {
                     let today = chrono::Local::now().date_naive();
-                    let scheduled = crate::adapters::dates::apply_task_scheduling(&normalized, today);
+                    let scheduled =
+                        crate::adapters::dates::apply_task_scheduling(&normalized, today);
                     let checkbox = create_checkbox_ref(&scheduled);
                     engine.capture_raw_with_fallback(&checkbox)
                 }
@@ -357,10 +361,7 @@ fn dispatch(
                         crate::adapters::graph::NodeKind::Zettel => "\u{25c6}",
                         _ => "\u{25cb}",
                     };
-                    println!(
-                        "{badge} [[{}]] ({} backlinks)",
-                        n.title, n.backlink_count
-                    );
+                    println!("{badge} [[{}]] ({} backlinks)", n.title, n.backlink_count);
                 }
             }
             Ok(())
@@ -394,7 +395,10 @@ fn dispatch(
                 }
                 println!("Linked References ({})", view.linked.len());
                 for b in &view.linked {
-                    println!("  \u{2022} {}  {}  #{}", b.source_label, b.line_text, b.source_docid);
+                    println!(
+                        "  \u{2022} {}  {}  #{}",
+                        b.source_label, b.line_text, b.source_docid
+                    );
                 }
                 if !view.unlinked.is_empty() {
                     println!("Unlinked References ({})", view.unlinked.len());

@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use blink_core::{FindPort, FindQuery};
+use blink_core::markdown::parse_entries;
+use blink_core::{Entry, FindPort, FindQuery};
 
 use crate::adapters::checkbox::hide_checkbox_ref;
 use crate::engine::types::SearchResult;
@@ -12,12 +15,20 @@ pub fn search(
     query: &str,
     limit: u32,
 ) -> Result<Vec<SearchResult>, Box<dyn std::error::Error>> {
+    if query.trim().is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
     let output = Command::new("rg")
+        .arg("-F")
+        .arg("--smart-case")
         .arg("--line-number")
         .arg("--no-heading")
         .arg("--null")
+        .arg("--glob")
+        .arg("*.md")
         .arg("--max-count")
         .arg(limit.to_string())
+        .arg("--")
         .arg(query)
         .arg(notebook)
         .output();
@@ -26,13 +37,16 @@ pub fn search(
         Ok(out) if out.status.success() || !out.stdout.is_empty() => {
             let text = String::from_utf8_lossy(&out.stdout);
             let mut results = Vec::new();
+            let mut entry_cache: HashMap<String, Vec<Entry>> = HashMap::new();
             for line in text.lines().take(limit as usize) {
-                if let Some(result) = parse_rg_line(line) {
+                if let Some(mut result) = parse_rg_line(line) {
+                    enrich_rg_result(&mut result, &mut entry_cache);
                     results.push(result);
                 }
             }
             Ok(results)
         }
+        Ok(out) if out.status.code() == Some(1) => Ok(Vec::new()),
         _ => {
             let hits = finder.find(&FindQuery::text(query, limit))?;
             Ok(hits
@@ -50,6 +64,25 @@ pub fn search(
                     }
                 })
                 .collect())
+        }
+    }
+}
+
+fn enrich_rg_result(result: &mut SearchResult, cache: &mut HashMap<String, Vec<Entry>>) {
+    if !cache.contains_key(&result.path) {
+        let entries = fs::read_to_string(&result.path)
+            .map(|content| parse_entries(&content, Path::new(&result.path)))
+            .unwrap_or_default();
+        cache.insert(result.path.clone(), entries);
+    }
+    if let Some(entries) = cache.get(&result.path) {
+        if let Some(entry) = entries
+            .iter()
+            .find(|e| result.line_start >= e.line_start && result.line_start <= e.line_end)
+        {
+            result.docid = entry.docid.clone();
+            result.body = entry.body.clone();
+            result.line_end = entry.line_end;
         }
     }
 }
@@ -83,5 +116,25 @@ mod tests {
         assert_eq!(result.path, r"C:\notes\2026-07-31.md");
         assert_eq!(result.line_start, 3);
         assert_eq!(result.display, "meet at 10:30");
+    }
+
+    #[test]
+    fn search_handles_literal_flags_zero_matches_and_populates_docid() {
+        use blink_core::paths::NotebookPaths;
+        use blink_core::{CapturePort, CaptureRequest, MarkdownSubstrate};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = MarkdownSubstrate::new(NotebookPaths::new(dir.path().to_path_buf()));
+        let rec = sub
+            .capture(&CaptureRequest::raw("- [ ] Check -flag and [[Alpha]]"))
+            .unwrap();
+
+        let hits = search(&sub.paths().notebook_dir, &sub, "-flag", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].docid, rec.docid);
+        assert!(hits[0].body.contains("[[Alpha]]"));
+
+        let empty = search(&sub.paths().notebook_dir, &sub, "no-such-term-xyz", 10).unwrap();
+        assert!(empty.is_empty());
     }
 }

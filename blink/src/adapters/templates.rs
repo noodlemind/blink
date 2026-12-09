@@ -11,6 +11,16 @@ pub struct TemplateSummary {
     pub preview: String,
 }
 
+fn template_preview(raw: &str) -> String {
+    raw.lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(48)
+        .collect()
+}
+
 pub fn list_templates(dir: &Path) -> io::Result<Vec<TemplateSummary>> {
     if !dir.exists() {
         return Ok(Vec::new());
@@ -26,14 +36,7 @@ pub fn list_templates(dir: &Path) -> io::Result<Vec<TemplateSummary>> {
             continue;
         };
         let raw = fs::read_to_string(&path).unwrap_or_default();
-        let preview = raw
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .trim()
-            .chars()
-            .take(48)
-            .collect();
+        let preview = template_preview(&raw);
         items.push(TemplateSummary {
             name: stem.to_string(),
             path,
@@ -46,10 +49,39 @@ pub fn list_templates(dir: &Path) -> io::Result<Vec<TemplateSummary>> {
 
 pub fn load_template(dir: &Path, name: &str) -> io::Result<Option<(TemplateSummary, String)>> {
     let clean = sanitize_template_name(name)?;
-    for summary in list_templates(dir)? {
-        if summary.name.eq_ignore_ascii_case(&clean) {
-            let content = fs::read_to_string(&summary.path)?;
-            return Ok(Some((summary, content)));
+    let slug = slugify_template_name(name)?;
+    let slug_path = dir.join(format!("{slug}.md"));
+    match fs::read_to_string(&slug_path) {
+        Ok(content) => {
+            let preview = template_preview(&content);
+            return Ok(Some((
+                TemplateSummary {
+                    name: slug,
+                    path: slug_path,
+                    preview,
+                },
+                content,
+            )));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if clean != slug {
+        let exact_path = dir.join(format!("{clean}.md"));
+        match fs::read_to_string(&exact_path) {
+            Ok(content) => {
+                let preview = template_preview(&content);
+                return Ok(Some((
+                    TemplateSummary {
+                        name: clean,
+                        path: exact_path,
+                        preview,
+                    },
+                    content,
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(None)
@@ -152,6 +184,9 @@ mod tests {
 
         let (summary, raw) = load_template(dir.path(), "daily-standup").unwrap().unwrap();
         assert_eq!(summary.name, "daily-standup");
+        let (by_title, _) = load_template(dir.path(), "Daily Standup").unwrap().unwrap();
+        assert_eq!(by_title.name, "daily-standup");
+        assert!(load_template(dir.path(), "nonexistent").unwrap().is_none());
         let (rendered, cursor) = render_template(&format!("{raw}{{{{unknown}}}}"), Local::now());
         assert!(rendered.contains(&Local::now().format("%Y-%m-%d").to_string()));
         assert!(rendered.contains("{{unknown}}"));

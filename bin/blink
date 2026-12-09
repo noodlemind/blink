@@ -1,13 +1,38 @@
-#!/usr/bin/env bash
-set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="$ROOT/target/release/blink"
-if [[ -x "$BIN" ]]; then
-  exec "$BIN" "$@"
+#!/usr/bin/env sh
+# Dev launcher. Prefer the packaged native binary, then a local Cargo build.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+
+platform=$(uname -s)
+machine=$(uname -m)
+case "$platform" in
+  Darwin) os=darwin ;;
+  Linux) os=linux ;;
+  MINGW*|MSYS*|CYGWIN*|Windows_NT) os=win32 ;;
+  *) os=$(printf '%s' "$platform" | tr '[:upper:]' '[:lower:]') ;;
+esac
+case "$machine" in
+  x86_64|amd64) arch=x64 ;;
+  arm64|aarch64) arch=arm64 ;;
+  *) arch=$machine ;;
+esac
+if [ "$os" = "win32" ]; then
+  name=blink.exe
+else
+  name=blink
 fi
-BIN="$ROOT/target/debug/blink"
-if [[ -x "$BIN" ]]; then
-  exec "$BIN" "$@"
-fi
+
+try_exec() {
+  bin=$1
+  shift
+  if [ -x "$bin" ]; then
+    exec "$bin" "$@"
+  fi
+}
+
+try_exec "$ROOT/binaries/$os-$arch/$name" "$@"
+try_exec "$ROOT/target/release/$name" "$@"
+try_exec "$ROOT/target/debug/$name" "$@"
+
 echo "blink: build with 'cargo build --release' first" >&2
 exit 1

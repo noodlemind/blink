@@ -28,11 +28,50 @@ impl Default for UserConfig {
     }
 }
 
-pub fn load_config(config_path: &Path) -> UserConfig {
-    match fs::read_to_string(config_path) {
-        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-        Err(_) => UserConfig::default(),
+pub fn sanitize_notebook_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.starts_with('.')
+    {
+        if !trimmed.is_empty() {
+            eprintln!(
+                "blink: warning: unsafe active_notebook {trimmed:?}; falling back to \"active\""
+            );
+        }
+        return default_notebook();
     }
+    trimmed.to_string()
+}
+
+pub fn load_config(config_path: &Path) -> UserConfig {
+    let mut cfg = match fs::read_to_string(config_path) {
+        Ok(raw) => match serde_json::from_str::<UserConfig>(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                eprintln!(
+                    "blink: warning: invalid config at {}: {err}; using defaults",
+                    config_path.display()
+                );
+                UserConfig::default()
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => UserConfig::default(),
+        Err(err) => {
+            eprintln!(
+                "blink: warning: could not read config at {}: {err}; using defaults",
+                config_path.display()
+            );
+            UserConfig::default()
+        }
+    };
+    cfg.active_notebook = sanitize_notebook_name(&cfg.active_notebook);
+    cfg
 }
 
 /// Write-side counterpart to [`load_config`], retained as public API for
@@ -42,7 +81,9 @@ pub fn save_config(config_path: &Path, config: &UserConfig) -> std::io::Result<(
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(config)?;
+    let mut sanitized = config.clone();
+    sanitized.active_notebook = sanitize_notebook_name(&config.active_notebook);
+    let json = serde_json::to_string_pretty(&sanitized)?;
     fs::write(config_path, json)
 }
 
@@ -62,5 +103,25 @@ mod tests {
         let raw = r#"{"active_notebook":"personal"}"#;
         let config: UserConfig = serde_json::from_str(raw).unwrap();
         assert_eq!(config.active_notebook, "personal");
+    }
+
+    #[test]
+    fn sanitizes_traversal_and_invalid_json_falls_back_to_default() {
+        assert_eq!(sanitize_notebook_name("../escape"), "active");
+        assert_eq!(sanitize_notebook_name("foo/bar"), "active");
+        assert_eq!(sanitize_notebook_name("foo\\bar"), "active");
+        assert_eq!(sanitize_notebook_name(".hidden"), "active");
+        assert_eq!(sanitize_notebook_name("  "), "active");
+        assert_eq!(sanitize_notebook_name("work"), "work");
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        fs::write(&cfg_path, r#"{"active_notebook":"../../etc"}"#).unwrap();
+        assert_eq!(load_config(&cfg_path).active_notebook, "active");
+
+        fs::write(&cfg_path, "{broken json").unwrap();
+        let fallback = load_config(&cfg_path);
+        assert_eq!(fallback.active_notebook, "active");
+        assert_eq!(fallback.archive_after_days, 365);
     }
 }

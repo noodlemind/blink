@@ -23,9 +23,8 @@ pub fn run_external(name: &str, args: &[String]) -> Result<(), Box<dyn std::erro
         format!("blink-{trimmed}")
     };
 
-    let exe_path = find_external_binary(&bin_name).ok_or_else(|| {
-        format!("extension `{bin_name}` not found alongside blink or in PATH")
-    })?;
+    let exe_path = find_external_binary(&bin_name)
+        .ok_or_else(|| format!("extension `{bin_name}` not found alongside blink or in PATH"))?;
 
     let home = resolve_blink_home();
     let config = load_config(&home.join("config.json"));
