@@ -10,3 +10,5 @@ pub mod paths;
 pub mod ripgrep;
 pub mod session;
 pub mod templates;
+pub mod trail;
+pub mod wal;

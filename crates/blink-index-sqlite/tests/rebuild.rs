@@ -12,8 +12,8 @@ use chrono::NaiveDate;
 fn setup() -> (MarkdownSubstrate, SqliteIndex, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let notebook = dir.path().join("notebooks").join("active");
-    let substrate = MarkdownSubstrate::from_notebook_dir(notebook.clone());
-    let index = SqliteIndex::new(notebook.join("index.sqlite"));
+    let substrate = MarkdownSubstrate::from_notebook_dir(notebook);
+    let index = SqliteIndex::new(substrate.paths().cache_dir().join("index.sqlite"));
     (substrate, index, dir)
 }
 
@@ -535,5 +535,160 @@ fn migrates_legacy_v6_database_to_v7_cleanly() {
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 8);
+    assert_eq!(SCHEMA_VERSION, 9);
+}
+
+#[test]
+fn schema_v9_indexes_arbitrary_frontmatter_filters_edges_and_supersedes() {
+    use std::path::PathBuf;
+
+    let (sub, idx, _guard) = setup();
+    sub.mutate(&Mutation::PutFile {
+        path: PathBuf::from("learnings/auth/jwt-v1.md"),
+        content: concat!(
+            "---\n",
+            "id: auth/jwt-v1\n",
+            "title: \"JWT Rotation v1\"\n",
+            "kind: learning\n",
+            "status: active\n",
+            "priority: 1\n",
+            "tags: [auth, security]\n",
+            "project: \"[[Auth Service]]\"\n",
+            "---\n\n",
+            "Rotate JWT signing keys weekly.\n"
+        )
+        .into(),
+        expect_rev: None,
+        create_only: true,
+    })
+    .unwrap();
+
+    sub.mutate(&Mutation::PutFile {
+        path: PathBuf::from("learnings/auth/jwt-v2.md"),
+        content: concat!(
+            "---\n",
+            "id: auth/jwt-v2\n",
+            "title: \"JWT Rotation v2\"\n",
+            "kind: learning\n",
+            "status: active\n",
+            "priority: 2\n",
+            "tags: [auth, zero-trust]\n",
+            "supersedes: auth/jwt-v1\n",
+            "---\n\n",
+            "Rotate JWT_SIGNING_KEY every 24h.\n"
+        )
+        .into(),
+        expect_rev: None,
+        create_only: true,
+    })
+    .unwrap();
+
+    sub.mutate(&Mutation::PutFile {
+        path: PathBuf::from("plans/auth-service.md"),
+        content: concat!(
+            "---\n",
+            "id: plan/auth-service\n",
+            "title: \"Auth Service\"\n",
+            "kind: plan\n",
+            "status: draft\n",
+            "---\n\n",
+            "See [[JWT Rotation v2]].\n"
+        )
+        .into(),
+        expect_rev: None,
+        create_only: true,
+    })
+    .unwrap();
+
+    idx.rebuild(&sub).unwrap();
+
+    assert_eq!(
+        idx.resolve_stable_id(&sub, "auth/jwt-v1")
+            .unwrap()
+            .map(|p| sub.paths().rel_path(&p).unwrap()),
+        Some("learnings/auth/jwt-v1.md".to_string())
+    );
+
+    let hits = idx
+        .query_files(
+            &sub,
+            Some("JWT_SIGNING_KEY"),
+            &[
+                ("kind".into(), "learning".into()),
+                ("tags".into(), "zero-trust".into()),
+                ("priority".into(), "2".into()),
+            ],
+            Some("learnings/"),
+            10,
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].rel_path, "learnings/auth/jwt-v2.md");
+
+    let superseding = idx.superseded_by(&sub, "learnings/auth/jwt-v1.md").unwrap();
+    assert_eq!(superseding, vec!["learnings/auth/jwt-v2.md".to_string()]);
+
+    let edges = idx.file_edges(&sub, "auth/jwt-v1", 2).unwrap();
+    assert!(edges
+        .iter()
+        .any(|e| e.kind == "fm:supersedes" && e.src_path == "learnings/auth/jwt-v2.md"));
+    assert!(edges
+        .iter()
+        .any(|e| e.kind == "fm:project" && e.dst_path.as_deref() == Some("plans/auth-service.md")));
+}
+
+#[test]
+fn hardening_prefix_boundary_case_insensitive_supersedes_delete_cleanup_and_trigger_repair() {
+    let (sub, idx, _guard) = setup();
+
+    sub.mutate(&Mutation::PutFile {
+        path: std::path::PathBuf::from("learnings/a.md"),
+        content: "---\nid: learn/a\ntitle: \"Alpha Concept\"\nkind: learning\n---\n\nbody a\n"
+            .into(),
+        expect_rev: None,
+        create_only: true,
+    })
+    .unwrap();
+    sub.mutate(&Mutation::PutFile {
+        path: std::path::PathBuf::from("learnings-other/b.md"),
+        content: "---\nid: learn/b\ntitle: \"Beta Other\"\nkind: learning\nSupersedes: \"Alpha Concept\"\n---\n\nbody b\n"
+            .into(),
+        expect_rev: None,
+        create_only: true,
+    })
+    .unwrap();
+
+    idx.rebuild(&sub).unwrap();
+
+    // --prefix learnings must not match learnings-other/b.md
+    let scoped = idx
+        .query_files(&sub, None, &[], Some("learnings"), 10)
+        .unwrap();
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0].rel_path, "learnings/a.md");
+
+    // Case-insensitive `Supersedes` key + title scalar resolves back to `learnings-other/b.md`
+    let sup = idx.superseded_by(&sub, "learn/a").unwrap();
+    assert_eq!(sup, vec!["learnings-other/b.md".to_string()]);
+
+    // Removing target updates dst_path to NULL on refresh_file
+    let a_full = sub.paths().notebook_dir.join("learnings/a.md");
+    fs::remove_file(&a_full).unwrap();
+    idx.refresh_file(&sub, &a_full).unwrap();
+    let edges_after_del = idx.file_edges(&sub, "learn/b", 1).unwrap();
+    assert!(edges_after_del
+        .iter()
+        .all(|e| e.dst_path.as_deref() != Some("learnings/a.md")));
+
+    // Dropping FTS triggers externally repairs cleanly on next open
+    {
+        let conn = rusqlite::Connection::open(idx.db_path()).unwrap();
+        conn.execute("DROP TRIGGER IF EXISTS files_ai", []).unwrap();
+    }
+    let idx_reopened = SqliteIndex::new(idx.db_path().to_path_buf());
+    let hits = idx_reopened
+        .query_files(&sub, Some("Beta"), &[], None, 10)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].rel_path, "learnings-other/b.md");
 }

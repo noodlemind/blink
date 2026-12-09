@@ -54,7 +54,9 @@ pub fn run_done(
             // without --verbose; otherwise the user is told to use a ref that
             // the command did not reveal.
             if let crate::engine::CompleteError::Ambiguous(items) = &err {
-                print_ambiguous_checkboxes(items, opts.json);
+                if !opts.json {
+                    print_ambiguous_checkboxes(items, false);
+                }
             }
             Err(err.into())
         }

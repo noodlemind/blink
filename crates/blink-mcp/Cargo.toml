@@ -1,0 +1,23 @@
+[package]
+name = "blink-mcp"
+version = "0.10.0"
+edition = "2021"
+description = "Optional MCP stdio server binary wrapping blink-core and Blink engine"
+license = "MIT"
+
+[[bin]]
+name = "blink-mcp"
+path = "src/main.rs"
+
+[features]
+default = ["sqlite-index"]
+sqlite-index = ["blink/sqlite-index"]
+
+[dependencies]
+blink = { path = "../../blink", default-features = false }
+blink-core = { path = "../blink-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "=3.14.0"

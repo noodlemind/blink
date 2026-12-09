@@ -28,7 +28,15 @@ pub fn run_external(name: &str, args: &[String]) -> Result<(), Box<dyn std::erro
 
     let home = resolve_blink_home();
     let config = load_config(&home.join("config.json"));
-    let notebook = home.join("notebooks").join(&config.active_notebook);
+    let notebook = env::var("BLINK_NOTEBOOK")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| {
+            home.join("notebooks")
+                .join(&config.active_notebook)
+                .to_string_lossy()
+                .into_owned()
+        });
 
     let status = Command::new(&exe_path)
         .args(args)

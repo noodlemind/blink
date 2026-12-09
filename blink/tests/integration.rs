@@ -394,3 +394,205 @@ fn cli_home_command_cli_flag_and_tilde_expansion() {
     let show_str = String::from_utf8_lossy(&show_json.stdout);
     assert!(show_str.contains("\"source\": \"default\""), "{show_str}");
 }
+
+#[test]
+fn notebook_stays_markdown_only_for_git_and_cloud_sync() {
+    use std::fs;
+    use std::path::Path;
+
+    fn collect_non_git_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == ".git" || name == ".gitignore" {
+                continue;
+            }
+            if path.is_dir() {
+                collect_non_git_files(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    let (engine, _guard) = temp_engine();
+    let notebook = &engine.paths().active_notebook;
+
+    // Simulate a git repository initialized inside the active notebook.
+    let git_dir = notebook.join(".git");
+    fs::create_dir_all(&git_dir).unwrap();
+    fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(git_dir.join("config"), "[core]\n\tbare = false\n").unwrap();
+    fs::write(notebook.join(".gitignore"), "").unwrap();
+
+    // Perform normal operations: daily captures, zettel creation, promote, edit, recall, reindex.
+    let rec1 = engine.capture("cloud sync test note").unwrap();
+    let rec2 = engine.capture_raw("- [ ] shared folder task").unwrap();
+    engine
+        .create_note("Shared Zettel", "Zettel body content", vec![], vec![])
+        .unwrap();
+    engine
+        .promote_block(&rec1.docid, Some("Promoted Shared Note"))
+        .unwrap();
+    let loaded = engine.get(&rec2.docid, 0).unwrap();
+    engine
+        .mutate(&blink_core::Mutation::ReplaceEntry {
+            docid: rec2.docid.clone(),
+            expected_body: loaded.body,
+            new_body: "- [ ] shared folder task updated".to_string(),
+        })
+        .unwrap();
+
+    // Capture an old daily entry (> default 365 archive_after_days) so `doctor()` rotates it to archive/.
+    let old_date = chrono::Local::now().date_naive() - chrono::Duration::days(400);
+    engine
+        .capture_for_date(old_date, "old entry to archive")
+        .unwrap();
+
+    engine.reindex().unwrap();
+    let doctor_report = engine.doctor().unwrap();
+    assert_eq!(doctor_report.archived_files, 1);
+
+    let hits = engine
+        .recall("shared folder task updated", RecallOptions::default())
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+
+    // Every file under active_notebook (excluding .git/.gitignore) must be plain .md.
+    let mut notebook_files = Vec::new();
+    collect_non_git_files(notebook, &mut notebook_files);
+    assert!(
+        !notebook_files.is_empty(),
+        "expected markdown files in notebook"
+    );
+    for path in &notebook_files {
+        assert_eq!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("md"),
+            "unexpected non-markdown file in shared notebook: {}",
+            path.display()
+        );
+    }
+
+    // Derived/lock files live under machine-local cache_dir, outside active_notebook.
+    let cache_dir = engine.paths().cache_dir();
+    let lock_path = engine.paths().notebook_paths().lock_file();
+    let index_path = engine.paths().index_db();
+    assert!(lock_path.starts_with(cache_dir));
+    assert!(!lock_path.starts_with(notebook));
+    assert!(lock_path.exists());
+    assert!(index_path.starts_with(cache_dir));
+    assert!(!index_path.starts_with(notebook));
+    #[cfg(feature = "sqlite-index")]
+    assert!(index_path.exists());
+
+    // Simulate an external `git pull` / cloud sync modifying today's daily file on disk.
+    let today = chrono::Local::now().date_naive();
+    let daily_path = engine.paths().notebook_paths().daily_file_for(today);
+    let mut disk_content = fs::read_to_string(&daily_path).unwrap();
+    disk_content.push_str("- 12:00 synced from remote laptop");
+    fs::write(&daily_path, disk_content).unwrap();
+
+    // Subsequent recall and capture heal cleanly from the external edit.
+    let synced_hits = engine
+        .recall("synced from remote laptop", RecallOptions::default())
+        .unwrap();
+    assert_eq!(synced_hits.len(), 1);
+
+    let after_sync = engine.capture("captured after remote sync").unwrap();
+    let after_hits = engine
+        .recall("captured after remote sync", RecallOptions::default())
+        .unwrap();
+    assert_eq!(after_hits.len(), 1);
+    assert_eq!(after_hits[0].docid, after_sync.docid);
+}
+
+#[test]
+fn multi_notebook_isolation_and_structured_doc_roundtrip() {
+    use blink::adapters::config::save_registry;
+    use blink_core::{PropOp, YamlValue};
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    let home = tempfile::tempdir().unwrap();
+    let external_nb = tempfile::tempdir().unwrap();
+
+    // Register an external notebook label in notebooks.json
+    let mut reg = BTreeMap::new();
+    reg.insert("team/core".to_string(), external_nb.path().to_path_buf());
+    save_registry(&home.path().join("notebooks.json"), &reg).unwrap();
+
+    let repo_a = Blink::with_home_and_notebook(home.path().to_path_buf(), Some("project/repo-a"))
+        .unwrap();
+    let repo_b = Blink::with_home_and_notebook(home.path().to_path_buf(), Some("project/repo-b"))
+        .unwrap();
+    let team =
+        Blink::with_home_and_notebook(home.path().to_path_buf(), Some("team/core")).unwrap();
+
+    assert_ne!(repo_a.paths().cache_dir(), repo_b.paths().cache_dir());
+    assert_eq!(team.paths().active_notebook, external_nb.path());
+
+    let put = repo_a
+        .put_file(
+            Path::new("learnings/cache/redis.md"),
+            "---\nid: cache/redis\ntitle: \"Redis TTL\"\nkind: learning\ntags: [cache]\n---\n\nAlways set a jittered TTL.\n",
+            None,
+            true,
+        )
+        .unwrap();
+    let rev1 = put.new_rev.unwrap();
+
+    // Zero cross-notebook leakage
+    assert!(repo_b
+        .query_docs(Some("jittered"), &[], None, 10)
+        .unwrap()
+        .is_empty());
+
+    // Amend with Obsidian-style list append + custom property
+    repo_a
+        .amend_file(
+            "cache/redis",
+            &rev1,
+            vec![
+                PropOp::AddToList {
+                    key: "tags".into(),
+                    values: vec![
+                        YamlValue::String("cache".into()),
+                        YamlValue::String("resilience".into()),
+                    ],
+                },
+                PropOp::Set {
+                    key: "status".into(),
+                    value: YamlValue::String("active".into()),
+                },
+            ],
+            None,
+        )
+        .unwrap();
+
+    let doc = repo_a.get_doc("cache/redis", true).unwrap();
+    assert_eq!(doc.rel_path, "learnings/cache/redis.md");
+    assert_eq!(doc.frontmatter["status"], "active");
+    assert_eq!(doc.frontmatter["tags"], serde_json::json!(["cache", "resilience"]));
+
+    let queried = repo_a
+        .query_docs(
+            Some("jittered"),
+            &[
+                ("kind".into(), "learning".into()),
+                ("tags".into(), "resilience".into()),
+            ],
+            Some("learnings/"),
+            10,
+        )
+        .unwrap();
+    assert_eq!(queried.len(), 1);
+    assert_eq!(queried[0].stable_id.as_deref(), Some("cache/redis"));
+
+    let notebooks = repo_a.list_notebooks().unwrap();
+    assert!(notebooks.iter().any(|n| n.name == "project/repo-a" && n.active));
+    assert!(notebooks.iter().any(|n| n.name == "team/core" && n.registered));
+}

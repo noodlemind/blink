@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use crate::frontmatter::PropOp;
+
 /// Parsed entry from a Markdown daily outliner file or permanent Zettel note.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -112,6 +114,7 @@ pub struct CaptureRecord {
     pub line_start: u32,
     pub line_end: u32,
     pub note_text: String,
+    pub rev: String,
 }
 
 /// Target selector for [`crate::ports::ReadPort::read`].
@@ -119,6 +122,8 @@ pub struct CaptureRecord {
 pub enum ReadTarget {
     /// Locate an entry by its 6-hex `docid` (with or without leading `#`).
     DocId(String),
+    /// Locate a structured note by its frontmatter `id`.
+    StableId(String),
     /// Read a 1-based inclusive line range `[line_start, line_end]` from a notebook file.
     LineRange {
         path: PathBuf,
@@ -142,6 +147,13 @@ impl ReadRequest {
         Self {
             target: ReadTarget::DocId(id.into()),
             context,
+        }
+    }
+
+    pub fn stable_id(id: impl Into<String>) -> Self {
+        Self {
+            target: ReadTarget::StableId(id.into()),
+            context: 0,
         }
     }
 
@@ -174,6 +186,9 @@ impl ReadRequest {
 pub struct ReadResult {
     pub docid: Option<String>,
     pub path: PathBuf,
+    pub rel_path: String,
+    pub stable_id: Option<String>,
+    pub rev: String,
     pub line_start: u32,
     pub line_end: u32,
     pub body: String,
@@ -260,6 +275,20 @@ pub enum Mutation {
         tags: Vec<String>,
         aliases: Vec<String>,
     },
+    /// Write exact verbatim bytes to a notebook-relative path with optional CAS revision check.
+    PutFile {
+        path: PathBuf,
+        content: String,
+        expect_rev: Option<String>,
+        create_only: bool,
+    },
+    /// Byte-preserving property/body amend with mandatory CAS revision check.
+    AmendFile {
+        path: PathBuf,
+        expect_rev: String,
+        prop_ops: Vec<PropOp>,
+        replace_body: Option<String>,
+    },
 }
 
 /// Receipt returned after a successful mutation.
@@ -269,4 +298,7 @@ pub struct MutationReceipt {
     pub line_start: u32,
     pub line_end: u32,
     pub new_docid: Option<String>,
+    pub prev_rev: Option<String>,
+    pub new_rev: Option<String>,
+    pub stable_id: Option<String>,
 }

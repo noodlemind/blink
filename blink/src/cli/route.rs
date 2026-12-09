@@ -22,6 +22,7 @@ const COMMANDS: &[&str] = &[
     "reindex",
     "bench",
     "home",
+    "doc",
     "ext",
     "help",
 ];
@@ -81,6 +82,7 @@ pub enum RouteAction {
         name: String,
         args: Vec<String>,
     },
+    Doc(Vec<String>),
     PipeBlock,
 }
 
@@ -200,6 +202,7 @@ pub fn resolve_route(args: &[String], stdin_tty: bool) -> RouteAction {
                     args: args[2..].to_vec(),
                 }
             }
+            "doc" => RouteAction::Doc(args[1..].to_vec()),
             _ => RouteAction::Help,
         };
     }

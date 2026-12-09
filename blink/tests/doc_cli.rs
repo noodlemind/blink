@@ -1,0 +1,769 @@
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use blink::cli::open::open_file_conflict_safe;
+use blink::engine::Blink;
+use serde_json::Value;
+
+fn run_blink(home: &Path, args: &[&str], stdin_data: Option<&str>) -> std::process::Output {
+    let bin = env!("CARGO_BIN_EXE_blink");
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .env("BLINK_HOME", home)
+        .env_remove("BLINK_NOTEBOOK");
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().unwrap();
+    if let Some(data) = stdin_data {
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(data.as_bytes())
+            .unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn run_blink_bytes(home: &Path, args: &[&str], stdin_data: &[u8]) -> std::process::Output {
+    let bin = env!("CARGO_BIN_EXE_blink");
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .env("BLINK_HOME", home)
+        .env_remove("BLINK_NOTEBOOK")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.as_mut().unwrap().write_all(stdin_data).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn parse_stdout_json(out: &std::process::Output) -> Value {
+    let s = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str(s.trim()).unwrap_or_else(|e| panic!("invalid JSON `{s}`: {e}"))
+}
+
+#[test]
+fn doc_cli_put_get_amend_supersede_retire_trails_links_and_notebooks() {
+    let home = tempfile::tempdir().unwrap();
+    let nb_args = ["--notebook", "project/demo", "--json"];
+    let _ = nb_args;
+
+    // 1. Create doc via `blink doc put --expect-rev none`
+    let v1 = concat!(
+        "---\n",
+        "# keep comment\n",
+        "id: auth/jwt-v1\n",
+        "title: \"JWT Rotation v1\"\n",
+        "kind: learning\n",
+        "status: provisional\n",
+        "tags: [auth]\n",
+        "episodes:\n",
+        "  - path: docs/solutions/auth.md\n",
+        "    kind: fix\n",
+        "provenance:\n",
+        "  source: agent\n",
+        "---\n\n",
+        "Rotate JWT signing keys weekly.\n"
+    );
+    let out_put = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "put",
+            "learnings/auth/jwt-v1.md",
+            "--expect-rev",
+            "none",
+        ],
+        Some(v1),
+    );
+    assert_eq!(out_put.status.code(), Some(0));
+    assert!(out_put.stderr.is_empty());
+    let put_json = parse_stdout_json(&out_put);
+    assert_eq!(put_json["schema_version"], 1);
+    assert_eq!(put_json["ok"], true);
+    assert_eq!(put_json["notebook"], "project/demo");
+    assert_eq!(put_json["content_trust"], "untrusted");
+    let rev1 = put_json["data"]["rev"].as_str().unwrap().to_string();
+
+    // Duplicate create_only fails with exit 4 (E_CONFLICT)
+    let out_dup = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "put",
+            "learnings/auth/jwt-v1.md",
+            "--expect-rev",
+            "none",
+        ],
+        Some(v1),
+    );
+    assert_eq!(out_dup.status.code(), Some(4));
+    assert!(out_dup.stderr.is_empty());
+    assert_eq!(parse_stdout_json(&out_dup)["error"]["code"], "E_CONFLICT");
+
+    // 2. Put a referencing plan so `get --backlinks` and `links --depth 2` have graph edges
+    let plan = "---\nid: plan/auth\ntitle: \"Auth Plan\"\nkind: plan\nplan_digest: deadbeef\n---\n\nSee [[JWT Rotation v1]].\n";
+    let out_plan = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "put",
+            "plans/auth.md",
+            "--expect-rev",
+            "none",
+        ],
+        Some(plan),
+    );
+    assert_eq!(out_plan.status.code(), Some(0));
+    let plan_rev = parse_stdout_json(&out_plan)["data"]["rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. Amend with wrong rev -> exit 4
+    let out_bad_amend = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "amend",
+            "auth/jwt-v1",
+            "--expect-rev",
+            &"0".repeat(64),
+            "--set",
+            "status=active",
+        ],
+        None,
+    );
+    assert_eq!(out_bad_amend.status.code(), Some(4));
+    assert_eq!(
+        parse_stdout_json(&out_bad_amend)["error"]["code"],
+        "E_CONFLICT"
+    );
+
+    // 4. Amend with right rev -> preserves nested episodes/provenance/comment
+    let out_amend = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "amend",
+            "auth/jwt-v1",
+            "--expect-rev",
+            &rev1,
+            "--set",
+            "status=active",
+            "--add",
+            "tags=security",
+            "--add",
+            "tags=rust",
+        ],
+        None,
+    );
+    assert_eq!(out_amend.status.code(), Some(0));
+    let rev2 = parse_stdout_json(&out_amend)["data"]["rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 5. Get with --backlinks
+    let out_get = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "get",
+            "auth/jwt-v1",
+            "--backlinks",
+        ],
+        None,
+    );
+    assert_eq!(out_get.status.code(), Some(0));
+    let get_json = parse_stdout_json(&out_get);
+    assert_eq!(get_json["data"]["rev"], rev2);
+    assert_eq!(get_json["data"]["frontmatter"]["status"], "active");
+    assert_eq!(
+        get_json["data"]["frontmatter"]["tags"],
+        serde_json::json!(["auth", "security", "rust"])
+    );
+    assert!(get_json["data"]["body"]
+        .as_str()
+        .unwrap()
+        .contains("# keep comment\n"));
+    assert!(get_json["data"]["body"]
+        .as_str()
+        .unwrap()
+        .contains("episodes:\n  - path: docs/solutions/auth.md"));
+    assert_eq!(get_json["data"]["backlinks"].as_array().unwrap().len(), 1);
+
+    // 6. Search & list & links
+    let out_search = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "search",
+            "Rotate",
+            "--where",
+            "status=active",
+            "--where",
+            "tags=security",
+            "--prefix",
+            "learnings/",
+        ],
+        None,
+    );
+    assert_eq!(out_search.status.code(), Some(0));
+    let search_json = parse_stdout_json(&out_search);
+    assert_eq!(search_json["data"]["results"].as_array().unwrap().len(), 1);
+
+    let out_links = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "links",
+            "auth/jwt-v1",
+            "--depth",
+            "2",
+        ],
+        None,
+    );
+    assert_eq!(out_links.status.code(), Some(0));
+    assert!(!parse_stdout_json(&out_links)["data"]["edges"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // 7. Supersede with --op-id and verify idempotent retry
+    let v2 = "---\nid: auth/jwt-v2\ntitle: \"JWT Rotation v2\"\nkind: learning\nstatus: active\n---\n\nRotate every 24h.\n";
+    let out_sup = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "supersede",
+            "auth/jwt-v1",
+            "--expect-rev",
+            &rev2,
+            "--to",
+            "learnings/auth/jwt-v2.md",
+            "--op-id",
+            "op-sup-1",
+            "--actor",
+            "ae-agent",
+            "--reason",
+            "tighten TTL",
+        ],
+        Some(v2),
+    );
+    assert_eq!(out_sup.status.code(), Some(0));
+    let sup_json = parse_stdout_json(&out_sup);
+    assert_eq!(sup_json["data"]["new_rel_path"], "learnings/auth/jwt-v2.md");
+
+    let out_sup_retry = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "supersede",
+            "auth/jwt-v1",
+            "--expect-rev",
+            &rev2,
+            "--to",
+            "learnings/auth/jwt-v2.md",
+            "--op-id",
+            "op-sup-1",
+        ],
+        Some(v2),
+    );
+    assert_eq!(out_sup_retry.status.code(), Some(0));
+    assert_eq!(
+        parse_stdout_json(&out_sup_retry)["data"]["new_rev"],
+        sup_json["data"]["new_rev"]
+    );
+
+    // `get` on old doc now reports `superseded_by`
+    let out_old = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "get",
+            "auth/jwt-v1",
+        ],
+        None,
+    );
+    assert_eq!(
+        parse_stdout_json(&out_old)["data"]["superseded_by"],
+        serde_json::json!(["learnings/auth/jwt-v2.md"])
+    );
+
+    // 8. Sealed plan refuses in-place retire and 2-file supersede, allows --no-update-old
+    let out_retire_sealed = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "retire",
+            "plan/auth",
+            "--expect-rev",
+            &plan_rev,
+        ],
+        None,
+    );
+    assert_eq!(out_retire_sealed.status.code(), Some(4));
+
+    let plan_v2 = "---\nid: plan/auth-v2\ntitle: \"Auth Plan v2\"\nkind: plan\n---\n\nUpdated plan.\n";
+    let out_sup_sealed = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "supersede",
+            "plan/auth",
+            "--expect-rev",
+            &plan_rev,
+            "--to",
+            "plans/auth-v2.md",
+            "--no-update-old",
+        ],
+        Some(plan_v2),
+    );
+    assert_eq!(out_sup_sealed.status.code(), Some(0));
+
+    // Sealed plan bytes remained untouched on disk
+    let out_plan_after = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "get",
+            "plan/auth",
+        ],
+        None,
+    );
+    assert_eq!(parse_stdout_json(&out_plan_after)["data"]["rev"], plan_rev);
+
+    // 9. Retire v2 + append & show trails (zero modification to note on trail append)
+    let v2_rev = sup_json["data"]["new_rev"].as_str().unwrap().to_string();
+    let out_retire = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "retire",
+            "auth/jwt-v2",
+            "--expect-rev",
+            &v2_rev,
+            "--reason",
+            "replaced by mTLS",
+        ],
+        None,
+    );
+    assert_eq!(out_retire.status.code(), Some(0));
+    let v2_retired_rev = parse_stdout_json(&out_retire)["data"]["new_rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let out_trail_add = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "trail",
+            "append",
+            "auth/jwt-v2",
+            "--op",
+            "review",
+            "--actor",
+            "human-reviewer",
+        ],
+        Some("Verified mTLS migration checklist."),
+    );
+    assert_eq!(out_trail_add.status.code(), Some(0));
+    let trail_rel = parse_stdout_json(&out_trail_add)["data"]["rel_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(trail_rel.starts_with("trails/"));
+
+    // Verify note rev did NOT change from trail append
+    let out_v2_after_trail = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "get",
+            "auth/jwt-v2",
+        ],
+        None,
+    );
+    assert_eq!(
+        parse_stdout_json(&out_v2_after_trail)["data"]["rev"],
+        v2_retired_rev
+    );
+
+    let out_trail_show = run_blink(
+        home.path(),
+        &[
+            "--notebook",
+            "project/demo",
+            "--json",
+            "doc",
+            "trail",
+            "show",
+            "auth/jwt-v2",
+        ],
+        None,
+    );
+    assert_eq!(out_trail_show.status.code(), Some(0));
+    let events = parse_stdout_json(&out_trail_show)["data"]["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(events.len(), 2); // retire + review
+
+    // 10. Notebooks list
+    let out_nbs = run_blink(
+        home.path(),
+        &["--notebook", "project/demo", "--json", "doc", "notebooks"],
+        None,
+    );
+    assert_eq!(out_nbs.status.code(), Some(0));
+    assert!(parse_stdout_json(&out_nbs)["data"]["notebooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n["name"] == "project/demo" && n["active"] == true));
+}
+
+#[test]
+fn batch_ndjson_and_strict_json_exit_codes() {
+    let home = tempfile::tempdir().unwrap();
+
+    // Strict --json error exit codes with empty stderr
+    let unknown_flag = run_blink(home.path(), &["--json", "--bogus-flag", "recent"], None);
+    assert_eq!(unknown_flag.status.code(), Some(2));
+    assert!(unknown_flag.stderr.is_empty());
+    assert_eq!(parse_stdout_json(&unknown_flag)["error"]["code"], "E_USAGE");
+
+    let no_cmd = run_blink(home.path(), &["--json"], None);
+    assert_eq!(no_cmd.status.code(), Some(2));
+    assert!(no_cmd.stderr.is_empty());
+
+    let missing_doc = run_blink(home.path(), &["--json", "doc", "get", "missing/id"], None);
+    assert_eq!(missing_doc.status.code(), Some(3));
+    assert!(missing_doc.stderr.is_empty());
+    assert_eq!(
+        parse_stdout_json(&missing_doc)["error"]["code"],
+        "E_NOT_FOUND"
+    );
+
+    let bad_nb = run_blink(
+        home.path(),
+        &["--notebook", "../escape", "--json", "doc", "list"],
+        None,
+    );
+    assert_eq!(bad_nb.status.code(), Some(5));
+    assert!(bad_nb.stderr.is_empty());
+    assert_eq!(
+        parse_stdout_json(&bad_nb)["error"]["code"],
+        "E_INVALID_INPUT"
+    );
+
+    // --batch NDJSON stream: valid put, valid get, not-found, conflict -> worst exit = 4
+    let batch_input = concat!(
+        r#"{"id":"1","op":"put","args":{"path":"notes/b1.md","content":"---\nid: b/1\ntitle: B1\n---\n\nhi\n","expect_rev":"none"}}"#,
+        "\n",
+        r#"{"id":"2","op":"get","args":{"target":"b/1"}}"#,
+        "\n",
+        r#"{"id":"3","op":"get","args":{"target":"does-not-exist"}}"#,
+        "\n",
+        r#"{"id":"4","op":"amend","args":{"target":"b/1","expect_rev":"0000000000000000000000000000000000000000000000000000000000000000","prop_ops":[{"op":"set","key":"status","value":"open"}]}}"#,
+        "\n"
+    );
+    let batch_out = run_blink(
+        home.path(),
+        &["--notebook", "project/batch-test", "--batch"],
+        Some(batch_input),
+    );
+    assert_eq!(batch_out.status.code(), Some(4));
+    assert!(batch_out.stderr.is_empty());
+    let lines: Vec<Value> = String::from_utf8_lossy(&batch_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0]["id"], "1");
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[1]["id"], "2");
+    assert_eq!(lines[1]["ok"], true);
+    assert_eq!(lines[2]["id"], "3");
+    assert_eq!(lines[2]["error"]["code"], "E_NOT_FOUND");
+    assert_eq!(lines[3]["id"], "4");
+    assert_eq!(lines[3]["error"]["code"], "E_CONFLICT");
+}
+
+#[cfg(unix)]
+#[test]
+fn open_conflict_guard_saves_edits_to_recovery_without_clobbering_disk() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let engine = Blink::with_home(home.path().to_path_buf());
+    engine
+        .put_file(
+            Path::new("notes/concurrent.md"),
+            "---\nid: c1\ntitle: Concurrent\n---\n\noriginal content\n",
+            None,
+            true,
+        )
+        .unwrap();
+    let file_path = engine.paths().active_notebook.join("notes/concurrent.md");
+
+    // Create a mock editor script that simulates another writer modifying the disk file
+    // while the user is editing the temp copy, then writes user edits to the temp file.
+    let script_dir = tempfile::tempdir().unwrap();
+    let editor_script = script_dir.path().join("mock-editor.sh");
+    let script_body = format!(
+        "#!/bin/sh\n\
+         echo 'external disk change' >> \"{}\"\n\
+         echo 'user local edit' >> \"$1\"\n",
+        file_path.display()
+    );
+    fs::write(&editor_script, script_body).unwrap();
+    let mut perms = fs::metadata(&editor_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&editor_script, perms).unwrap();
+
+    let prev_visual = std::env::var_os("VISUAL");
+    let prev_editor = std::env::var_os("EDITOR");
+    std::env::set_var("VISUAL", &editor_script);
+    std::env::remove_var("EDITOR");
+
+    let res = open_file_conflict_safe(&engine, &file_path, 1);
+
+    match prev_visual {
+        Some(v) => std::env::set_var("VISUAL", v),
+        None => std::env::remove_var("VISUAL"),
+    }
+    match prev_editor {
+        Some(v) => std::env::set_var("EDITOR", v),
+        None => std::env::remove_var("EDITOR"),
+    }
+
+    assert!(res.is_err(), "expected conflict error");
+    let disk_now = fs::read_to_string(&file_path).unwrap();
+    assert!(disk_now.contains("external disk change"));
+    assert!(!disk_now.contains("user local edit"));
+
+    let recovery_files: Vec<_> = fs::read_dir(engine.paths().recovery_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(recovery_files.len(), 1);
+    let recovered = fs::read_to_string(recovery_files[0].path()).unwrap();
+    assert!(recovered.contains("user local edit"));
+}
+
+#[test]
+fn cli_hardening_sealed_trails_flags_batch_utf8_and_registry() {
+    let home = tempfile::tempdir().unwrap();
+
+    // 1. Create a sealed plan -> doc put overwrite & doc amend both fail with exit 4 (E_CONFLICT)
+    let sealed_md = "---\nid: p/sealed\ntitle: \"Sealed Plan\"\nsealed: \"true\"\n---\n\nPlan body\n";
+    let out_put = run_blink(
+        home.path(),
+        &["--json", "doc", "put", "plans/sealed.md", "--expect-rev", "none"],
+        Some(sealed_md),
+    );
+    assert_eq!(out_put.status.code(), Some(0));
+    let rev = parse_stdout_json(&out_put)["data"]["rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let overwrite = run_blink(
+        home.path(),
+        &["--json", "doc", "put", "plans/sealed.md", "--expect-rev", &rev],
+        Some("overwritten"),
+    );
+    assert_eq!(overwrite.status.code(), Some(4));
+    assert_eq!(parse_stdout_json(&overwrite)["error"]["code"], "E_CONFLICT");
+
+    let amend = run_blink(
+        home.path(),
+        &[
+            "--json",
+            "doc",
+            "amend",
+            "p/sealed",
+            "--expect-rev",
+            &rev,
+            "--set",
+            "sealed=false",
+        ],
+        None,
+    );
+    assert_eq!(amend.status.code(), Some(4));
+    assert_eq!(parse_stdout_json(&amend)["error"]["code"], "E_CONFLICT");
+
+    // 2. Trail append by rel_path is visible via stable_id and vice versa
+    let out_trail = run_blink(
+        home.path(),
+        &["--json", "doc", "trail", "append", "plans/sealed.md", "--op", "audit"],
+        Some("checked"),
+    );
+    assert_eq!(out_trail.status.code(), Some(0));
+    let shown = run_blink(
+        home.path(),
+        &["--json", "doc", "trail", "show", "p/sealed"],
+        None,
+    );
+    assert_eq!(shown.status.code(), Some(0));
+    assert_eq!(
+        parse_stdout_json(&shown)["data"]["events"].as_array().unwrap().len(),
+        1
+    );
+
+    // 3. Strict flag validation: --notebook --json, --json recent --days tomorrow, extra positional, open --json
+    let swallowed_flag = run_blink(home.path(), &["--notebook", "--json", "doc", "list"], None);
+    assert_eq!(swallowed_flag.status.code(), Some(2));
+    assert_eq!(
+        parse_stdout_json(&swallowed_flag)["error"]["code"],
+        "E_USAGE"
+    );
+
+    let bad_days = run_blink(home.path(), &["--json", "recent", "--days", "tomorrow"], None);
+    assert_eq!(bad_days.status.code(), Some(2));
+    assert_eq!(parse_stdout_json(&bad_days)["error"]["code"], "E_USAGE");
+
+    let extra_pos = run_blink(home.path(), &["--json", "doc", "get", "p/sealed", "extra"], None);
+    assert_eq!(extra_pos.status.code(), Some(2));
+
+    let open_json = run_blink(home.path(), &["--json", "open", "Sealed"], None);
+    assert_eq!(open_json.status.code(), Some(2));
+    assert!(open_json.stderr.is_empty());
+
+    // 4. Corrupt notebooks.json fails closed (exit 5 / E_INVALID_INPUT)
+    fs::write(home.path().join("notebooks.json"), "{broken json").unwrap();
+    let bad_reg = run_blink(home.path(), &["--json", "doc", "list"], None);
+    assert_eq!(bad_reg.status.code(), Some(5));
+    assert_eq!(
+        parse_stdout_json(&bad_reg)["error"]["code"],
+        "E_INVALID_INPUT"
+    );
+    fs::remove_file(home.path().join("notebooks.json")).unwrap();
+
+    // 5. Batch invalid UTF-8 line emits error and continues to later valid ops
+    let mut batch_bytes = Vec::new();
+    batch_bytes.extend_from_slice(b"{\"id\":\"bad\",\xff}\n");
+    batch_bytes.extend_from_slice(b"{\"id\":\"good\",\"op\":\"get\",\"args\":{\"target\":\"p/sealed\"}}\n");
+    let batch_out = run_blink_bytes(home.path(), &["--batch"], &batch_bytes);
+    assert_eq!(batch_out.status.code(), Some(5));
+    let resp: Vec<Value> = String::from_utf8_lossy(&batch_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resp.len(), 2);
+    assert_eq!(resp[0]["ok"], false);
+    assert_eq!(resp[0]["error"]["code"], "E_INVALID_INPUT");
+    assert_eq!(resp[1]["id"], "good");
+    assert_eq!(resp[1]["ok"], true);
+
+    // 6. Default supersede retry (without explicit --op-id) is idempotent, and explicit --op-id rejects mismatched payload
+    let src_md = "---\nid: s/1\ntitle: \"S1\"\n---\n\nv1\n";
+    let s1 = run_blink(
+        home.path(),
+        &["--json", "doc", "put", "notes/s1.md", "--expect-rev", "none"],
+        Some(src_md),
+    );
+    let s1_rev = parse_stdout_json(&s1)["data"]["rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let s2_md = "---\nid: s/2\ntitle: \"S2\"\n---\n\nv2\n";
+    let sup1 = run_blink(
+        home.path(),
+        &[
+            "--json",
+            "doc",
+            "supersede",
+            "s/1",
+            "--expect-rev",
+            &s1_rev,
+            "--to",
+            "notes/s2.md",
+        ],
+        Some(s2_md),
+    );
+    assert_eq!(sup1.status.code(), Some(0));
+    let sup1_retry = run_blink(
+        home.path(),
+        &[
+            "--json",
+            "doc",
+            "supersede",
+            "s/1",
+            "--expect-rev",
+            &s1_rev,
+            "--to",
+            "notes/s2.md",
+        ],
+        Some(s2_md),
+    );
+    assert_eq!(sup1_retry.status.code(), Some(0));
+    assert_eq!(
+        parse_stdout_json(&sup1_retry)["data"]["new_rev"],
+        parse_stdout_json(&sup1)["data"]["new_rev"]
+    );
+}

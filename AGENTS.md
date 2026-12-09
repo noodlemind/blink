@@ -58,22 +58,32 @@ Capture writes the file before any index work. The CLI calls `Blink`; it does no
 | one quoted or spaced argument | capture |
 | `blink block` | `$VISUAL` / `$EDITOR`, or stdin when piped |
 | `blink meet [title]` | line session; EOF saves a non-empty buffer |
-| `blink open <query>` | top match in `$VISUAL` then `$EDITOR` |
+| `blink open <query>` | top match in `$VISUAL` then `$EDITOR` (conflict-guarded writeback) |
 | `todo` / `task` / `todos` / `tasks` | list, add, or `done` |
+| `doc <op>` | structured document API: `put`, `get`, `amend`, `supersede`, `retire`, `list`, `search`, `links`, `trail`, `notebooks`, `batch` |
+| `--notebook <name\|path>` / `BLINK_NOTEBOOK` | target a named/hierarchical notebook (e.g. `project/repo`) or path |
+| `--json` / `--batch` / `--` | structured JSON envelope, NDJSON batch stream on stdin, stop option parsing |
 | `home`, `doctor`, `reindex`, `flush`, `ext` | store, diagnostics, index, fallback spool, external `blink-<name>` |
 
 `+idea` as a single token is a search, not a capture. Editor commands are split in-process (`split_editor_command`) so `EDITOR="code --wait"` keeps its arguments. Line jump: `+N` for vi/vim/nvim/nano/hx/helix/emacs/emacsclient, `--goto path:line` for code/cursor/windsurf, `path:line` for zed/subl, and the path alone for anything else.
 
 ## Storage
 
-`BLINK_HOME` overrides `~/blink`. `blink home <path>` persists a home (`--reset` clears it).
+`BLINK_HOME` overrides `~/blink`. `blink home <path>` persists a home (`--reset` clears it). Named or hierarchical notebooks (1..=4 segments like `project/<id>`) live under `notebooks/`, or can be mapped via `notebooks.json` / explicit path overrides (`--notebook` or `BLINK_NOTEBOOK`).
 
 ```
 <BLINK_HOME>/
 ├── config.json                  # active_notebook (default "active"), archive_after_days
+├── notebooks.json               # optional registered name -> path notebook mappings
 ├── inbox.db                     # fallback spool when a note cannot be written
-├── notebooks/active/            # YYYY-MM-DD.md, notes/, index.sqlite
-└── state/recovery/              # meet crash buffers; restored on the next meet
+├── notebooks/active/            # Markdown only: YYYY-MM-DD.md, notes/, trails/, archive/
+└── state/recovery/              # meet crash buffers & editor CAS conflict backups
+
+<BLINK_CACHE_DIR>/notebooks/<name>-<hash>/   # XDG_CACHE_HOME/blink or OS cache dir
+├── .blink.lock                  # advisory notebook write lock
+├── index.sqlite                 # derived FTS5 + graph index (+ WAL/SHM)
+├── ops_wal.json                 # local crash-recovery WAL for multi-file doc operations
+└── offsets/                     # *.offset sidecar line counters
 ```
 
 ## Packaging

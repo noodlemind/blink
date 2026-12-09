@@ -128,106 +128,15 @@ pub fn leading_spaces(line: &str) -> usize {
 
 /// Parse leading YAML frontmatter (`---` ... `---`). Returns `(frontmatter, body_start_line_idx)`.
 pub fn parse_frontmatter(content: &str) -> (NoteFrontmatter, usize) {
-    let lines: Vec<&str> = content.lines().collect();
-    if lines.first().map(|l| l.trim()) != Some("---") {
-        return (NoteFrontmatter::default(), 0);
-    }
-
-    let mut end_idx = None;
-    for (idx, line) in lines.iter().enumerate().skip(1) {
-        if line.trim() == "---" {
-            end_idx = Some(idx);
-            break;
-        }
-    }
-    let Some(end_idx) = end_idx else {
-        return (NoteFrontmatter::default(), 0);
+    let parsed = crate::frontmatter::parse_yaml_frontmatter(content);
+    let fm = NoteFrontmatter {
+        id: parsed.id(),
+        title: parsed.title(),
+        created: parsed.created(),
+        aliases: parsed.aliases(),
+        tags: parsed.tags(),
     };
-
-    let mut fm = NoteFrontmatter::default();
-    let mut active_list: Option<&str> = None;
-
-    for line in &lines[1..end_idx] {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(item) = trimmed.strip_prefix("- ") {
-            let val = unquote_yaml(item.trim());
-            if !val.is_empty() {
-                match active_list {
-                    Some("aliases") => fm.aliases.push(val),
-                    Some("tags") => fm.tags.push(val),
-                    _ => {}
-                }
-            }
-            continue;
-        }
-
-        active_list = None;
-        let Some((k, v)) = trimmed.split_once(':') else {
-            continue;
-        };
-        let key = k.trim();
-        let val = v.trim();
-        match key {
-            "id" => {
-                if !val.is_empty() {
-                    fm.id = Some(unquote_yaml(val));
-                }
-            }
-            "title" => {
-                if !val.is_empty() {
-                    fm.title = Some(unquote_yaml(val));
-                }
-            }
-            "created" => {
-                if !val.is_empty() {
-                    fm.created = Some(unquote_yaml(val));
-                }
-            }
-            "aliases" => {
-                if val.is_empty() {
-                    active_list = Some("aliases");
-                } else {
-                    fm.aliases.extend(parse_inline_yaml_list(val));
-                }
-            }
-            "tags" => {
-                if val.is_empty() {
-                    active_list = Some("tags");
-                } else {
-                    fm.tags.extend(parse_inline_yaml_list(val));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    (fm, end_idx + 1)
-}
-
-fn parse_inline_yaml_list(val: &str) -> Vec<String> {
-    let trimmed = val.trim();
-    let inner = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    inner
-        .split(',')
-        .map(|part| unquote_yaml(part.trim()))
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-fn unquote_yaml(s: &str) -> String {
-    let t = s.trim();
-    if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
-    {
-        return t[1..t.len() - 1].to_string();
-    }
-    t.to_string()
+    (fm, parsed.body_start_line)
 }
 
 /// Detect whether a Markdown file should be parsed as a permanent Zettel note rather than a daily outliner.
@@ -647,16 +556,18 @@ pub fn file_within_days(path: &Path, days: u32) -> bool {
     }
 }
 
-/// Read line count and current byte length for `filepath`, validating the `.offset` sidecar
+/// Read line count and current byte length for `filepath`, validating an explicit `.offset` sidecar
 /// against the actual file byte length so manual edits in external editors self-heal.
 ///
 /// The boolean return value indicates whether the `.offset` sidecar matched `byte_len`.
-pub fn read_line_count_and_len(filepath: &Path) -> std::io::Result<(u32, u64, bool)> {
+pub fn read_line_count_and_len_with_sidecar(
+    filepath: &Path,
+    sidecar: &Path,
+) -> std::io::Result<(u32, u64, bool)> {
     let meta = fs::metadata(filepath)?;
     let byte_len = meta.len();
-    let sidecar = sidecar_path(filepath);
 
-    if let Ok(raw) = fs::read_to_string(&sidecar) {
+    if let Ok(raw) = fs::read_to_string(sidecar) {
         if let Some((len_str, count_str)) = raw.trim().split_once(':') {
             if let (Ok(saved_len), Ok(saved_lines)) =
                 (len_str.parse::<u64>(), count_str.parse::<u32>())
@@ -673,12 +584,41 @@ pub fn read_line_count_and_len(filepath: &Path) -> std::io::Result<(u32, u64, bo
     Ok((lines, byte_len, false))
 }
 
-/// Persist the `(byte_len, line_count)` sidecar next to `filepath`.
+/// Persist the `(byte_len, line_count)` sidecar to an explicit `sidecar` path,
+/// creating parent directories if needed.
+pub fn write_line_count_and_len_to_sidecar(
+    sidecar: &Path,
+    byte_len: u64,
+    line_count: u32,
+) -> std::io::Result<()> {
+    let payload = format!("{byte_len}:{line_count}");
+    match fs::write(sidecar, &payload) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = sidecar.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(sidecar, &payload)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Read line count and current byte length for `filepath`, validating the `.offset` sidecar
+/// against the actual file byte length so manual edits in external editors self-heal.
+///
+/// The boolean return value indicates whether the `.offset` sidecar matched `byte_len`.
+pub fn read_line_count_and_len(filepath: &Path) -> std::io::Result<(u32, u64, bool)> {
+    let sidecar = sidecar_path(filepath);
+    read_line_count_and_len_with_sidecar(filepath, &sidecar)
+}
+
+/// Persist the `(byte_len, line_count)` sidecar for `filepath`.
 pub fn write_line_count_and_len(
     filepath: &Path,
     byte_len: u64,
     line_count: u32,
 ) -> std::io::Result<()> {
     let sidecar = sidecar_path(filepath);
-    fs::write(sidecar, format!("{byte_len}:{line_count}"))
+    write_line_count_and_len_to_sidecar(&sidecar, byte_len, line_count)
 }

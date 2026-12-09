@@ -10,9 +10,13 @@ use blink_core::paths::{
 use crate::adapters::checkbox::{create_checkbox_ref, normalize_checkbox_capture};
 #[cfg(feature = "bench")]
 use crate::bench;
-use crate::engine::{Blink, CaptureOutcome, RecallOptions};
+use crate::engine::{Blink, CaptureOutcome, CompleteError, RecallOptions};
 
 use super::block::{capture_from_editor, capture_from_stdin};
+use super::doc::{
+    format_json_err, parse_kv_filter_token, run_batch, run_doc_command,
+    split_query_and_kv_filters, CliError,
+};
 use super::ext::run_external;
 use super::io::is_stdin_tty;
 use super::open::open_top_result;
@@ -25,6 +29,7 @@ use super::repl::run_prompt_lazy_with_home;
 use super::route::{resolve_route, HomeAction, RouteAction, TodoAction};
 use super::todo::{run_done, run_list};
 
+#[derive(Default)]
 pub struct CliOptions {
     pub open: bool,
     pub explain: bool,
@@ -34,40 +39,174 @@ pub struct CliOptions {
     pub quiet: bool,
     pub days: Option<u32>,
     pub home: Option<PathBuf>,
+    pub notebook: Option<String>,
+    pub expect_rev: Option<String>,
+    pub where_filters: Vec<(String, String)>,
+    pub limit: Option<u32>,
+    pub prefix: Option<String>,
+    pub backlinks: bool,
+    pub depth: Option<u32>,
+    pub batch: bool,
+    pub stdin_json: bool,
+    pub no_update_old: bool,
+    pub to: Option<PathBuf>,
+    pub op_id: Option<String>,
+    pub op: Option<String>,
+    pub actor: Option<String>,
+    pub reason: Option<String>,
+    pub prop_set: Vec<String>,
+    pub prop_add: Vec<String>,
+    pub prop_remove: Vec<String>,
+    pub prop_unset: Vec<String>,
+    pub unknown_flags: Vec<String>,
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
+    run_inner(args)
+        .map(|_| ())
+        .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
+}
+
+pub fn run_with_exit_code() -> i32 {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let (_, opts) = parse_args(args.clone());
+    match run_inner(args) {
+        Ok(code) => code,
+        Err(err) => {
+            if !err.json_emitted() {
+                if opts.json || opts.batch {
+                    println!("{}", format_json_err(&err, None));
+                } else {
+                    eprintln!("{}", err.message());
+                }
+            }
+            err.exit_code()
+        }
+    }
+}
+
+fn run_inner(args: Vec<String>) -> Result<i32, CliError> {
     let (filtered, opts) = parse_args(args);
     let stdin_tty = is_stdin_tty();
     let action = resolve_route(&filtered, stdin_tty);
+    let nb_label = opts.notebook.as_deref().unwrap_or("active");
+    let is_ext = matches!(action, RouteAction::Ext { .. });
+    let is_doc = matches!(action, RouteAction::Doc(_));
+
+    if (opts.json || opts.batch || is_doc) && !is_ext && !opts.unknown_flags.is_empty() {
+        return Err(CliError::usage(
+            "blink",
+            nb_label,
+            format!("unknown flag: {}", opts.unknown_flags[0]),
+        ));
+    }
+
+    let is_doc_batch = matches!(
+        &action,
+        RouteAction::Doc(sub) if sub.first().map(String::as_str) == Some("batch")
+    );
+    if opts.batch || is_doc_batch {
+        let resolved_home = resolve_blink_home_info(opts.home.as_deref()).0;
+        return run_batch(resolved_home, opts.notebook.as_deref());
+    }
+
+    if opts.json && filtered.is_empty() {
+        return Err(CliError::usage(
+            "blink",
+            nb_label,
+            "--json requires a command",
+        ));
+    }
+
+    if opts.json
+        && (opts.open
+            || matches!(
+                action,
+                RouteAction::Open(_) | RouteAction::Meet { .. } | RouteAction::Prompt
+            )
+            || (stdin_tty && matches!(action, RouteAction::Block)))
+    {
+        return Err(CliError::usage(
+            "blink",
+            nb_label,
+            "interactive command cannot be used with --json",
+        ));
+    }
 
     match action {
         RouteAction::Help => {
             print_help();
-            Ok(())
+            Ok(0)
         }
         RouteAction::AdvancedHelp => {
             print_advanced_help();
-            Ok(())
+            Ok(0)
         }
         RouteAction::Version => {
             print_version();
-            Ok(())
+            Ok(0)
         }
-        RouteAction::Home(home_action) => run_home_command(home_action, &opts),
+        RouteAction::Home(home_action) => {
+            run_home_command(home_action, &opts)
+                .map_err(|e| CliError::from_boxed("home", nb_label, e))?;
+            Ok(0)
+        }
         RouteAction::Prompt => {
             let home_override = opts.home.clone();
+            let nb_override = opts.notebook.clone();
             let resolved_home = resolve_blink_home_info(home_override.as_deref()).0;
-            run_prompt_lazy_with_home(home_override, move || Blink::with_home(resolved_home))
+            if nb_override.is_some() || env::var_os("BLINK_NOTEBOOK").is_some() {
+                let _ = crate::adapters::paths::AppPaths::from_home_and_notebook(
+                    resolved_home.clone(),
+                    nb_override.as_deref(),
+                )
+                .map_err(|e| CliError::from_boxed("prompt", nb_label, e.into()))?;
+            }
+            run_prompt_lazy_with_home(home_override, move || {
+                Blink::with_home_and_notebook(resolved_home.clone(), nb_override.as_deref())
+                    .unwrap_or_else(|_| Blink::with_home(resolved_home.clone()))
+            })
+            .map_err(|e| CliError::from_boxed("prompt", nb_label, e))?;
+            Ok(0)
         }
-        RouteAction::Ext { name, args } => run_external(&name, &args),
+        RouteAction::Ext { name, args } => {
+            run_external(&name, &args).map_err(|e| CliError::from_boxed("ext", nb_label, e))?;
+            Ok(0)
+        }
+        RouteAction::Doc(sub_args) => {
+            let (resolved_home, _) = resolve_blink_home_info(opts.home.as_deref());
+            let engine = Blink::with_home_and_notebook(resolved_home, opts.notebook.as_deref())
+                .map_err(|e| CliError::from_boxed("doc", nb_label, e.into()))?;
+            run_doc_command(&engine, &sub_args, &opts)?;
+            Ok(0)
+        }
         other => {
             let (resolved_home, _) = resolve_blink_home_info(opts.home.as_deref());
-            let engine = Blink::with_home(resolved_home);
+            let engine = Blink::with_home_and_notebook(resolved_home, opts.notebook.as_deref())
+                .map_err(|e| CliError::from_boxed("blink", nb_label, e.into()))?;
             dispatch(&engine, other, &opts, stdin_tty)
+                .map_err(|e| map_dispatch_error(&engine, e))?;
+            Ok(0)
         }
     }
+}
+
+fn map_dispatch_error(engine: &Blink, err: Box<dyn std::error::Error>) -> CliError {
+    let nb = engine.paths().notebook_name.as_str();
+    if let Some(complete_err) = err.downcast_ref::<CompleteError>() {
+        return match complete_err {
+            CompleteError::NotFound => CliError::not_found("todo.done", nb, "no match"),
+            CompleteError::Ambiguous(items) => CliError::ambiguous(
+                "todo.done",
+                nb,
+                format!("ambiguous checkbox target ({} matches)", items.len()),
+                Some(serde_json::json!({ "candidates": items })),
+            ),
+            CompleteError::Io(e) => CliError::io("todo.done", nb, e.to_string()),
+        };
+    }
+    CliError::from_boxed("blink", nb, err)
 }
 
 pub(crate) fn format_store_write_error(err: &io::Error, home: &Path) -> String {
@@ -170,26 +309,107 @@ fn run_home_command(
 }
 
 fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
-    let mut opts = CliOptions {
-        open: false,
-        explain: false,
-        json: false,
-        verbose: false,
-        no_index: false,
-        quiet: false,
-        days: None,
-        home: None,
-    };
+    let mut opts = CliOptions::default();
 
     let mut filtered = Vec::new();
     let mut iter = args.into_iter().peekable();
     while let Some(a) = iter.next() {
+        if a == "--" {
+            filtered.extend(iter);
+            break;
+        }
         if let Some(raw_home) = a.strip_prefix("--home=") {
             if !raw_home.trim().is_empty() {
                 opts.home = Some(expand_tilde(raw_home));
             }
             continue;
         }
+        if let Some(raw_nb) = a.strip_prefix("--notebook=") {
+            if !raw_nb.trim().is_empty() {
+                opts.notebook = Some(raw_nb.to_string());
+            }
+            continue;
+        }
+        if let Some(raw_rev) = a.strip_prefix("--expect-rev=") {
+            if !raw_rev.trim().is_empty() {
+                opts.expect_rev = Some(raw_rev.to_string());
+            }
+            continue;
+        }
+        if let Some(raw_where) = a.strip_prefix("--where=") {
+            if let Some((k, v)) = raw_where.split_once('=') {
+                opts.where_filters
+                    .push((k.trim().to_string(), v.trim().to_string()));
+            }
+            continue;
+        }
+        if let Some(raw_days) = a.strip_prefix("--days=") {
+            if let Ok(n) = raw_days.parse::<u32>() {
+                opts.days = Some(n);
+            } else {
+                opts.unknown_flags.push(a);
+            }
+            continue;
+        }
+        if let Some(raw_limit) = a.strip_prefix("--limit=") {
+            if let Ok(n) = raw_limit.parse::<u32>() {
+                opts.limit = Some(n);
+            } else {
+                opts.unknown_flags.push(a);
+            }
+            continue;
+        }
+        if let Some(raw_depth) = a.strip_prefix("--depth=") {
+            if let Ok(n) = raw_depth.parse::<u32>() {
+                opts.depth = Some(n);
+            } else {
+                opts.unknown_flags.push(a);
+            }
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--prefix=") {
+            opts.prefix = Some(v.to_string());
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--to=") {
+            if !v.trim().is_empty() {
+                opts.to = Some(PathBuf::from(v));
+            }
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--op-id=") {
+            opts.op_id = Some(v.to_string());
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--op=") {
+            opts.op = Some(v.to_string());
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--actor=") {
+            opts.actor = Some(v.to_string());
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--reason=") {
+            opts.reason = Some(v.to_string());
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--set=") {
+            opts.prop_set.push(v.to_string());
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--add=") {
+            opts.prop_add.push(v.to_string());
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--remove=") {
+            opts.prop_remove.push(v.to_string());
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--unset=") {
+            opts.prop_unset.push(v.to_string());
+            continue;
+        }
+
         match a.as_str() {
             "--open" => opts.open = true,
             "--explain" => opts.explain = true,
@@ -197,21 +417,176 @@ fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             "--verbose" | "-v" => opts.verbose = true,
             "--no-index" => opts.no_index = true,
             "-q" | "--quiet" => opts.quiet = true,
+            "--backlinks" => opts.backlinks = true,
+            "--batch" => opts.batch = true,
+            "--stdin" => opts.stdin_json = true,
+            "--no-update-old" => opts.no_update_old = true,
             "--days" => {
                 // Only consume the next token if it is a valid count, otherwise
-                // leave it in place so it can still be routed (e.g. a query word).
+                // leave it in place so bare routing can still handle it while strict
+                // --json / doc modes see an invalid flag.
                 if let Some(n) = iter.peek().and_then(|v| v.parse::<u32>().ok()) {
                     opts.days = Some(n);
                     iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--limit" => {
+                if let Some(n) = iter.peek().and_then(|v| v.parse::<u32>().ok()) {
+                    opts.limit = Some(n);
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--depth" => {
+                if let Some(n) = iter.peek().and_then(|v| v.parse::<u32>().ok()) {
+                    opts.depth = Some(n);
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
                 }
             }
             "--home" => {
-                if let Some(next_val) = iter.peek().filter(|v| !v.trim().is_empty()) {
+                if let Some(next_val) = iter
+                    .peek()
+                    .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                {
                     opts.home = Some(expand_tilde(next_val));
                     iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
                 }
             }
-            _ => filtered.push(a),
+            "--notebook" => {
+                if let Some(next_val) = iter
+                    .peek()
+                    .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                {
+                    opts.notebook = Some(next_val.clone());
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--expect-rev" => {
+                if let Some(next_val) = iter
+                    .peek()
+                    .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                {
+                    opts.expect_rev = Some(next_val.clone());
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--where" => {
+                if let Some(next_val) = iter
+                    .peek()
+                    .filter(|v| !v.starts_with("--") && v.contains('='))
+                {
+                    if let Some((k, v)) = next_val.split_once('=') {
+                        opts.where_filters
+                            .push((k.trim().to_string(), v.trim().to_string()));
+                    }
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--prefix" => {
+                if let Some(next_val) = iter.peek().filter(|v| v.as_str() != "--").cloned() {
+                    opts.prefix = Some(next_val);
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--to" => {
+                if let Some(next_val) = iter
+                    .peek()
+                    .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                {
+                    opts.to = Some(PathBuf::from(next_val));
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--op-id" => {
+                if let Some(next_val) = iter.peek().filter(|v| v.as_str() != "--").cloned() {
+                    opts.op_id = Some(next_val);
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--op" => {
+                if let Some(next_val) = iter.peek().filter(|v| !v.starts_with("--")).cloned() {
+                    opts.op = Some(next_val);
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--actor" => {
+                if let Some(next_val) = iter.peek().filter(|v| v.as_str() != "--").cloned() {
+                    opts.actor = Some(next_val);
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--reason" => {
+                if let Some(next_val) = iter.peek().filter(|v| v.as_str() != "--").cloned() {
+                    opts.reason = Some(next_val);
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--set" => {
+                if let Some(next_val) = iter.peek().filter(|v| !v.starts_with("--")).cloned() {
+                    opts.prop_set.push(next_val);
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--add" => {
+                if let Some(next_val) = iter.peek().filter(|v| !v.starts_with("--")).cloned() {
+                    opts.prop_add.push(next_val);
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--remove" => {
+                if let Some(next_val) = iter.peek().filter(|v| !v.starts_with("--")).cloned() {
+                    opts.prop_remove.push(next_val);
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            "--unset" => {
+                if let Some(next_val) = iter.peek().filter(|v| !v.starts_with("--")).cloned() {
+                    opts.prop_unset.push(next_val);
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
+            _ => {
+                if a.starts_with("--")
+                    && a.len() > 2
+                    && !matches!(a.as_str(), "--help" | "--version")
+                {
+                    opts.unknown_flags.push(a.clone());
+                }
+                filtered.push(a);
+            }
         }
     }
 
@@ -230,12 +605,13 @@ fn dispatch(
         | RouteAction::Version
         | RouteAction::Home(_)
         | RouteAction::Prompt
-        | RouteAction::Ext { .. } => unreachable!("handled before engine initialization"),
+        | RouteAction::Ext { .. }
+        | RouteAction::Doc(_) => unreachable!("handled before dispatch"),
         RouteAction::PipeBlock => {
-            if capture_from_stdin(engine)
+            if let Some(note) = capture_from_stdin(engine)
                 .map_err(|err| format_store_write_error(&err, &engine.paths().root))?
             {
-                print_capture(opts.quiet, opts.json, None);
+                print_capture(opts.quiet, opts.json, Some(&note));
             }
             Ok(())
         }
@@ -265,10 +641,41 @@ fn dispatch(
                 open_top_result(engine, &query)?;
                 return Ok(());
             }
+            let tokens: Vec<String> = query.split_whitespace().map(str::to_string).collect();
+            let has_kv = tokens.len() > 1 && tokens.iter().any(|t| parse_kv_filter_token(t).is_some());
+            if !opts.where_filters.is_empty() || opts.prefix.is_some() || has_kv {
+                let (query_opt, filters) = split_query_and_kv_filters(&tokens, &opts.where_filters);
+                let docs = engine.query_docs(
+                    query_opt.as_deref(),
+                    &filters,
+                    opts.prefix.as_deref(),
+                    opts.limit.unwrap_or(10),
+                )?;
+                if opts.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&serde_json::json!({
+                            "schema_version": 1,
+                            "ok": true,
+                            "command": "search",
+                            "notebook": engine.paths().notebook_name,
+                            "content_trust": "untrusted",
+                            "data": { "results": docs },
+                        }))?
+                    );
+                } else if docs.is_empty() {
+                    println!("no matches");
+                } else {
+                    for d in docs {
+                        println!("{}  {}", d.rel_path, d.title);
+                    }
+                }
+                return Ok(());
+            }
             let results = engine.recall(
                 &query,
                 RecallOptions {
-                    limit: 10,
+                    limit: opts.limit.unwrap_or(10),
                     explain: opts.explain,
                     no_index: opts.no_index,
                 },
@@ -289,17 +696,19 @@ fn dispatch(
             } else {
                 capture_from_stdin(engine)?
             };
-            if saved {
-                print_capture(opts.quiet, opts.json, None);
+            if let Some(note) = saved {
+                print_capture(opts.quiet, opts.json, Some(&note));
             }
             Ok(())
         }
         RouteAction::Meet { title } => run_meet(engine, &title),
         RouteAction::Recent => {
+            let limit = opts.limit.unwrap_or(20);
+            let days = opts.days.unwrap_or(7);
             let results = if opts.no_index {
-                engine.recent_no_index(20, 7)?
+                engine.recent_no_index(limit, days)?
             } else {
-                engine.recent(20, 7)?
+                engine.recent(limit, days)?
             };
             print_matches(&results, opts.json, opts.verbose);
             Ok(())

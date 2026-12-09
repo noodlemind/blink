@@ -1,8 +1,14 @@
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use blink_core::{CoreError, ReadPort, ReadRequest};
 
 use crate::engine::{Blink, RecallOptions};
+
+static RECOVERY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn open_top_result(engine: &Blink, query: &str) -> Result<(), Box<dyn std::error::Error>> {
     let results = engine.recall(
@@ -13,10 +19,116 @@ pub fn open_top_result(engine: &Blink, query: &str) -> Result<(), Box<dyn std::e
         },
     )?;
     let Some(top) = results.first() else {
-        eprintln!("no matches");
-        std::process::exit(1);
+        return Err(CoreError::NotFound(format!("no matches for `{query}`")).into());
     };
-    open_at_line(&top.path, top.line_start)
+    open_file_conflict_safe(engine, Path::new(&top.path), top.line_start)
+}
+
+pub fn open_file_conflict_safe(
+    engine: &Blink,
+    file: &Path,
+    line: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let read_res = engine.substrate().read(&ReadRequest::file(file))?;
+    let before_rev = read_res.rev;
+    let original_text = read_res.body;
+
+    let editor = resolve_editor_command("vi");
+    let mut tmp = tempfile::Builder::new().suffix(".md").tempfile()?;
+    tmp.write_all(original_text.as_bytes())?;
+    tmp.as_file_mut().flush()?;
+
+    let (program, mut args) = editor_invocation(&editor, tmp.path(), line)?;
+    if matches!(
+        editor_basename(&program).as_str(),
+        "code" | "code-insiders" | "cursor" | "windsurf"
+    ) && !args.iter().any(|a| a == "--wait" || a == "-w")
+    {
+        args.insert(0, "--wait".into());
+    }
+
+    let status = match Command::new(&program).args(&args).status() {
+        Ok(status) => status,
+        Err(err) => return Err(format!("editor launch failed: {err}").into()),
+    };
+
+    let edited = fs::read_to_string(tmp.path())?;
+    if !status.success() {
+        if edited != original_text {
+            let recovery_path = write_recovery_file(&engine.paths().recovery_dir(), edited.as_bytes())?;
+            return Err(format!(
+                "editor exited with error ({status}); saved your edits to {}",
+                recovery_path.display()
+            )
+            .into());
+        }
+        return Err(format!("editor exited with error ({status})").into());
+    }
+
+    if edited == original_text {
+        return Ok(());
+    }
+
+    match engine.put_file(file, &edited, Some(&before_rev), false) {
+        Ok(_) => Ok(()),
+        Err(CoreError::Conflict(_)) => {
+            let recovery_path = write_recovery_file(&engine.paths().recovery_dir(), edited.as_bytes())?;
+            Err(format!(
+                "conflict: {} changed while editing; saved recovery copy to {}",
+                file.display(),
+                recovery_path.display()
+            )
+            .into())
+        }
+        Err(err) => {
+            let recovery_path = write_recovery_file(&engine.paths().recovery_dir(), edited.as_bytes())?;
+            Err(format!(
+                "failed to save {}: {err}; saved recovery copy to {}",
+                file.display(),
+                recovery_path.display()
+            )
+            .into())
+        }
+    }
+}
+
+fn write_recovery_file(recovery_dir: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    if let Ok(meta) = fs::symlink_metadata(recovery_dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "unsafe recovery directory: {}",
+                    recovery_dir.display()
+                ),
+            ));
+        }
+    } else {
+        fs::create_dir_all(recovery_dir)?;
+    }
+    let ts = chrono::Local::now().timestamp_millis();
+    let pid = std::process::id();
+    for _ in 0..32u32 {
+        let seq = RECOVERY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = recovery_dir.join(format!("{ts}-{pid}-{seq}-edit-conflict.md"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                f.write_all(bytes)?;
+                f.sync_all()?;
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique recovery file",
+    ))
 }
 
 pub fn open_at_line(path: &str, line: u32) -> Result<(), Box<dyn std::error::Error>> {
