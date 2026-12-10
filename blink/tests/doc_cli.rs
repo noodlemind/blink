@@ -9,6 +9,16 @@ use blink::cli::open::open_file_conflict_safe;
 use blink::engine::Blink;
 use serde_json::Value;
 
+fn write_stdin_ignoring_broken_pipe(child: &mut std::process::Child, data: &[u8]) {
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(err) = stdin.write_all(data) {
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                panic!("failed writing child stdin: {err}");
+            }
+        }
+    }
+}
+
 fn run_blink(home: &Path, args: &[&str], stdin_data: Option<&str>) -> std::process::Output {
     let bin = env!("CARGO_BIN_EXE_blink");
     let mut cmd = Command::new(bin);
@@ -24,12 +34,7 @@ fn run_blink(home: &Path, args: &[&str], stdin_data: Option<&str>) -> std::proce
 
     let mut child = cmd.spawn().unwrap();
     if let Some(data) = stdin_data {
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(data.as_bytes())
-            .unwrap();
+        write_stdin_ignoring_broken_pipe(&mut child, data.as_bytes());
     }
     child.wait_with_output().unwrap()
 }
@@ -45,7 +50,7 @@ fn run_blink_bytes(home: &Path, args: &[&str], stdin_data: &[u8]) -> std::proces
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().unwrap();
-    child.stdin.as_mut().unwrap().write_all(stdin_data).unwrap();
+    write_stdin_ignoring_broken_pipe(&mut child, stdin_data);
     child.wait_with_output().unwrap()
 }
 

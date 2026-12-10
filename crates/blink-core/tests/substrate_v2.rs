@@ -9,8 +9,8 @@ use blink_core::frontmatter::{
 };
 use blink_core::fs_safe::compute_rev;
 use blink_core::{
-    CapturePort, CaptureRequest, CoreError, FindPort, FindQuery, MarkdownSubstrate, MutatePort,
-    Mutation, ReadPort, ReadRequest,
+    CapturePort, CaptureRequest, CoreError, MarkdownSubstrate, MutatePort, Mutation, ReadPort,
+    ReadRequest,
 };
 use chrono::Local;
 
@@ -409,6 +409,8 @@ fn yaml_bom_trailing_space_fences_radix_quoting_multiline_scalars_and_windows_tr
 #[test]
 fn unix_hard_link_append_and_find_symlink_guards() {
     use std::os::unix::fs::symlink;
+
+    use blink_core::{FindPort, FindQuery};
 
     let (sub, _guard) = temp_substrate();
     let outside = tempfile::tempdir().unwrap();
