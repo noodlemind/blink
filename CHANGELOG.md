@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.0](https://github.com/noodlemind/blink/compare/v0.11.0...v0.12.0) (2026-12-10)
+
+
+### Features
+
+* engineering factory, TUI/README UX fixes, audit suite, ESM + typed Node/TS SDK, and verified installers ([#105](https://github.com/noodlemind/blink/issues/105)) ([930813e](https://github.com/noodlemind/blink/commit/930813eddea5a36f175a98c8dd8f8899ab62b236))
+
 ## [0.11.0](https://github.com/noodlemind/blink/compare/v0.10.0...v0.11.0) (2026-12-09)
 
 
