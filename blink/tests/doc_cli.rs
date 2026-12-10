@@ -5,8 +5,6 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use blink::cli::open::open_file_conflict_safe;
-use blink::engine::Blink;
 use serde_json::Value;
 
 fn write_stdin_ignoring_broken_pipe(child: &mut std::process::Child, data: &[u8]) {
@@ -565,6 +563,9 @@ fn batch_ndjson_and_strict_json_exit_codes() {
 #[test]
 fn open_conflict_guard_saves_edits_to_recovery_without_clobbering_disk() {
     use std::os::unix::fs::PermissionsExt;
+
+    use blink::cli::open::open_file_conflict_safe;
+    use blink::engine::Blink;
 
     let home = tempfile::tempdir().unwrap();
     let engine = Blink::with_home(home.path().to_path_buf());
