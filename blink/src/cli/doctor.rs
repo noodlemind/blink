@@ -33,4 +33,23 @@ pub fn print_doctor(report: &DoctorReport) {
     if report.archived_files > 0 {
         println!("  archived {} daily files", report.archived_files);
     }
+
+    if let Some(ver) = &report.verification {
+        println!(
+            "  verify: {} (files={}, duplicate_ids={}, pending_wal={}, index_mismatches={})",
+            if ver.ok { "ok" } else { "FAILED" },
+            ver.checked_files,
+            ver.duplicate_ids,
+            ver.pending_wal_entries,
+            ver.index_mismatches
+        );
+        for issue in &ver.issues {
+            let loc = issue
+                .path
+                .as_deref()
+                .map(|p| format!(" ({p})"))
+                .unwrap_or_default();
+            println!("    [{}]{} {}", issue.code, loc, issue.message);
+        }
+    }
 }

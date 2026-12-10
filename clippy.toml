@@ -1,0 +1,4 @@
+allow-unwrap-in-tests = true
+disallowed-methods = [
+  { path = "std::fs::write", reason = "Use atomic/contained blink-core::fs_safe helpers or NamedTempFile persist instead of raw std::fs::write" },
+]

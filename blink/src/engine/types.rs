@@ -90,6 +90,32 @@ impl Default for CheckboxListOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorSeverity {
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DoctorIssue {
+    pub code: String,
+    pub severity: DoctorSeverity,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DoctorVerification {
+    pub ok: bool,
+    pub checked_files: usize,
+    pub duplicate_ids: usize,
+    pub pending_wal_entries: usize,
+    pub index_mismatches: usize,
+    pub issues: Vec<DoctorIssue>,
+}
+
 /// Diagnostics snapshot from the engine.
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
@@ -105,6 +131,8 @@ pub struct DoctorReport {
     pub archived_files: u32,
     pub suggest_reindex: bool,
     pub suggest_flush: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<DoctorVerification>,
 }
 
 #[derive(Debug, Clone, Serialize)]

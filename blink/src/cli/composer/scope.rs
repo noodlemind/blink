@@ -14,6 +14,7 @@ pub enum ScopeKind {
     Tasks,
     Links,
     Notes,
+    Notebooks,
 }
 
 impl ScopeKind {
@@ -22,6 +23,7 @@ impl ScopeKind {
             Self::Tasks => "tasks",
             Self::Links => "links",
             Self::Notes => "notes",
+            Self::Notebooks => "notebooks",
         }
     }
 }
@@ -71,6 +73,46 @@ impl From<SavedLink> for ScopeLinkItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeNotebookItem {
+    pub name: String,
+    pub path: PathBuf,
+    pub active: bool,
+    pub registered: bool,
+    pub md_count: usize,
+    searchable: String,
+}
+
+impl ScopeNotebookItem {
+    pub(crate) fn new(
+        name: String,
+        path: PathBuf,
+        active: bool,
+        registered: bool,
+        md_count: usize,
+    ) -> Self {
+        let searchable = format!("{name} {}", path.display()).to_lowercase();
+        Self {
+            name,
+            path,
+            active,
+            registered,
+            md_count,
+            searchable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotebookDashboardInfo {
+    pub home_path: PathBuf,
+    pub home_source: String,
+    pub active_notebook: String,
+    pub cache_dir: PathBuf,
+    pub total_notebooks: usize,
+    pub indexed_docs: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScopeItemId {
     Task(String),
     Link {
@@ -82,6 +124,7 @@ pub enum ScopeItemId {
         kind: SearchItemKind,
         key: String,
     },
+    Notebook(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +144,7 @@ pub(crate) enum ScopeRows {
     Tasks(Vec<ScopeTaskItem>),
     Links(Vec<ScopeLinkItem>),
     Notes(Vec<SearchPopupItem>),
+    Notebooks(Vec<ScopeNotebookItem>),
 }
 
 impl ScopeRows {
@@ -109,6 +153,7 @@ impl ScopeRows {
             Self::Tasks(_) => ScopeKind::Tasks,
             Self::Links(_) => ScopeKind::Links,
             Self::Notes(_) => ScopeKind::Notes,
+            Self::Notebooks(_) => ScopeKind::Notebooks,
         }
     }
 
@@ -117,6 +162,7 @@ impl ScopeRows {
             Self::Tasks(rows) => rows.len(),
             Self::Links(rows) => rows.len(),
             Self::Notes(rows) => rows.len(),
+            Self::Notebooks(rows) => rows.len(),
         }
     }
 }
@@ -127,6 +173,7 @@ pub struct ScopePanelState {
     pub(crate) task_order: Vec<String>,
     pub(crate) session_tasks: HashSet<String>,
     pub(crate) note_matches: Option<Vec<SearchPopupItem>>,
+    pub(crate) dashboard_info: Option<NotebookDashboardInfo>,
     pub filtered_indices: Vec<usize>,
     pub selected: Option<usize>,
     pub scroll_offset: usize,
@@ -141,6 +188,7 @@ impl ScopePanelState {
             task_order: Vec::new(),
             session_tasks: HashSet::new(),
             note_matches: None,
+            dashboard_info: None,
             filtered_indices: Vec::new(),
             selected: None,
             scroll_offset: 0,
@@ -197,6 +245,7 @@ impl ScopePanelState {
                     key,
                 }
             }
+            ScopeRows::Notebooks(rows) => ScopeItemId::Notebook(rows[index].name.clone()),
         }
     }
 
@@ -264,6 +313,7 @@ impl ScopePanelState {
                 (item.kind == SearchItemKind::Block)
                     .then(|| ScopeEditTarget::Block(item.docid.clone()))
             }
+            ScopeRows::Notebooks(_) => None,
         }
     }
 
@@ -307,6 +357,22 @@ impl ScopePanelState {
                 };
                 (text, None, false)
             }
+            ScopeRows::Notebooks(rows) => {
+                let nb = &rows[index];
+                let marker = if nb.active { "●" } else { " " };
+                let reg = if nb.registered { " [reg]" } else { "" };
+                let files = if nb.md_count == 1 {
+                    "1 md".to_string()
+                } else {
+                    format!("{} md", nb.md_count)
+                };
+                let text = format!(
+                    "{marker} {}{reg}  · {files}  · {}",
+                    nb.name,
+                    nb.path.display()
+                );
+                (text, None, false)
+            }
         }
     }
 
@@ -316,6 +382,10 @@ impl ScopePanelState {
             ScopeKind::Links if has_url(buffer) => "↵ save link",
             ScopeKind::Links => "↵ open link",
             ScopeKind::Notes => "↵ capture",
+            ScopeKind::Notebooks if blink_core::NotebookName::parse(buffer.trim()).is_ok() => {
+                "↵ create & switch"
+            }
+            ScopeKind::Notebooks => "type to filter or create",
         }
     }
 
@@ -325,6 +395,7 @@ impl ScopePanelState {
             match self.kind() {
                 ScopeKind::Tasks => "space/↵ done · tab prio · ^r defer · shift+↑↓ move · ^e edit",
                 ScopeKind::Links | ScopeKind::Notes => "↵ open · ↑↓ select · ^e edit",
+                ScopeKind::Notebooks => "↵ switch notebook · ↑↓ select · type to filter/create",
             }
             .to_string()
         } else if len > 0 {
@@ -370,7 +441,10 @@ impl ComposerState {
 
     pub fn set_terminal_height(&mut self, rows: usize) {
         if let Some(scope) = self.scope.as_mut() {
-            let frame_rows = 3 + self.buffer.lines().count().max(1);
+            let extra =
+                usize::from(scope.kind() == ScopeKind::Notebooks && scope.dashboard_info.is_some())
+                    * 2;
+            let frame_rows = 3 + extra + self.buffer.lines().count().max(1);
             scope.page_size = scope_page_size(rows)
                 .min(rows.saturating_sub(frame_rows))
                 .max(1);
@@ -424,6 +498,12 @@ impl ComposerState {
                 let len = scope.note_matches.as_ref().unwrap_or(recent).len();
                 scope.filtered_indices.extend(0..len);
             }
+            ScopeRows::Notebooks(rows) => scope.filtered_indices.extend(
+                rows.iter()
+                    .enumerate()
+                    .filter(|(_, row)| matches(&row.searchable))
+                    .map(|(index, _)| index),
+            ),
         }
         scope.scroll_offset = 0;
         scope.select(select_first.then_some(0));
@@ -439,7 +519,7 @@ impl ComposerState {
         key: &KeyEvent,
         popup_open: bool,
     ) -> Option<ComposerOutcome> {
-        if self.is_inline_editing() || self.is_deferring() {
+        if self.is_inline_editing() || self.is_deferring() || popup_open {
             return None;
         }
         let defer_info = self.scope.as_ref().and_then(|scope| {
@@ -476,7 +556,9 @@ impl ComposerState {
         });
         let ignored = ComposerOutcome::Continue;
         match key {
-            KeyEvent::CtrlS if !self.buffer.trim().is_empty() => {
+            KeyEvent::CtrlS
+                if !self.buffer.trim().is_empty() && scope.kind() != ScopeKind::Notebooks =>
+            {
                 return Some(self.submit_scope_capture())
             }
             KeyEvent::CtrlT if scope.kind() == ScopeKind::Tasks => {
@@ -565,6 +647,21 @@ impl ComposerState {
                             ));
                         }
                     }
+                    ScopeRows::Notebooks(rows) => {
+                        if let Some(index) = selected {
+                            let name = rows[index].name.clone();
+                            self.clear_buffer();
+                            return Some(ComposerOutcome::SwitchNotebook(name));
+                        }
+                        let owned = query.to_string();
+                        if blink_core::NotebookName::parse(&owned).is_ok() {
+                            self.clear_buffer();
+                            return Some(ComposerOutcome::SwitchNotebook(owned));
+                        }
+                        self.notice =
+                            Some("invalid notebook name (use letters/digits/slashes)".into());
+                        return Some(ignored);
+                    }
                 }
                 if !query.is_empty() {
                     return Some(self.submit_scope_capture());
@@ -579,6 +676,11 @@ impl ComposerState {
         let kind = self.scope.as_ref().expect("active scope").kind();
         if kind == ScopeKind::Links && !has_url(&self.buffer) {
             self.notice = Some("paste a URL to save it".into());
+            return ComposerOutcome::Continue;
+        }
+        if kind == ScopeKind::Tasks && matches!(self.buffer.trim(), "[ ]" | "[]" | "- [ ]" | "- []")
+        {
+            self.notice = Some("type task text \u{00b7} esc to cancel".into());
             return ComposerOutcome::Continue;
         }
         self.apply_detected_task_date_to_buffer();

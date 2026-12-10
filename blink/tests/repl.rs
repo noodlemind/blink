@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, clippy::unwrap_used)]
+
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -987,17 +989,16 @@ fn trailing_meet_with_date_and_time_range_schedules_prep_on_target_day() {
         "/quit\n"
     );
     let mut out = Vec::new();
-    run_repl_with_io(
-        std::io::Cursor::new(input.as_bytes()),
-        &mut out,
-        || Blink::with_home(root.to_path_buf()),
-    )
+    run_repl_with_io(std::io::Cursor::new(input.as_bytes()), &mut out, || {
+        Blink::with_home(root.to_path_buf())
+    })
     .unwrap();
 
     let text_out = String::from_utf8(out).unwrap();
     assert!(!text_out.contains("error:"), "{text_out}");
     assert!(
-        text_out.contains("session: Product Requirement Discussion · prep (Tomorrow · 10:00-13:00)"),
+        text_out
+            .contains("session: Product Requirement Discussion · prep (Tomorrow · 10:00-13:00)"),
         "{text_out}"
     );
 
@@ -1028,11 +1029,7 @@ fn carryover_task_ref_works_for_edit_get_delete_and_undo() {
     let root = dir.path().to_path_buf();
     let today = chrono::Local::now().date_naive();
     let four_days_ago = today - chrono::Duration::days(4);
-    let tomorrow_iso = today
-        .succ_opt()
-        .unwrap()
-        .format("%Y-%m-%d")
-        .to_string();
+    let tomorrow_iso = today.succ_opt().unwrap().format("%Y-%m-%d").to_string();
 
     let eng = Blink::with_home(root.clone());
     let task_raw = blink::adapters::checkbox::create_checkbox_ref("- [ ] Original carryover task");
@@ -1081,5 +1078,83 @@ fn carryover_task_ref_works_for_edit_get_delete_and_undo() {
     assert!(
         disk_after_undo.contains(&format!("- [ ] Second edit ^{full_ref}")),
         "{disk_after_undo}"
+    );
+}
+
+#[test]
+fn today_command_expands_all_carryover_and_notebooks_dashboard_switches_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let eng = Blink::with_home(root.clone());
+
+    let yesterday = chrono::Local::now().date_naive() - chrono::Duration::days(1);
+    for i in 1..=12 {
+        let task = blink::adapters::checkbox::create_checkbox_ref(&format!(
+            "- [ ] Overdue task number {i:02}"
+        ));
+        eng.capture_raw_for_date(yesterday, &task).unwrap();
+    }
+    eng.capture("active notebook entry alpha").unwrap();
+    drop(eng);
+
+    let input = b"/today\n/today all\n/home\n/settings\n/nb work\nwork notebook entry beta\n/settings\n/nb active\n/quit\n";
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+
+    assert!(
+        text.contains("(+2 more carryover \u{00b7} /today all or /tasks to browse)"),
+        "{text}"
+    );
+    assert!(text.contains("Overdue task number 12"), "{text}");
+    assert!(text.contains("nav: /zoom <n>"), "{text}");
+    assert!(text.contains("notebook: active"), "{text}");
+    assert!(
+        text.contains("switched notebook") || text.contains("\u{2713} notebook: work"),
+        "{text}"
+    );
+    assert!(
+        text.contains("2 notebooks") || text.contains("* work"),
+        "{text}"
+    );
+
+    let work_eng = Blink::with_home_and_notebook(root.clone(), Some("work")).unwrap();
+    let work_hits = work_eng
+        .recall("work notebook entry beta", RecallOptions::default())
+        .unwrap();
+    assert_eq!(work_hits.len(), 1);
+    let active_hits = Blink::with_home(root.clone())
+        .recall("work notebook entry beta", RecallOptions::default())
+        .unwrap();
+    assert!(active_hits.is_empty());
+
+    // Re-running /today after completing [1] refreshes state.last_todos so /defer 1 today hits #02.
+    let defer_input = b"/today\n/done 1\n/today\n/defer 1 today\n/quit\n";
+    let mut defer_out = Vec::new();
+    run_repl_with_io(Cursor::new(defer_input), &mut defer_out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+    let defer_text = String::from_utf8(defer_out).unwrap();
+    assert!(
+        defer_text.contains("deferred") || defer_text.contains("->"),
+        "{defer_text}"
+    );
+    let today_iso = chrono::Local::now()
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string();
+    let eng_after = Blink::with_home(root);
+    let todos_after = eng_after
+        .list_open_checkboxes(blink::engine::CheckboxListOptions::default())
+        .unwrap();
+    assert!(
+        todos_after
+            .iter()
+            .any(|t| t.text.contains("Overdue task number 02") && t.text.contains(&today_iso)),
+        "expected Overdue task 02 deferred to today after /done 1 + /today: {todos_after:#?}"
     );
 }

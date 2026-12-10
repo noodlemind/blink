@@ -505,7 +505,9 @@ fn expand_inline_date_tokens(seg: &str, today: NaiveDate) -> String {
                 continue;
             }
         }
-        let ch = seg[i..].chars().next().unwrap();
+        let Some(ch) = seg[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1363,7 +1365,9 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     } else {
         (year, month + 1)
     };
-    let first_of_next = NaiveDate::from_ymd_opt(next_y, next_m, 1).unwrap();
+    let Some(first_of_next) = NaiveDate::from_ymd_opt(next_y, next_m, 1) else {
+        return 30;
+    };
     (first_of_next - Duration::days(1)).day()
 }
 
@@ -1515,13 +1519,14 @@ fn parse_optional_time_suffix(line: &str, rest: &[(usize, usize)]) -> (Option<St
 pub(crate) fn parse_time_token(tok: &str, ampm_tok: Option<&str>) -> Option<String> {
     let trimmed = split_trailing_punct(tok.trim()).0;
     let bytes = trimmed.as_bytes();
-    let (core, inline_ampm) = if bytes.len() >= 2 && bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"am") {
-        (&trimmed[..trimmed.len() - 2], Some(false))
-    } else if bytes.len() >= 2 && bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"pm") {
-        (&trimmed[..trimmed.len() - 2], Some(true))
-    } else {
-        (trimmed, None)
-    };
+    let (core, inline_ampm) =
+        if bytes.len() >= 2 && bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"am") {
+            (&trimmed[..trimmed.len() - 2], Some(false))
+        } else if bytes.len() >= 2 && bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"pm") {
+            (&trimmed[..trimmed.len() - 2], Some(true))
+        } else {
+            (trimmed, None)
+        };
     let sep_ampm = ampm_tok.and_then(|a| {
         let clean = split_trailing_punct(a.trim()).0;
         if clean.eq_ignore_ascii_case("am") {

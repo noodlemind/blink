@@ -19,19 +19,23 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Test
-        run: npm test
-      - name: Release build
-        run: npm run build
+      - name: Factory checks (fmt, clippy, arch, tests, no-default-features)
+        run: npm run check
+      - name: Release build (workspace)
+        run: cargo build --release --workspace
       - name: Native CLI smoke
         run: node scripts/smoke-native.js
       - name: npm launcher smoke
         run: node scripts/smoke-native.js --launcher
+      - name: Benchmark smoke gate
+        run: npm run check:bench
       - name: Verify Windows binary is self-contained
         if: runner.os == 'Windows'
         run: node scripts/check-windows-runtime.js target/release/blink.exe

@@ -1,7 +1,20 @@
 {
   "name": "@clype/blink",
   "version": "0.11.0",
-  "description": "Fast local-first capture and retrieval CLI (native binary, per-platform bundled)",
+  "type": "module",
+  "description": "Fast local-first capture and retrieval CLI & typed Node/TS SDK (native binary, per-platform bundled)",
+  "keywords": [
+    "notes",
+    "cli",
+    "markdown",
+    "outliner",
+    "zettelkasten",
+    "pkm",
+    "tasks",
+    "knowledge-base",
+    "agent-memory",
+    "rust"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -11,11 +24,20 @@
     "url": "https://github.com/noodlemind/blink/issues"
   },
   "homepage": "https://github.com/noodlemind/blink#readme",
+  "main": "./sdk/index.js",
+  "types": "./sdk/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./sdk/index.d.ts",
+      "import": "./sdk/index.js"
+    }
+  },
   "bin": {
     "blink": "bin/blink.js"
   },
   "files": [
     "bin/blink.js",
+    "sdk/",
     "scripts/launch-native.js",
     "scripts/resolve-binary.js",
     "scripts/link-native.js",
@@ -23,8 +45,20 @@
   ],
   "scripts": {
     "build": "cargo build --release",
-    "lint": "cargo clippy --all-targets --all-features -- -D warnings",
-    "test": "node --test test/resolve-binary.test.js test/check-binaries.test.js && cargo test --all",
+    "build:workspace": "cargo build --release --workspace",
+    "fmt:check": "cargo fmt --all -- --check",
+    "lint": "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+    "lint:no-default": "cargo clippy -p blink --no-default-features --all-targets -- -D warnings",
+    "check:arch": "node scripts/check-architecture.js",
+    "check:bench": "node scripts/check-bench.js",
+    "check:pack": "node scripts/smoke-pack.js",
+    "audit:docs": "node scripts/audit-docs-and-pkg.js",
+    "audit:pty": "python3 scripts/verify-pty.py",
+    "audit": "node scripts/run-audit.js",
+    "test:node": "node --test test/resolve-binary.test.js test/check-binaries.test.js test/check-architecture.test.js test/audit-docs-and-pkg.test.js test/sdk.test.js test/install-scripts.test.js",
+    "test:no-default": "cargo test -p blink --no-default-features",
+    "test": "npm run test:node && cargo test --workspace",
+    "check": "npm run fmt:check && npm run lint && npm run lint:no-default && npm run check:arch && npm test && npm run test:no-default",
     "postinstall": "node scripts/link-native.js",
     "prepublishOnly": "node scripts/check-binaries.js"
   },

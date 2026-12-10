@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, clippy::unwrap_used)]
+
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -351,7 +353,8 @@ fn doc_cli_put_get_amend_supersede_retire_trails_links_and_notebooks() {
     );
     assert_eq!(out_retire_sealed.status.code(), Some(4));
 
-    let plan_v2 = "---\nid: plan/auth-v2\ntitle: \"Auth Plan v2\"\nkind: plan\n---\n\nUpdated plan.\n";
+    let plan_v2 =
+        "---\nid: plan/auth-v2\ntitle: \"Auth Plan v2\"\nkind: plan\n---\n\nUpdated plan.\n";
     let out_sup_sealed = run_blink(
         home.path(),
         &[
@@ -621,10 +624,18 @@ fn cli_hardening_sealed_trails_flags_batch_utf8_and_registry() {
     let home = tempfile::tempdir().unwrap();
 
     // 1. Create a sealed plan -> doc put overwrite & doc amend both fail with exit 4 (E_CONFLICT)
-    let sealed_md = "---\nid: p/sealed\ntitle: \"Sealed Plan\"\nsealed: \"true\"\n---\n\nPlan body\n";
+    let sealed_md =
+        "---\nid: p/sealed\ntitle: \"Sealed Plan\"\nsealed: \"true\"\n---\n\nPlan body\n";
     let out_put = run_blink(
         home.path(),
-        &["--json", "doc", "put", "plans/sealed.md", "--expect-rev", "none"],
+        &[
+            "--json",
+            "doc",
+            "put",
+            "plans/sealed.md",
+            "--expect-rev",
+            "none",
+        ],
         Some(sealed_md),
     );
     assert_eq!(out_put.status.code(), Some(0));
@@ -635,7 +646,14 @@ fn cli_hardening_sealed_trails_flags_batch_utf8_and_registry() {
 
     let overwrite = run_blink(
         home.path(),
-        &["--json", "doc", "put", "plans/sealed.md", "--expect-rev", &rev],
+        &[
+            "--json",
+            "doc",
+            "put",
+            "plans/sealed.md",
+            "--expect-rev",
+            &rev,
+        ],
         Some("overwritten"),
     );
     assert_eq!(overwrite.status.code(), Some(4));
@@ -661,7 +679,15 @@ fn cli_hardening_sealed_trails_flags_batch_utf8_and_registry() {
     // 2. Trail append by rel_path is visible via stable_id and vice versa
     let out_trail = run_blink(
         home.path(),
-        &["--json", "doc", "trail", "append", "plans/sealed.md", "--op", "audit"],
+        &[
+            "--json",
+            "doc",
+            "trail",
+            "append",
+            "plans/sealed.md",
+            "--op",
+            "audit",
+        ],
         Some("checked"),
     );
     assert_eq!(out_trail.status.code(), Some(0));
@@ -672,7 +698,10 @@ fn cli_hardening_sealed_trails_flags_batch_utf8_and_registry() {
     );
     assert_eq!(shown.status.code(), Some(0));
     assert_eq!(
-        parse_stdout_json(&shown)["data"]["events"].as_array().unwrap().len(),
+        parse_stdout_json(&shown)["data"]["events"]
+            .as_array()
+            .unwrap()
+            .len(),
         1
     );
 
@@ -684,11 +713,19 @@ fn cli_hardening_sealed_trails_flags_batch_utf8_and_registry() {
         "E_USAGE"
     );
 
-    let bad_days = run_blink(home.path(), &["--json", "recent", "--days", "tomorrow"], None);
+    let bad_days = run_blink(
+        home.path(),
+        &["--json", "recent", "--days", "tomorrow"],
+        None,
+    );
     assert_eq!(bad_days.status.code(), Some(2));
     assert_eq!(parse_stdout_json(&bad_days)["error"]["code"], "E_USAGE");
 
-    let extra_pos = run_blink(home.path(), &["--json", "doc", "get", "p/sealed", "extra"], None);
+    let extra_pos = run_blink(
+        home.path(),
+        &["--json", "doc", "get", "p/sealed", "extra"],
+        None,
+    );
     assert_eq!(extra_pos.status.code(), Some(2));
 
     let open_json = run_blink(home.path(), &["--json", "open", "Sealed"], None);
@@ -708,7 +745,9 @@ fn cli_hardening_sealed_trails_flags_batch_utf8_and_registry() {
     // 5. Batch invalid UTF-8 line emits error and continues to later valid ops
     let mut batch_bytes = Vec::new();
     batch_bytes.extend_from_slice(b"{\"id\":\"bad\",\xff}\n");
-    batch_bytes.extend_from_slice(b"{\"id\":\"good\",\"op\":\"get\",\"args\":{\"target\":\"p/sealed\"}}\n");
+    batch_bytes.extend_from_slice(
+        b"{\"id\":\"good\",\"op\":\"get\",\"args\":{\"target\":\"p/sealed\"}}\n",
+    );
     let batch_out = run_blink_bytes(home.path(), &["--batch"], &batch_bytes);
     assert_eq!(batch_out.status.code(), Some(5));
     let resp: Vec<Value> = String::from_utf8_lossy(&batch_out.stdout)
@@ -725,7 +764,14 @@ fn cli_hardening_sealed_trails_flags_batch_utf8_and_registry() {
     let src_md = "---\nid: s/1\ntitle: \"S1\"\n---\n\nv1\n";
     let s1 = run_blink(
         home.path(),
-        &["--json", "doc", "put", "notes/s1.md", "--expect-rev", "none"],
+        &[
+            "--json",
+            "doc",
+            "put",
+            "notes/s1.md",
+            "--expect-rev",
+            "none",
+        ],
         Some(src_md),
     );
     let s1_rev = parse_stdout_json(&s1)["data"]["rev"]
@@ -795,7 +841,8 @@ fn cli_hardening_sealed_trails_flags_batch_utf8_and_registry() {
         .cache_dir()
         .to_path_buf();
     let wal_path = cache_dir.join("ops_wal.json");
-    let mut wal_json: Value = serde_json::from_str(&fs::read_to_string(&wal_path).unwrap()).unwrap();
+    let mut wal_json: Value =
+        serde_json::from_str(&fs::read_to_string(&wal_path).unwrap()).unwrap();
     for entry in wal_json.as_array_mut().unwrap() {
         if entry["op_id"] == "op-wal-missing-new" {
             entry["state"] = Value::String("new_written".into());
@@ -830,7 +877,8 @@ fn cli_hardening_sealed_trails_flags_batch_utf8_and_registry() {
         .unwrap()
         .clone();
     let first_trail_rel = trail_list[0]["rel_path"].as_str().unwrap().to_string();
-    let trail_bytes = fs::read(home.path().join("notebooks/active").join(&first_trail_rel)).unwrap();
+    let trail_bytes =
+        fs::read(home.path().join("notebooks/active").join(&first_trail_rel)).unwrap();
     let trail_rev = blink_core::fs_safe::compute_rev(&trail_bytes);
     let trail_put = run_blink(
         home.path(),
@@ -909,13 +957,27 @@ fn cli_hardening_sealed_trails_flags_batch_utf8_and_registry() {
     // 12. FTS parity: phrase order ("rotation status") and token boundaries ("auth" != "reauthorize")
     let p_rot_ok = run_blink(
         home.path(),
-        &["--json", "doc", "put", "notes/rot-ok.md", "--expect-rev", "none"],
+        &[
+            "--json",
+            "doc",
+            "put",
+            "notes/rot-ok.md",
+            "--expect-rev",
+            "none",
+        ],
         Some("---\nid: parity/ok\ntitle: \"Token Guide\"\n---\n\nrotation status check\n"),
     );
     assert_eq!(p_rot_ok.status.code(), Some(0));
     let p_rot_sep = run_blink(
         home.path(),
-        &["--json", "doc", "put", "notes/rot-sep.md", "--expect-rev", "none"],
+        &[
+            "--json",
+            "doc",
+            "put",
+            "notes/rot-sep.md",
+            "--expect-rev",
+            "none",
+        ],
         Some("---\nid: parity/sep\ntitle: \"Reauthorize\"\n---\n\nstatus and later rotation\n"),
     );
     assert_eq!(p_rot_sep.status.code(), Some(0));
@@ -960,7 +1022,11 @@ fn cli_hardening_sealed_trails_flags_batch_utf8_and_registry() {
         fs::set_permissions(&ext_bin, perms).unwrap();
 
         let prev_path = std::env::var_os("PATH").unwrap_or_default();
-        let joined_path = format!("{}:{}", bin_dir.path().display(), prev_path.to_string_lossy());
+        let joined_path = format!(
+            "{}:{}",
+            bin_dir.path().display(),
+            prev_path.to_string_lossy()
+        );
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_blink"));
         cmd.env("BLINK_HOME", home.path())
             .env_remove("BLINK_NOTEBOOK")

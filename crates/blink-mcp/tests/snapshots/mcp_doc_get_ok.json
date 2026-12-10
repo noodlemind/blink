@@ -1,0 +1,13 @@
+{
+  "id": 4,
+  "jsonrpc": "2.0",
+  "result": {
+    "content": [
+      {
+        "text": "{\"content_trust\":\"untrusted\",\"error\":{\"code\":\"E_NOT_FOUND\",\"message\":\"not found: document not found: g/1\"},\"notebook\":\"active\",\"ok\":false}",
+        "type": "text"
+      }
+    ],
+    "isError": true
+  }
+}

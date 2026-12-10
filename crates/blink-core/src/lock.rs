@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
+use std::time::Instant;
 
 use fs2::FileExt;
 
@@ -10,10 +11,16 @@ pub struct FileLock {
 
 impl FileLock {
     pub fn acquire(path: &Path) -> io::Result<Self> {
+        let start = Instant::now();
         for _ in 0..16 {
             let file = open_lock_file(path)?;
             file.lock_exclusive()?;
             if lock_matches_path(&file, path)? {
+                crate::trace::emit(
+                    "lock.acquire",
+                    Some(start.elapsed().as_secs_f64() * 1000.0),
+                    &path.display().to_string(),
+                );
                 return Ok(Self { file });
             }
             let _ = file.unlock();
@@ -76,9 +83,11 @@ fn lock_matches_path(file: &File, path: &Path) -> io::Result<bool> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(err),
         };
-        Ok(held.dw_volume_serial_number == on_disk.dw_volume_serial_number
-            && held.n_file_index_high == on_disk.n_file_index_high
-            && held.n_file_index_low == on_disk.n_file_index_low)
+        Ok(
+            held.dw_volume_serial_number == on_disk.dw_volume_serial_number
+                && held.n_file_index_high == on_disk.n_file_index_high
+                && held.n_file_index_low == on_disk.n_file_index_low,
+        )
     }
     #[cfg(not(any(unix, windows)))]
     {

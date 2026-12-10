@@ -154,9 +154,9 @@ fn persist_lines_atomic(target_path: &Path, lines: &[String]) -> io::Result<()> 
             Err(e) => return Err(e),
         }
     }
-    let parent = target_path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "spool path has no parent")
-    })?;
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "spool path has no parent"))?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     for line in lines {
         writeln!(tmp, "{line}")?;

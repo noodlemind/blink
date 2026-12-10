@@ -1,0 +1,11 @@
+{
+  "command": "doc.amend",
+  "content_trust": "untrusted",
+  "error": {
+    "code": "E_CONFLICT",
+    "message": "rev mismatch on plans/p1.md: expected 01919de63c9bf711a051d6d8f183ffe5104c9fdd4f9ad457f05ae4322fc0dfa3, actual d1919de63c9bf711a051d6d8f183ffe5104c9fdd4f9ad457f05ae4322fc0dfa3"
+  },
+  "notebook": "active",
+  "ok": false,
+  "schema_version": 1
+}

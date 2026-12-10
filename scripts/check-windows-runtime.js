@@ -1,7 +1,11 @@
 #!/usr/bin/env node
-const fs = require('node:fs');
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const WINDOWS_DYNAMIC_RUNTIMES = [
+const __filename = fileURLToPath(import.meta.url);
+
+export const WINDOWS_DYNAMIC_RUNTIMES = [
   /^VCRUNTIME.*\.DLL$/i,
   /^MSVCP.*\.DLL$/i,
   /^MSVCR.*\.DLL$/i,
@@ -24,7 +28,7 @@ function readCString(image, offset) {
   return image.toString('ascii', offset, end);
 }
 
-function listPeImports(binary) {
+export function listPeImports(binary) {
   const image = Buffer.isBuffer(binary) ? binary : fs.readFileSync(binary);
   assertRange(image, 0, 0x40, 'DOS header');
   if (image.toString('ascii', 0, 2) !== 'MZ') {
@@ -95,13 +99,13 @@ function listPeImports(binary) {
   throw new Error('invalid PE: unterminated import table');
 }
 
-function findDynamicWindowsRuntime(binary) {
+export function findDynamicWindowsRuntime(binary) {
   return listPeImports(binary).find((name) =>
     WINDOWS_DYNAMIC_RUNTIMES.some((pattern) => pattern.test(name)),
   );
 }
 
-function assertStaticWindowsRuntime(binary) {
+export function assertStaticWindowsRuntime(binary) {
   const runtime = findDynamicWindowsRuntime(binary);
   if (runtime) {
     throw new Error(
@@ -110,7 +114,17 @@ function assertStaticWindowsRuntime(binary) {
   }
 }
 
-if (require.main === module) {
+function isMain() {
+  if (!process.argv[1]) return false;
+  const argvPath = path.resolve(process.argv[1]);
+  try {
+    return fs.realpathSync(argvPath) === fs.realpathSync(__filename);
+  } catch {
+    return argvPath === __filename;
+  }
+}
+
+if (isMain()) {
   const binary = process.argv[2];
   if (!binary) {
     console.error('usage: node scripts/check-windows-runtime.js <blink.exe>');
@@ -125,10 +139,3 @@ if (require.main === module) {
     }
   }
 }
-
-module.exports = {
-  assertStaticWindowsRuntime,
-  findDynamicWindowsRuntime,
-  listPeImports,
-  WINDOWS_DYNAMIC_RUNTIMES,
-};

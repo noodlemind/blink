@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-const { launchNative } = require('../scripts/launch-native');
-const { resolveBinary, isSupported } = require('../scripts/resolve-binary');
+import { launchNative } from '../scripts/launch-native.js';
+import { resolveBinary, isSupported } from '../scripts/resolve-binary.js';
 
 function main() {
   const bin = resolveBinary();

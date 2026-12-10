@@ -1,0 +1,11 @@
+{
+  "command": "doc.get",
+  "content_trust": "untrusted",
+  "error": {
+    "code": "E_NOT_FOUND",
+    "message": "document not found: missing/doc"
+  },
+  "notebook": "active",
+  "ok": false,
+  "schema_version": 1
+}

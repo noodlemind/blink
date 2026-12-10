@@ -342,16 +342,16 @@ pub fn apply_session_line(ctx: &mut SessionContext, line: &str) -> SessionAction
                 let entry = indent_block(&create_checkbox_ref(&expanded), ctx.indent_level);
                 ctx.buffer.push(entry);
                 SessionAction::Continue
-            } else if !ctx.buffer.is_empty() {
-                let is_already_cb = {
-                    let last = ctx.buffer.last().unwrap();
-                    let lead = last.bytes().take_while(|b| *b == b' ').count();
-                    normalize_checkbox_capture(&last[lead..]).is_some()
-                };
+            } else if let Some(is_already_cb) = ctx.buffer.last().map(|last| {
+                let lead = last.bytes().take_while(|b| *b == b' ').count();
+                normalize_checkbox_capture(&last[lead..]).is_some()
+            }) {
                 if !is_already_cb {
                     ctx.push_undo_snapshot();
                 }
-                let last = ctx.buffer.last_mut().unwrap();
+                let Some(last) = ctx.buffer.last_mut() else {
+                    return SessionAction::Message("no previous line yet".into());
+                };
                 let lead = last.bytes().take_while(|b| *b == b' ').count();
                 let pad = &last[..lead];
                 let inner = &last[lead..];
@@ -378,7 +378,9 @@ pub fn apply_session_line(ctx: &mut SessionContext, line: &str) -> SessionAction
                 return SessionAction::Message("no previous line to tag yet".into());
             }
             ctx.push_undo_snapshot();
-            let last = ctx.buffer.last_mut().unwrap();
+            let Some(last) = ctx.buffer.last_mut() else {
+                return SessionAction::Message("no previous line to tag yet".into());
+            };
             *last = append_token_before_ref(last, &token);
             SessionAction::Updated(format!(
                 "  \u{21b3} {}",
@@ -399,7 +401,9 @@ pub fn apply_session_line(ctx: &mut SessionContext, line: &str) -> SessionAction
                 return SessionAction::Message("no previous line to link yet".into());
             }
             ctx.push_undo_snapshot();
-            let last = ctx.buffer.last_mut().unwrap();
+            let Some(last) = ctx.buffer.last_mut() else {
+                return SessionAction::Message("no previous line to link yet".into());
+            };
             *last = append_token_before_ref(last, &format!("[[{target}]]"));
             SessionAction::Updated(format!(
                 "  \u{21b3} {}",
@@ -414,7 +418,9 @@ pub fn apply_session_line(ctx: &mut SessionContext, line: &str) -> SessionAction
                 return SessionAction::Message("no previous line to connect yet".into());
             }
             ctx.push_undo_snapshot();
-            let last = ctx.buffer.last_mut().unwrap();
+            let Some(last) = ctx.buffer.last_mut() else {
+                return SessionAction::Message("no previous line to connect yet".into());
+            };
             *last = append_token_before_ref(last, &token);
             SessionAction::Updated(format!(
                 "  \u{21b3} {}",
@@ -543,11 +549,8 @@ fn is_pid_alive(pid: u32) -> bool {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn OpenProcess(
-            dw_desired_access: u32,
-            b_inherit_handle: i32,
-            dw_process_id: u32,
-        ) -> Handle;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32)
+            -> Handle;
         fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
         fn CloseHandle(h_object: Handle) -> i32;
     }
@@ -633,6 +636,7 @@ pub fn recover_all(paths: &AppPaths, capturer: &dyn CapturePort) -> io::Result<u
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::adapters::checkbox::parse_checkbox_line;

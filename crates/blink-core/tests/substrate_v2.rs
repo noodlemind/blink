@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, clippy::unwrap_used)]
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -79,7 +81,9 @@ fn rejects_internal_symlinks_on_read_write_create_and_daily_append() {
     let outside_daily = outside.path().join("daily.md");
     fs::write(&outside_daily, "# 2026-12-08\n").unwrap();
     symlink(&outside_daily, &today_file).unwrap();
-    let daily_err = sub.capture(&CaptureRequest::raw("should fail")).unwrap_err();
+    let daily_err = sub
+        .capture(&CaptureRequest::raw("should fail"))
+        .unwrap_err();
     assert!(matches!(daily_err, CoreError::InvalidInput(_)));
 }
 
@@ -132,10 +136,7 @@ fn yaml_frontmatter_obsidian_props_preservation_and_injection_guards() {
     let fm = parse_yaml_frontmatter(&read1.body);
     assert_eq!(fm.get("status"), None);
     assert_eq!(fm.get("published"), Some(&YamlValue::Bool(true)));
-    assert_eq!(
-        fm.get("due").map(YamlValue::value_type_str),
-        Some("date")
-    );
+    assert_eq!(fm.get("due").map(YamlValue::value_type_str), Some("date"));
     assert_eq!(
         fm.get("rating").map(YamlValue::value_type_str),
         Some("number")
@@ -183,8 +184,12 @@ fn yaml_frontmatter_obsidian_props_preservation_and_injection_guards() {
         .unwrap();
     // Comments, nested episodes, nested provenance, and body horizontal rule remain byte-identical!
     assert!(read2.body.contains("# human section comment\n"));
-    assert!(read2.body.contains("episodes:\n  - path: docs/solutions/auth.md\n    kind: fix\n    sha256: abcdef123456\n"));
-    assert!(read2.body.contains("provenance:\n  source: human\n  nested:\n    actor: alice\n"));
+    assert!(read2.body.contains(
+        "episodes:\n  - path: docs/solutions/auth.md\n    kind: fix\n    sha256: abcdef123456\n"
+    ));
+    assert!(read2
+        .body
+        .contains("provenance:\n  source: human\n  nested:\n    actor: alice\n"));
     assert!(read2
         .body
         .ends_with("\nBody text with a horizontal rule below:\n---\n\nstatus: spoofed_in_body\n"));
@@ -209,7 +214,10 @@ fn yaml_frontmatter_obsidian_props_preservation_and_injection_guards() {
         "colon: value # comment",
     ] {
         let encoded = encode_yaml_scalar(&YamlValue::String(dangerous.into()));
-        assert!(encoded.starts_with('"'), "expected quoted for {dangerous:?}, got {encoded}");
+        assert!(
+            encoded.starts_with('"'),
+            "expected quoted for {dangerous:?}, got {encoded}"
+        );
         let patched = patch_frontmatter(
             "---\ntitle: base\n---\n\nbody\n",
             &[PropOp::Set {
@@ -228,7 +236,8 @@ fn put_file_verbatim_crlf_cas_and_recursive_listing_contracts() {
     let (sub, _guard) = temp_substrate();
 
     // Verbatim CRLF round-trip
-    let crlf_doc = "---\r\nid: plan/1\r\ntitle: \"CRLF Plan\"\r\n---\r\n\r\nLine one\r\nLine two\r\n";
+    let crlf_doc =
+        "---\r\nid: plan/1\r\ntitle: \"CRLF Plan\"\r\n---\r\n\r\nLine one\r\nLine two\r\n";
     let put = sub
         .mutate(&Mutation::PutFile {
             path: PathBuf::from("plans/p1.md"),
@@ -308,7 +317,8 @@ fn yaml_bom_trailing_space_fences_radix_quoting_multiline_scalars_and_windows_tr
     let (sub, _guard) = temp_substrate();
 
     // 1. BOM + trailing-space fences + LF header + CRLF body: preserve header LF & BOM cleanly
-    let bom_doc = "\u{FEFF}--- \t\nid: bom/1\ntitle: \"BOM Test\"\n---   \n\nBody with\r\nCRLF.\r\n";
+    let bom_doc =
+        "\u{FEFF}--- \t\nid: bom/1\ntitle: \"BOM Test\"\n---   \n\nBody with\r\nCRLF.\r\n";
     let put = sub
         .mutate(&Mutation::PutFile {
             path: PathBuf::from("notes/bom.md"),
@@ -335,7 +345,9 @@ fn yaml_bom_trailing_space_fences_radix_quoting_multiline_scalars_and_windows_tr
     assert_ne!(amended.prev_rev, amended.new_rev);
 
     // 2. Radix / YAML 1.1 keywords / merge key safely quoted and round-tripped
-    for tricky in ["0x10", "0o17", "0b101", "0123", "y", "n", "Y", "N", "<<", "nan", "inf"] {
+    for tricky in [
+        "0x10", "0o17", "0b101", "0123", "y", "n", "Y", "N", "<<", "nan", "inf",
+    ] {
         let patched = patch_frontmatter(
             "---\ntitle: base\n---\n\nbody\n",
             &[PropOp::Set {
@@ -349,7 +361,8 @@ fn yaml_bom_trailing_space_fences_radix_quoting_multiline_scalars_and_windows_tr
     }
 
     // 3. Multiline quoted scalar containing `key:` line must not confuse find_key_span
-    let multiline = "---\ndesc: \"line1\n  other: not_a_top_key\n  line3\"\nstatus: draft\n---\n\nhi\n";
+    let multiline =
+        "---\ndesc: \"line1\n  other: not_a_top_key\n  line3\"\nstatus: draft\n---\n\nhi\n";
     let patched_ml = patch_frontmatter(
         multiline,
         &[PropOp::Set {
@@ -405,8 +418,14 @@ fn unix_hard_link_append_and_find_symlink_guards() {
     // Plant a symlink inside notebook; FindPort::find skips it rather than reading outside
     fs::create_dir_all(&sub.paths().notebook_dir).unwrap();
     let today_name = Local::now().format("%Y-%m-%d").to_string();
-    symlink(&outside_secret, sub.paths().notebook_dir.join("2026-01-02.md")).unwrap();
-    let hits = sub.find(&FindQuery::text("TOP_SECRET_OUTSIDE", 10)).unwrap();
+    symlink(
+        &outside_secret,
+        sub.paths().notebook_dir.join("2026-01-02.md"),
+    )
+    .unwrap();
+    let hits = sub
+        .find(&FindQuery::text("TOP_SECRET_OUTSIDE", 10))
+        .unwrap();
     assert!(hits.is_empty());
 
     // Plant a hard link for today's daily file inside the notebook (if same filesystem) and check append refusal
@@ -508,9 +527,7 @@ fn cross_platform_hard_link_reserved_names_append_caps_and_plain_scalars() {
             replace_body: None,
         })
         .unwrap();
-    let after_amend = sub
-        .read(&ReadRequest::file(&amend_rec.path))
-        .unwrap();
+    let after_amend = sub.read(&ReadRequest::file(&amend_rec.path)).unwrap();
     let fm = parse_yaml_frontmatter_strict(&after_amend.body).unwrap();
     assert_eq!(fm.id().as_deref(), Some("0123"));
     assert_eq!(fm.get("hex_code"), Some(&YamlValue::String("0x10".into())));
@@ -523,7 +540,10 @@ fn cross_platform_hard_link_reserved_names_append_caps_and_plain_scalars() {
         .capture(&CaptureRequest::timestamped("this pushes past 16 MiB cap"))
         .unwrap_err();
     assert!(matches!(cap_err, CoreError::InvalidInput(_)));
-    assert_eq!(fs::metadata(&today_file).unwrap().len(), near_limit.len() as u64);
+    assert_eq!(
+        fs::metadata(&today_file).unwrap().len(),
+        near_limit.len() as u64
+    );
 
     let oversize = "b".repeat((blink_core::fs_safe::MAX_NOTE_BYTES as usize) + 32);
     let big_path = sub.paths().notebook_dir.join("notes/oversize.md");
@@ -537,4 +557,20 @@ fn cross_platform_hard_link_reserved_names_append_caps_and_plain_scalars() {
         })
         .unwrap_err();
     assert!(matches!(fail_closed, CoreError::InvalidInput(_)));
+
+    // 5. Markdown-only & tilde containment: PutFile rejects dotfiles, non-.md files, and `~/...`.
+    for bad_path in ["index.sqlite", ".blink.lock", "notes/foo.txt", "~/evil.md"] {
+        let err = sub
+            .mutate(&Mutation::PutFile {
+                path: PathBuf::from(bad_path),
+                content: "hi\n".into(),
+                expect_rev: None,
+                create_only: true,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::InvalidInput(_)),
+            "expected InvalidInput for `{bad_path}`, got {err:?}"
+        );
+    }
 }

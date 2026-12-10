@@ -1,20 +1,22 @@
-const fs = require('node:fs');
-const path = require('node:path');
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = path.join(__dirname, '..');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const ROOT = path.join(__dirname, '..');
 
-const PLATFORMS = [
+export const PLATFORMS = [
   { platform: 'darwin', arch: 'arm64', dir: 'darwin-arm64', exec: 'blink' },
   { platform: 'darwin', arch: 'x64', dir: 'darwin-x64', exec: 'blink' },
   { platform: 'linux', arch: 'x64', dir: 'linux-x64', exec: 'blink' },
   { platform: 'win32', arch: 'x64', dir: 'win32-x64', exec: 'blink.exe' },
 ];
 
-function execName(platform) {
+export function execName(platform) {
   return platform === 'win32' ? 'blink.exe' : 'blink';
 }
 
-function candidatePaths(platform, arch, root) {
+export function candidatePaths(platform, arch, root) {
   const exec = execName(platform);
   return [
     path.join(root, 'binaries', `${platform}-${arch}`, exec),
@@ -23,7 +25,7 @@ function candidatePaths(platform, arch, root) {
   ];
 }
 
-function resolveBinary(opts = {}) {
+export function resolveBinary(opts = {}) {
   const platform = opts.platform || process.platform;
   const arch = opts.arch || process.arch;
   const root = opts.root || ROOT;
@@ -35,15 +37,6 @@ function resolveBinary(opts = {}) {
   return null;
 }
 
-function isSupported(platform = process.platform, arch = process.arch) {
+export function isSupported(platform = process.platform, arch = process.arch) {
   return PLATFORMS.some((p) => p.platform === platform && p.arch === arch);
 }
-
-module.exports = {
-  resolveBinary,
-  candidatePaths,
-  isSupported,
-  execName,
-  PLATFORMS,
-  ROOT,
-};

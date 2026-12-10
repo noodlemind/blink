@@ -3,19 +3,21 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
+use crate::domain::ContentRev;
 use crate::error::CoreError;
 use crate::paths::{canonicalize_best_effort, normalize_lexical};
 
 /// Maximum note size Blink will read into memory (16 MiB).
 pub const MAX_NOTE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Typed SHA-256 content revision digest of exact on-disk bytes.
+pub fn compute_content_rev(bytes: &[u8]) -> ContentRev {
+    ContentRev::from_bytes(bytes)
+}
+
 /// Full 64-character lowercase hex SHA-256 digest of exact on-disk bytes.
 pub fn compute_rev(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    compute_content_rev(bytes).into_string()
 }
 
 /// Extract normalized relative components inside `notebook_dir`, rejecting empty paths,
@@ -52,6 +54,12 @@ fn extract_relative_components(
         for comp in stripped.components() {
             match comp {
                 Component::Normal(part) => {
+                    if rel_parts.is_empty() && part == std::ffi::OsStr::new("~") {
+                        return Err(CoreError::InvalidInput(format!(
+                            "tilde path is not allowed inside notebook: {}",
+                            target.display()
+                        )));
+                    }
                     reject_unsafe_path_component(part, target)?;
                     rel_parts.push(part.to_os_string());
                 }
@@ -68,6 +76,12 @@ fn extract_relative_components(
         for comp in target.components() {
             match comp {
                 Component::Normal(part) => {
+                    if rel_parts.is_empty() && part == std::ffi::OsStr::new("~") {
+                        return Err(CoreError::InvalidInput(format!(
+                            "tilde path is not allowed inside notebook: {}",
+                            target.display()
+                        )));
+                    }
                     reject_unsafe_path_component(part, target)?;
                     rel_parts.push(part.to_os_string());
                 }
@@ -412,7 +426,12 @@ fn open_readonly_nofollow(path: &Path) -> Result<File, CoreError> {
 
 fn reject_unsafe_path_component(part: &std::ffi::OsStr, target: &Path) -> Result<(), CoreError> {
     let s = part.to_string_lossy();
-    if s.is_empty() || s == "." || s == ".." || s.ends_with([' ', '.']) {
+    if s.is_empty()
+        || s == "."
+        || s == ".."
+        || s.ends_with([' ', '.'])
+        || s.chars().any(char::is_control)
+    {
         return Err(CoreError::InvalidInput(format!(
             "unsafe path component in notebook path: {}",
             target.display()
@@ -433,7 +452,7 @@ fn reject_unsafe_path_component(part: &std::ffi::OsStr, target: &Path) -> Result
     Ok(())
 }
 
-fn is_windows_reserved_device_name(upper_stem: &str) -> bool {
+pub(crate) fn is_windows_reserved_device_name(upper_stem: &str) -> bool {
     matches!(
         upper_stem,
         "CON"

@@ -22,6 +22,7 @@ pub fn capture_from_editor(engine: &Blink) -> io::Result<Option<NoteRef>> {
 
     let dir = tempfile::tempdir()?;
     let tmp = dir.path().join("note.txt");
+    #[allow(clippy::disallowed_methods)] // Scratch file in private tempdir for editor capture.
     fs::write(&tmp, "")?;
 
     let status = Command::new(program).args(&parts).arg(&tmp).status()?;

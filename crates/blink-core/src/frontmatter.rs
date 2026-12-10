@@ -69,10 +69,7 @@ impl YamlValue {
             Self::String(s) => vec![(s.clone(), self.value_type_str())],
             Self::Seq(items) => items
                 .iter()
-                .filter_map(|item| {
-                    item.as_scalar_string()
-                        .map(|s| (s, item.scalar_type_str()))
-                })
+                .filter_map(|item| item.as_scalar_string().map(|s| (s, item.scalar_type_str())))
                 .collect(),
             Self::Map(_) => Vec::new(),
         }
@@ -92,8 +89,22 @@ impl YamlValue {
                 let _ = write!(out, "{n}");
             }
             Self::Float(s) => {
-                if s.parse::<f64>().is_ok_and(|f| f.is_finite()) {
+                if is_valid_json_number(s) && s.parse::<f64>().is_ok_and(|f| f.is_finite()) {
                     out.push_str(s);
+                } else if let Ok(f) = s.parse::<f64>() {
+                    if f.is_finite() {
+                        let formatted = format!("{f}");
+                        if formatted.contains('.')
+                            || formatted.contains('e')
+                            || formatted.contains('E')
+                        {
+                            out.push_str(&formatted);
+                        } else {
+                            let _ = write!(out, "{formatted}.0");
+                        }
+                    } else {
+                        write_json_string(s, out);
+                    }
                 } else {
                     write_json_string(s, out);
                 }
@@ -135,10 +146,7 @@ pub struct ParsedFrontmatter {
 
 impl ParsedFrontmatter {
     pub fn get(&self, key: &str) -> Option<&YamlValue> {
-        self.entries
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
+        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
     pub fn id(&self) -> Option<String> {
@@ -449,7 +457,11 @@ impl EventReceiver for YamlTreeBuilder {
                 self.attach_value(val);
             }
             Event::Alias(anchor) => {
-                let val = self.anchors.get(&anchor).cloned().unwrap_or(YamlValue::Null);
+                let val = self
+                    .anchors
+                    .get(&anchor)
+                    .cloned()
+                    .unwrap_or(YamlValue::Null);
                 let cost = count_yaml_nodes(&val);
                 if self.bump_nodes(cost) {
                     self.attach_value(val);
@@ -601,7 +613,24 @@ fn needs_yaml_quoting(s: &str) -> bool {
     if let Some(first) = s.chars().next() {
         if matches!(
             first,
-            '-' | '?' | ':' | '[' | ']' | '{' | '}' | '#' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`' | ','
+            '-' | '?'
+                | ':'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '#'
+                | '&'
+                | '*'
+                | '!'
+                | '|'
+                | '>'
+                | '\''
+                | '"'
+                | '%'
+                | '@'
+                | '`'
+                | ','
         ) {
             return true;
         }
@@ -663,6 +692,12 @@ fn append_yaml_seq_item(val: &YamlValue, indent: usize, out: &mut Vec<String>) {
             } else {
                 let (first_k, first_v) = &entries[0];
                 match first_v {
+                    YamlValue::Seq(sub) if sub.is_empty() => {
+                        out.push(format!("{pad}- {}: []", encode_yaml_key(first_k)));
+                    }
+                    YamlValue::Map(sub) if sub.is_empty() => {
+                        out.push(format!("{pad}- {}: {{}}", encode_yaml_key(first_k)));
+                    }
                     YamlValue::Seq(_) | YamlValue::Map(_) => {
                         out.push(format!("{pad}- {}:", encode_yaml_key(first_k)));
                         append_nested_value(first_v, indent + 4, out);
@@ -971,6 +1006,7 @@ impl QuoteScanState {
 
     fn advance(&mut self, text: &str) {
         let mut chars = text.chars().peekable();
+        let mut prev: Option<char> = None;
         while let Some(ch) = chars.next() {
             if self.in_double {
                 if ch == '\\' {
@@ -987,13 +1023,16 @@ impl QuoteScanState {
                     }
                 }
             } else {
+                let can_open_quote =
+                    prev.is_none() || matches!(prev, Some(' ' | '\t' | '[' | '{' | ',' | ':'));
                 match ch {
-                    '#' => break,
-                    '"' => self.in_double = true,
-                    '\'' => self.in_single = true,
+                    '#' if prev.is_none() || matches!(prev, Some(' ' | '\t')) => break,
+                    '"' if can_open_quote => self.in_double = true,
+                    '\'' if can_open_quote => self.in_single = true,
                     _ => {}
                 }
             }
+            prev = Some(ch);
         }
     }
 }
@@ -1006,22 +1045,16 @@ fn find_key_span(lines: &[String], target_key: &str) -> Option<(usize, usize)> {
     while idx < lines.len() {
         let line = &lines[idx];
         if !quote_state.is_open() {
-            if let Some(key) = parse_top_level_key(line) {
+            if let Some((key, rest)) = parse_top_level_key(line) {
                 if key == target_key {
                     start = Some(idx);
-                    if let Some((_, rest)) = line.split_once(':') {
-                        quote_state.advance(rest);
-                    }
+                    quote_state.advance(rest);
                     idx += 1;
                     break;
                 }
-            }
-            if !line.trim_start().starts_with('#') {
-                if let Some((_, rest)) = line.split_once(':') {
-                    quote_state.advance(rest);
-                } else {
-                    quote_state.advance(line);
-                }
+                quote_state.advance(rest);
+            } else {
+                quote_state.advance(line);
             }
         } else {
             quote_state.advance(line);
@@ -1033,21 +1066,12 @@ fn find_key_span(lines: &[String], target_key: &str) -> Option<(usize, usize)> {
     let mut end_idx = lines.len();
     while idx < lines.len() {
         let line = &lines[idx];
-        if !quote_state.is_open() && (parse_top_level_key(line).is_some() || line.starts_with('#')) {
+        if !quote_state.is_open() && (parse_top_level_key(line).is_some() || line.starts_with('#'))
+        {
             end_idx = idx;
             break;
         }
-        if !quote_state.is_open() {
-            if !line.trim_start().starts_with('#') {
-                if let Some((_, rest)) = line.split_once(':') {
-                    quote_state.advance(rest);
-                } else {
-                    quote_state.advance(line);
-                }
-            }
-        } else {
-            quote_state.advance(line);
-        }
+        quote_state.advance(line);
         idx += 1;
     }
     // Preserve trailing blank lines that separate sections inside frontmatter.
@@ -1057,21 +1081,86 @@ fn find_key_span(lines: &[String], target_key: &str) -> Option<(usize, usize)> {
     Some((start_idx, end_idx))
 }
 
-fn parse_top_level_key(line: &str) -> Option<&str> {
-    if line.starts_with(' ') || line.starts_with('\t') || line.starts_with('#') || line.trim().is_empty() {
+fn parse_top_level_key(line: &str) -> Option<(String, &str)> {
+    if line.starts_with(' ')
+        || line.starts_with('\t')
+        || line.starts_with('#')
+        || line == "-"
+        || line.starts_with("- ")
+        || line.starts_with("-\t")
+        || line.trim().is_empty()
+    {
         return None;
     }
-    let (raw_key, _) = line.split_once(':')?;
+    let bytes = line.as_bytes();
+    if bytes[0] == b'"' {
+        let mut i = 1;
+        let mut unescaped = String::new();
+        let mut closed = false;
+        let slice = &line[1..];
+        let mut chars = slice.char_indices();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\\' {
+                if let Some((n_idx, n_ch)) = chars.next() {
+                    let actual = match n_ch {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        other => other,
+                    };
+                    unescaped.push(actual);
+                    i = 1 + n_idx + n_ch.len_utf8();
+                } else {
+                    return None;
+                }
+            } else if ch == '"' {
+                i = 1 + idx + 1;
+                closed = true;
+                break;
+            } else {
+                unescaped.push(ch);
+            }
+        }
+        if !closed {
+            return None;
+        }
+        let after = line[i..].trim_start();
+        let rest = after.strip_prefix(':')?;
+        return Some((unescaped, rest));
+    }
+    if bytes[0] == b'\'' {
+        let mut i = 1;
+        let mut unescaped = String::new();
+        let mut closed = false;
+        let mut chars = line[1..].char_indices().peekable();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\'' {
+                if chars.peek().is_some_and(|&(_, next_ch)| next_ch == '\'') {
+                    let (n_idx, _) = chars.next()?;
+                    unescaped.push('\'');
+                    i = 1 + n_idx + 1;
+                } else {
+                    i = 1 + idx + 1;
+                    closed = true;
+                    break;
+                }
+            } else {
+                unescaped.push(ch);
+            }
+        }
+        if !closed {
+            return None;
+        }
+        let after = line[i..].trim_start();
+        let rest = after.strip_prefix(':')?;
+        return Some((unescaped, rest));
+    }
+    let (raw_key, rest) = line.split_once(':')?;
     let trimmed = raw_key.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(trimmed);
-    Some(unquoted)
+    Some((trimmed.to_string(), rest))
 }
 
 fn looks_like_iso_date(s: &str) -> bool {
@@ -1085,6 +1174,54 @@ fn looks_like_iso_date(s: &str) -> bool {
         && b[7] == b'-'
         && b[8..10].iter().all(u8::is_ascii_digit)
         && (b.len() == 10 || b[10] == b'T' || b[10] == b' ')
+}
+
+fn is_valid_json_number(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    if bytes[i] == b'-' {
+        i += 1;
+        if i == bytes.len() {
+            return false;
+        }
+    }
+    if bytes[i] == b'0' {
+        i += 1;
+        if i < bytes.len() && bytes[i].is_ascii_digit() {
+            return false;
+        }
+    } else if bytes[i].is_ascii_digit() {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    } else {
+        return false;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        if i == bytes.len() || !bytes[i].is_ascii_digit() {
+            return false;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        if i == bytes.len() || !bytes[i].is_ascii_digit() {
+            return false;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    i == bytes.len()
 }
 
 fn write_json_string(s: &str, out: &mut String) {

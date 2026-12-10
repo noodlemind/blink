@@ -2,6 +2,7 @@
 # Install a Blink release binary from github.com/noodlemind/blink.
 # Override the destination with BLINK_INSTALL_DIR (default: ~/.local/bin).
 # Pin a release with BLINK_VERSION (default: latest), for example v0.8.0.
+# Set BLINK_SKIP_CHECKSUM=1 only if you explicitly wish to bypass SHA-256 verification.
 set -eu
 
 repo="noodlemind/blink"
@@ -27,28 +28,81 @@ case "$os-$machine" in
 esac
 
 if [ "$version" = "latest" ]; then
-  url="https://github.com/${repo}/releases/latest/download/${asset}"
+  base_url="https://github.com/${repo}/releases/latest/download"
 else
-  url="https://github.com/${repo}/releases/download/${version}/${asset}"
+  base_url="https://github.com/${repo}/releases/download/${version}"
 fi
+url="${base_url}/${asset}"
+sums_url="${base_url}/SHA256SUMS.txt"
+
+download() {
+  out_file="$1"
+  target_url="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --retry 3 -o "$out_file" "$target_url"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -O "$out_file" "$target_url"
+  else
+    echo "blink: curl or wget is required" >&2
+    exit 1
+  fi
+}
+
+compute_sha256() {
+  file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{print tolower($1)}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$file" | awk '{print tolower($NF)}'
+  else
+    return 1
+  fi
+}
 
 mkdir -p "$dest_dir"
 dest="$dest_dir/blink"
 tmp=$(mktemp "${dest}.XXXXXX")
+sums_tmp=$(mktemp "${dest}.sums.XXXXXX")
 cleanup() {
-  rm -f "$tmp"
+  rm -f "$tmp" "$sums_tmp"
 }
 trap cleanup EXIT
 
-if command -v curl >/dev/null 2>&1; then
-  curl -fL --retry 3 -o "$tmp" "$url"
-elif command -v wget >/dev/null 2>&1; then
-  wget -O "$tmp" "$url"
-else
-  echo "blink: curl or wget is required" >&2
-  exit 1
+download "$tmp" "$url"
+
+if [ "${BLINK_SKIP_CHECKSUM:-0}" != "1" ]; then
+  if ! download "$sums_tmp" "$sums_url"; then
+    echo "blink: failed to download SHA256SUMS.txt from $sums_url (set BLINK_SKIP_CHECKSUM=1 to bypass)" >&2
+    exit 1
+  fi
+  expected=$(awk -v asset="$asset" '
+    {
+      name = $2
+      sub(/^[*]/, "", name)
+      sub(/^\.\//, "", name)
+      if (name == asset) {
+        print tolower($1)
+        exit
+      }
+    }
+  ' "$sums_tmp")
+  if [ -z "$expected" ]; then
+    echo "blink: SHA256SUMS.txt does not contain an entry for $asset" >&2
+    exit 1
+  fi
+  if ! actual=$(compute_sha256 "$tmp"); then
+    echo "blink: sha256sum, shasum, or openssl is required to verify download checksum" >&2
+    exit 1
+  fi
+  if [ "$actual" != "$expected" ]; then
+    echo "blink: SHA-256 checksum mismatch for $asset (expected $expected, got $actual)" >&2
+    exit 1
+  fi
 fi
 
+rm -f "$sums_tmp"
 chmod +x "$tmp"
 if command -v xattr >/dev/null 2>&1; then
   xattr -d com.apple.quarantine "$tmp" 2>/dev/null || true

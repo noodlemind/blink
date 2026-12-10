@@ -70,22 +70,7 @@ impl GraphSnapshot {
     }
 }
 
-pub fn edge_kind_matches(edge_kind: &str, filter_kinds: &[String]) -> bool {
-    if filter_kinds.is_empty() {
-        return true;
-    }
-    let ek = edge_kind.trim().to_ascii_lowercase();
-    filter_kinds.iter().any(|raw| {
-        let f = raw.trim().to_ascii_lowercase();
-        if f.is_empty() {
-            false
-        } else if let Some(prefix) = f.strip_suffix('*') {
-            ek.starts_with(prefix)
-        } else {
-            ek == f
-        }
-    })
-}
+pub use blink_core::domain::edge_kind_matches;
 
 pub fn resolve_node_key(snapshot: &GraphSnapshot, raw_target: &str) -> String {
     let trimmed = raw_target.trim();
@@ -99,8 +84,7 @@ pub fn resolve_node_key(snapshot: &GraphSnapshot, raw_target: &str) -> String {
     if !norm.is_empty() {
         for edge in &snapshot.edges {
             if edge.dst_path.is_none()
-                && (edge.dst.eq_ignore_ascii_case(trimmed)
-                    || normalize_node_key(&edge.dst) == norm)
+                && (edge.dst.eq_ignore_ascii_case(trimmed) || normalize_node_key(&edge.dst) == norm)
             {
                 return edge.dst.clone();
             }
@@ -263,7 +247,8 @@ pub fn build_graph(snapshot: &GraphSnapshot, opts: &GraphQueryOptions) -> DocGra
         sort_edges(&mut kept_edges);
 
         let mut node_set = BTreeSet::new();
-        if !seed_key.is_empty() && (snapshot.nodes.contains_key(&seed_key) || !kept_edges.is_empty())
+        if !seed_key.is_empty()
+            && (snapshot.nodes.contains_key(&seed_key) || !kept_edges.is_empty())
         {
             node_set.insert(seed_key);
         }
@@ -416,7 +401,11 @@ pub fn find_shortest_path(
                     .any(|e| e.src_path == k || e.dst_path.as_deref() == Some(k) || e.dst == k))
     };
 
-    if from_key.is_empty() || to_key.is_empty() || !endpoint_exists(&from_key) || !endpoint_exists(&to_key) {
+    if from_key.is_empty()
+        || to_key.is_empty()
+        || !endpoint_exists(&from_key)
+        || !endpoint_exists(&to_key)
+    {
         return DocPathResult {
             found: false,
             from: from_key,
@@ -575,7 +564,10 @@ pub fn render_mermaid(graph: &DocGraphResult) -> String {
 
     if !unresolved_ids.is_empty() {
         out.push_str("  classDef unresolved stroke-dasharray: 5 5\n");
-        out.push_str(&format!("  class {} unresolved\n", unresolved_ids.join(",")));
+        out.push_str(&format!(
+            "  class {} unresolved\n",
+            unresolved_ids.join(",")
+        ));
     }
 
     out
@@ -592,12 +584,20 @@ pub fn render_dot(graph: &DocGraphResult) -> String {
             if node.title.eq_ignore_ascii_case(rel) {
                 rel.clone()
             } else {
-                format!("{}\\n{}", sanitize_dot_label(&node.title), sanitize_dot_label(rel))
+                format!(
+                    "{}\\n{}",
+                    sanitize_dot_label(&node.title),
+                    sanitize_dot_label(rel)
+                )
             }
         } else {
             sanitize_dot_label(&node.title)
         };
-        let label = if node.rel_path.is_some() && !node.title.eq_ignore_ascii_case(node.rel_path.as_deref().unwrap_or("")) {
+        let label = if node.rel_path.is_some()
+            && !node
+                .title
+                .eq_ignore_ascii_case(node.rel_path.as_deref().unwrap_or(""))
+        {
             raw_label
         } else {
             sanitize_dot_label(&raw_label)
@@ -759,9 +759,8 @@ fn frontmatter_matches(fm: &Value, filters: &[(String, String)]) -> bool {
         if key.is_empty() {
             return true;
         }
-        obj.iter().any(|(ek, ev)| {
-            ek.eq_ignore_ascii_case(key) && json_value_matches_scalar(ev, val)
-        })
+        obj.iter()
+            .any(|(ek, ev)| ek.eq_ignore_ascii_case(key) && json_value_matches_scalar(ev, val))
     })
 }
 
@@ -770,7 +769,9 @@ fn json_value_matches_scalar(ev: &Value, expected: &str) -> bool {
         Value::String(s) => s == expected || s.eq_ignore_ascii_case(expected),
         Value::Bool(b) => b.to_string().eq_ignore_ascii_case(expected),
         Value::Number(n) => n.to_string() == expected,
-        Value::Array(arr) => arr.iter().any(|item| json_value_matches_scalar(item, expected)),
+        Value::Array(arr) => arr
+            .iter()
+            .any(|item| json_value_matches_scalar(item, expected)),
         _ => false,
     }
 }
@@ -882,15 +883,7 @@ fn dfs_elementary_cycles(
             on_path.insert(next);
             path.push(next);
             dfs_elementary_cycles(
-                start,
-                next,
-                adj,
-                scc_set,
-                on_path,
-                path,
-                nodes,
-                max_cycles,
-                out_set,
+                start, next, adj, scc_set, on_path, path, nodes, max_cycles, out_set,
             );
             path.pop();
             on_path.remove(&next);
@@ -937,7 +930,9 @@ fn tarjan_sccs(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
                 strongconnect(w, st);
                 st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
             } else if st.on_stack[w] {
-                st.lowlink[v] = st.lowlink[v].min(st.indices[w].unwrap());
+                if let Some(w_idx) = st.indices[w] {
+                    st.lowlink[v] = st.lowlink[v].min(w_idx);
+                }
             }
         }
 
@@ -1073,7 +1068,10 @@ mod tests {
             },
         );
         assert_eq!(res.orphans.as_ref().unwrap().len(), 1);
-        assert_eq!(res.orphans.as_ref().unwrap()[0].rel_path.as_deref(), Some("notes/orphan.md"));
+        assert_eq!(
+            res.orphans.as_ref().unwrap()[0].rel_path.as_deref(),
+            Some("notes/orphan.md")
+        );
 
         // Default dangling ignores pure #tag edge (`rust`) and reports unresolved wikilink
         let dangling = res.dangling.as_ref().unwrap();
@@ -1081,7 +1079,10 @@ mod tests {
         assert_eq!(dangling[0].dst, "missing <tag>|pipe");
 
         let cycles = res.cycles.as_ref().unwrap();
-        assert_eq!(cycles, &vec![vec!["notes/a.md", "notes/b.md", "notes/c.md"]]);
+        assert_eq!(
+            cycles,
+            &vec![vec!["notes/a.md", "notes/b.md", "notes/c.md"]]
+        );
 
         let mmd = render_mermaid(&res);
         assert!(mmd.contains("flowchart LR"));

@@ -1,0 +1,11 @@
+{
+  "command": "blink",
+  "content_trust": "untrusted",
+  "error": {
+    "code": "E_USAGE",
+    "message": "unknown flag: --bogus-flag"
+  },
+  "notebook": "active",
+  "ok": false,
+  "schema_version": 1
+}

@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, clippy::unwrap_used)]
+
 use blink::engine::{Blink, CheckboxListOptions, RecallOptions};
 
 fn temp_engine() -> (Blink, tempfile::TempDir) {
@@ -525,12 +527,11 @@ fn multi_notebook_isolation_and_structured_doc_roundtrip() {
     reg.insert("team/core".to_string(), external_nb.path().to_path_buf());
     save_registry(&home.path().join("notebooks.json"), &reg).unwrap();
 
-    let repo_a = Blink::with_home_and_notebook(home.path().to_path_buf(), Some("project/repo-a"))
-        .unwrap();
-    let repo_b = Blink::with_home_and_notebook(home.path().to_path_buf(), Some("project/repo-b"))
-        .unwrap();
-    let team =
-        Blink::with_home_and_notebook(home.path().to_path_buf(), Some("team/core")).unwrap();
+    let repo_a =
+        Blink::with_home_and_notebook(home.path().to_path_buf(), Some("project/repo-a")).unwrap();
+    let repo_b =
+        Blink::with_home_and_notebook(home.path().to_path_buf(), Some("project/repo-b")).unwrap();
+    let team = Blink::with_home_and_notebook(home.path().to_path_buf(), Some("team/core")).unwrap();
 
     assert_ne!(repo_a.paths().cache_dir(), repo_b.paths().cache_dir());
     assert_eq!(team.paths().active_notebook, external_nb.path());
@@ -576,7 +577,10 @@ fn multi_notebook_isolation_and_structured_doc_roundtrip() {
     let doc = repo_a.get_doc("cache/redis", true).unwrap();
     assert_eq!(doc.rel_path, "learnings/cache/redis.md");
     assert_eq!(doc.frontmatter["status"], "active");
-    assert_eq!(doc.frontmatter["tags"], serde_json::json!(["cache", "resilience"]));
+    assert_eq!(
+        doc.frontmatter["tags"],
+        serde_json::json!(["cache", "resilience"])
+    );
 
     let queried = repo_a
         .query_docs(
@@ -593,6 +597,10 @@ fn multi_notebook_isolation_and_structured_doc_roundtrip() {
     assert_eq!(queried[0].stable_id.as_deref(), Some("cache/redis"));
 
     let notebooks = repo_a.list_notebooks().unwrap();
-    assert!(notebooks.iter().any(|n| n.name == "project/repo-a" && n.active));
-    assert!(notebooks.iter().any(|n| n.name == "team/core" && n.registered));
+    assert!(notebooks
+        .iter()
+        .any(|n| n.name == "project/repo-a" && n.active));
+    assert!(notebooks
+        .iter()
+        .any(|n| n.name == "team/core" && n.registered));
 }

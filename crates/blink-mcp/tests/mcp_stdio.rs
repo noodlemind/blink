@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -104,7 +106,10 @@ fn mcp_stdio_initialize_tools_and_untrusted_doc_roundtrip() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(search_payload["data"]["results"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        search_payload["data"]["results"].as_array().unwrap().len(),
+        1
+    );
 
     let trail_show_payload: Value = serde_json::from_str(
         responses[7]["result"]["content"][0]["text"]
@@ -112,7 +117,13 @@ fn mcp_stdio_initialize_tools_and_untrusted_doc_roundtrip() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(trail_show_payload["data"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        trail_show_payload["data"]["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     let links_payload: Value = serde_json::from_str(
         responses[8]["result"]["content"][0]["text"]
@@ -120,7 +131,10 @@ fn mcp_stdio_initialize_tools_and_untrusted_doc_roundtrip() {
             .unwrap(),
     )
     .unwrap();
-    assert!(!links_payload["data"]["edges"].as_array().unwrap().is_empty());
+    assert!(!links_payload["data"]["edges"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 
     let nbs_payload: Value = serde_json::from_str(
         responses[9]["result"]["content"][0]["text"]
@@ -170,4 +184,36 @@ fn mcp_stdio_initialize_tools_and_untrusted_doc_roundtrip() {
         assert_eq!(err_payload["error"]["code"], "E_INVALID_INPUT");
         assert_eq!(err_payload["content_trust"], "untrusted");
     }
+}
+
+#[test]
+fn mcp_rejects_filesystem_notebook_from_env_when_omitted_in_args() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_blink-mcp");
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"blink_doc_list\",\"arguments\":{}}}\n";
+
+    let mut child = Command::new(bin)
+        .env("BLINK_HOME", home.path())
+        .env("BLINK_NOTEBOOK", outside.path())
+        .env_remove("BLINK_MCP_ALLOW_PATH_NOTEBOOK")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(req.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let resp: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(resp["result"]["isError"], true);
+    let err_payload: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(err_payload["error"]["code"], "E_INVALID_INPUT");
 }

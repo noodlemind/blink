@@ -1,13 +1,16 @@
-const fs = require('node:fs');
-const path = require('node:path');
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 const PACKAGE_ROOT = path.join(__dirname, '..');
 
-function isNodeModulesInstall(packageRoot) {
+export function isNodeModulesInstall(packageRoot) {
   return packageRoot.split(path.sep).includes('node_modules');
 }
 
-function shimCandidates({ env = {}, scriptDir = __dirname, execPath } = {}) {
+export function shimCandidates({ env = {}, scriptDir = __dirname, execPath } = {}) {
   const candidates = [];
   if (env.npm_config_prefix) {
     candidates.push(path.join(env.npm_config_prefix, 'bin', 'blink'));
@@ -23,7 +26,7 @@ function packageBin(packageRoot) {
   return path.resolve(packageRoot, 'bin', 'blink.js');
 }
 
-function nativeBinary(packageRoot, platform, arch) {
+export function nativeBinary(packageRoot, platform, arch) {
   return path.join(packageRoot, 'binaries', `${platform}-${arch}`, 'blink');
 }
 
@@ -31,7 +34,7 @@ function samePath(left, right) {
   return path.resolve(left) === path.resolve(right);
 }
 
-function pointsToPackageBin(fsImpl, shim, packageRoot) {
+export function pointsToPackageBin(fsImpl, shim, packageRoot) {
   const expected = packageBin(packageRoot);
   if (samePath(shim, expected)) return false;
   let stat;
@@ -70,7 +73,7 @@ function replaceShim(fsImpl, shim, binary) {
   }
 }
 
-function linkNativeBin(options = {}) {
+export function linkNativeBin(options = {}) {
   try {
     const fsImpl = options.fs || fs;
     const platform = options.platform || process.platform;
@@ -112,7 +115,7 @@ function linkNativeBin(options = {}) {
   }
 }
 
-function runPostinstall() {
+export function runPostinstall() {
   try {
     linkNativeBin();
   } catch {
@@ -120,15 +123,16 @@ function runPostinstall() {
   }
 }
 
-if (require.main === module) {
-  runPostinstall();
+function isMain() {
+  if (!process.argv[1]) return false;
+  const argvPath = path.resolve(process.argv[1]);
+  try {
+    return fs.realpathSync(argvPath) === fs.realpathSync(__filename);
+  } catch {
+    return argvPath === __filename;
+  }
 }
 
-module.exports = {
-  linkNativeBin,
-  runPostinstall,
-  isNodeModulesInstall,
-  shimCandidates,
-  pointsToPackageBin,
-  nativeBinary,
-};
+if (isMain()) {
+  runPostinstall();
+}

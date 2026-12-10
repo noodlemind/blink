@@ -5,9 +5,7 @@ use std::process;
 
 use blink::adapters::doc_graph::{render_dot, render_mermaid};
 use blink::adapters::trail::TrailEventInput;
-use blink::engine::{
-    Blink, GraphDirection, GraphFormat, GraphQueryOptions, SupersedeRequest,
-};
+use blink::engine::{Blink, GraphDirection, GraphFormat, GraphQueryOptions, SupersedeRequest};
 use blink_core::fs_safe::MAX_NOTE_BYTES;
 use blink_core::paths::resolve_blink_home;
 use blink_core::{CoreError, PropOp, YamlValue};
@@ -93,7 +91,14 @@ fn run() -> i32 {
         };
 
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
-        let response = handle_request(req_id, method, &params, &home, default_nb.as_deref(), &mut engines);
+        let response = handle_request(
+            req_id,
+            method,
+            &params,
+            &home,
+            default_nb.as_deref(),
+            &mut engines,
+        );
         if write_json_line(&mut writer, &response).is_err() {
             return 1;
         }
@@ -130,7 +135,10 @@ fn handle_request(
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return jsonrpc_error(id, -32602, "tools/call requires string `params.name`");
             };
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             match call_tool(name, &args, home, default_nb, engines) {
                 Ok(payload) => {
                     let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
@@ -169,6 +177,34 @@ fn handle_request(
     }
 }
 
+fn mcp_allow_path_notebooks() -> bool {
+    std::env::var("BLINK_MCP_ALLOW_PATH_NOTEBOOK")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+}
+
+fn validate_mcp_notebook_name(raw_nb: &str) -> Result<String, Value> {
+    if mcp_allow_path_notebooks() {
+        return Ok(raw_nb.to_string());
+    }
+    if blink::adapters::paths::looks_like_filesystem_path(raw_nb) {
+        return Err(tool_error(
+            "E_INVALID_INPUT",
+            raw_nb,
+            "filesystem notebook paths are disallowed over MCP unless BLINK_MCP_ALLOW_PATH_NOTEBOOK=1",
+        ));
+    }
+    let valid = blink_core::NotebookName::parse(raw_nb).map_err(|msg| {
+        tool_error(
+            "E_INVALID_INPUT",
+            raw_nb,
+            format!(
+                "filesystem notebook paths are disallowed over MCP unless BLINK_MCP_ALLOW_PATH_NOTEBOOK=1: {msg}"
+            ),
+        )
+    })?;
+    Ok(valid.into_string())
+}
+
 fn call_tool(
     name: &str,
     args: &Value,
@@ -178,11 +214,15 @@ fn call_tool(
 ) -> Result<Value, Value> {
     let nb_key = if let Some(raw_val) = args.get("notebook") {
         if raw_val.is_null() {
-            default_nb.unwrap_or("").to_string()
+            match default_nb {
+                Some(nb) => validate_mcp_notebook_name(nb)?,
+                None => String::new(),
+            }
         } else {
-            let raw_nb = raw_val.as_str().map(str::trim).ok_or_else(|| {
-                tool_error("E_INVALID_INPUT", "", "`notebook` must be a string")
-            })?;
+            let raw_nb = raw_val
+                .as_str()
+                .map(str::trim)
+                .ok_or_else(|| tool_error("E_INVALID_INPUT", "", "`notebook` must be a string"))?;
             if raw_nb.is_empty() {
                 return Err(tool_error(
                     "E_INVALID_INPUT",
@@ -190,30 +230,13 @@ fn call_tool(
                     "`notebook` cannot be empty",
                 ));
             }
-            let allow_paths = std::env::var("BLINK_MCP_ALLOW_PATH_NOTEBOOK")
-                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
-            if !allow_paths {
-                if blink::adapters::paths::looks_like_filesystem_path(raw_nb) {
-                    return Err(tool_error(
-                        "E_INVALID_INPUT",
-                        raw_nb,
-                        "filesystem notebook paths are disallowed over MCP unless BLINK_MCP_ALLOW_PATH_NOTEBOOK=1",
-                    ));
-                }
-                blink::adapters::config::validate_notebook_name(raw_nb).map_err(|msg| {
-                    tool_error(
-                        "E_INVALID_INPUT",
-                        raw_nb,
-                        format!(
-                            "filesystem notebook paths are disallowed over MCP unless BLINK_MCP_ALLOW_PATH_NOTEBOOK=1: {msg}"
-                        ),
-                    )
-                })?;
-            }
-            raw_nb.to_string()
+            validate_mcp_notebook_name(raw_nb)?
         }
     } else {
-        default_nb.unwrap_or("").to_string()
+        match default_nb {
+            Some(nb) => validate_mcp_notebook_name(nb)?,
+            None => String::new(),
+        }
     };
 
     if !engines.contains_key(&nb_key) {
@@ -225,9 +248,9 @@ fn call_tool(
         } else {
             Some(nb_key.as_str())
         };
-        let eng = Blink::with_home_and_notebook(home.to_path_buf(), nb_opt).map_err(|e| {
-            tool_error("E_INVALID_INPUT", &nb_key, e.to_string())
-        })?;
+        let eng = Blink::with_home_and_notebook(home.to_path_buf(), nb_opt)
+            .map_err(|e| tool_error("E_INVALID_INPUT", &nb_key, e.to_string()))?;
+        validate_mcp_notebook_name(&eng.paths().notebook_name)?;
         engines.insert(nb_key.clone(), eng);
     }
     let engine = engines.get(&nb_key).expect("inserted above");
@@ -271,7 +294,8 @@ fn call_tool(
             let doc = engine
                 .get_doc(target, backlinks)
                 .map_err(|e| boxed_err_payload(nb, e))?;
-            let data = serde_json::to_value(&doc).map_err(|e| tool_error("E_IO", nb, e.to_string()))?;
+            let data =
+                serde_json::to_value(&doc).map_err(|e| tool_error("E_IO", nb, e.to_string()))?;
             Ok(untrusted_ok(nb, data))
         }
         "blink_doc_amend" => {
@@ -323,9 +347,18 @@ fn call_tool(
                     new_path,
                     new_content,
                     update_old,
-                    op_id: args.get("op_id").and_then(Value::as_str).map(str::to_string),
-                    actor: args.get("actor").and_then(Value::as_str).map(str::to_string),
-                    reason: args.get("reason").and_then(Value::as_str).map(str::to_string),
+                    op_id: args
+                        .get("op_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    actor: args
+                        .get("actor")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    reason: args
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 })
                 .map_err(|e| core_err_payload(nb, &e))?;
             let data = serde_json::to_value(&receipt)
@@ -399,10 +432,7 @@ fn call_tool(
                 .get("dangling")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let cycles = args
-                .get("cycles")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let cycles = args.get("cycles").and_then(Value::as_bool).unwrap_or(false);
             let result = engine
                 .doc_graph(&GraphQueryOptions {
                     target,
@@ -417,8 +447,8 @@ fn call_tool(
                     limit,
                 })
                 .map_err(|e| boxed_err_payload(nb, e))?;
-            let mut data = serde_json::to_value(&result)
-                .map_err(|e| tool_error("E_IO", nb, e.to_string()))?;
+            let mut data =
+                serde_json::to_value(&result).map_err(|e| tool_error("E_IO", nb, e.to_string()))?;
             if let Some(obj) = data.as_object_mut() {
                 match format {
                     GraphFormat::Mermaid => {
@@ -448,8 +478,8 @@ fn call_tool(
             let res = engine
                 .doc_path(from, to, direction, &kinds, max_depth)
                 .map_err(|e| boxed_err_payload(nb, e))?;
-            let data = serde_json::to_value(&res)
-                .map_err(|e| tool_error("E_IO", nb, e.to_string()))?;
+            let data =
+                serde_json::to_value(&res).map_err(|e| tool_error("E_IO", nb, e.to_string()))?;
             Ok(untrusted_ok(nb, data))
         }
         "blink_doc_trail_append" => {
@@ -463,7 +493,10 @@ fn call_tool(
                 .append_trail(TrailEventInput {
                     target,
                     op,
-                    actor: args.get("actor").and_then(Value::as_str).map(str::to_string),
+                    actor: args
+                        .get("actor")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     prev_rev: args
                         .get("prev_rev")
                         .and_then(Value::as_str)
@@ -472,11 +505,15 @@ fn call_tool(
                         .get("new_rev")
                         .and_then(Value::as_str)
                         .map(str::to_string),
-                    op_id: args.get("op_id").and_then(Value::as_str).map(str::to_string),
+                    op_id: args
+                        .get("op_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     note: args.get("note").and_then(Value::as_str).map(str::to_string),
                 })
                 .map_err(|e| core_err_payload(nb, &e))?;
-            let data = serde_json::to_value(&ev).map_err(|e| tool_error("E_IO", nb, e.to_string()))?;
+            let data =
+                serde_json::to_value(&ev).map_err(|e| tool_error("E_IO", nb, e.to_string()))?;
             Ok(untrusted_ok(nb, data))
         }
         "blink_doc_trail_show" => {
@@ -498,7 +535,11 @@ fn call_tool(
                 "data": { "notebooks": notebooks }
             }))
         }
-        _ => Err(tool_error("E_NOT_FOUND", nb, format!("unknown tool `{name}`"))),
+        _ => Err(tool_error(
+            "E_NOT_FOUND",
+            nb,
+            format!("unknown tool `{name}`"),
+        )),
     }
 }
 
@@ -796,7 +837,16 @@ fn boxed_err_payload(nb: &str, err: Box<dyn std::error::Error>) -> Value {
     if let Some(core) = err.downcast_ref::<CoreError>() {
         return core_err_payload(nb, core);
     }
-    tool_error("E_IO", nb, err.to_string())
+    let msg = err.to_string();
+    if msg.starts_with("invalid input:") {
+        tool_error("E_INVALID_INPUT", nb, msg)
+    } else if msg.starts_with("not found:") {
+        tool_error("E_NOT_FOUND", nb, msg)
+    } else if msg.starts_with("conflict:") {
+        tool_error("E_CONFLICT", nb, msg)
+    } else {
+        tool_error("E_IO", nb, msg)
+    }
 }
 
 fn req_str<'a>(args: &'a Value, key: &str, nb: &str) -> Result<&'a str, Value> {
@@ -912,9 +962,13 @@ fn parse_pos_u32(val: Option<&Value>, field: &str, nb: &str, default: u32) -> Re
     let Some(v) = val else {
         return Ok(default);
     };
-    let n = v
-        .as_u64()
-        .ok_or_else(|| tool_error("E_INVALID_INPUT", nb, format!("`{field}` must be an integer")))?;
+    let n = v.as_u64().ok_or_else(|| {
+        tool_error(
+            "E_INVALID_INPUT",
+            nb,
+            format!("`{field}` must be an integer"),
+        )
+    })?;
     if n == 0 {
         return Err(tool_error(
             "E_INVALID_INPUT",

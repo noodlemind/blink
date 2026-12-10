@@ -1,0 +1,408 @@
+{
+  "id": 2,
+  "jsonrpc": "2.0",
+  "result": {
+    "tools": [
+      {
+        "description": "Write or create a Markdown document atomically with CAS revision check.",
+        "inputSchema": {
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "create_only": {
+              "type": "boolean"
+            },
+            "expect_rev": {
+              "type": "string"
+            },
+            "notebook": {
+              "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "content"
+          ],
+          "type": "object"
+        },
+        "name": "blink_doc_put"
+      },
+      {
+        "description": "Read a Markdown document by path, frontmatter id, or #docid with rev and optional backlinks.",
+        "inputSchema": {
+          "properties": {
+            "backlinks": {
+              "type": "boolean"
+            },
+            "notebook": {
+              "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)",
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "type": "object"
+        },
+        "name": "blink_doc_get"
+      },
+      {
+        "description": "CAS-patch frontmatter properties and/or replace body of a non-sealed document.",
+        "inputSchema": {
+          "properties": {
+            "expect_rev": {
+              "type": "string"
+            },
+            "notebook": {
+              "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)",
+              "type": "string"
+            },
+            "prop_ops": {
+              "type": "array"
+            },
+            "replace_body": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "expect_rev"
+          ],
+          "type": "object"
+        },
+        "name": "blink_doc_amend"
+      },
+      {
+        "description": "WAL-backed supersede transition with idempotency op_id and sealed-doc support.",
+        "inputSchema": {
+          "properties": {
+            "actor": {
+              "type": "string"
+            },
+            "expect_rev": {
+              "type": "string"
+            },
+            "new_content": {
+              "type": "string"
+            },
+            "new_path": {
+              "type": "string"
+            },
+            "notebook": {
+              "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)",
+              "type": "string"
+            },
+            "op_id": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            },
+            "update_old": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "target",
+            "expect_rev",
+            "new_path",
+            "new_content"
+          ],
+          "type": "object"
+        },
+        "name": "blink_doc_supersede"
+      },
+      {
+        "description": "Retire a non-sealed document with CAS revision check and append a trail event.",
+        "inputSchema": {
+          "properties": {
+            "actor": {
+              "type": "string"
+            },
+            "expect_rev": {
+              "type": "string"
+            },
+            "notebook": {
+              "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "expect_rev"
+          ],
+          "type": "object"
+        },
+        "name": "blink_doc_retire"
+      },
+      {
+        "description": "List documents filtered by frontmatter properties and path prefix.",
+        "inputSchema": {
+          "properties": {
+            "limit": {
+              "type": "integer"
+            },
+            "notebook": {
+              "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)",
+              "type": "string"
+            },
+            "prefix": {
+              "type": "string"
+            },
+            "where": {
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "name": "blink_doc_list"
+      },
+      {
+        "description": "Full-text search documents combined with frontmatter filters and prefix.",
+        "inputSchema": {
+          "properties": {
+            "limit": {
+              "type": "integer"
+            },
+            "notebook": {
+              "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)",
+              "type": "string"
+            },
+            "prefix": {
+              "type": "string"
+            },
+            "query": {
+              "type": "string"
+            },
+            "where": {
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "name": "blink_doc_search"
+      },
+      {
+        "description": "Traverse body and frontmatter graph edges up to depth 5 with optional direction and edge kind filters.",
+        "inputSchema": {
+          "properties": {
+            "depth": {
+              "type": "integer"
+            },
+            "direction": {
+              "enum": [
+                "in",
+                "out",
+                "both"
+              ],
+              "type": "string"
+            },
+            "kinds": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "notebook": {
+              "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)",
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "type": "object"
+        },
+        "name": "blink_doc_links"
+      },
+      {
+        "description": "Query a hydrated subgraph (or full notebook graph), export Mermaid/DOT, or check orphans, dangling links, and cycles.",
+        "inputSchema": {
+          "properties": {
+            "cycles": {
+              "type": "boolean"
+            },
+            "dangling": {
+              "type": "boolean"
+            },
+            "depth": {
+              "type": "integer"
+            },
+            "direction": {
+              "enum": [
+                "in",
+                "out",
+                "both"
+              ],
+              "type": "string"
+            },
+            "format": {
+              "enum": [
+                "json",
+                "mermaid",
+                "dot"
+              ],
+              "type": "string"
+            },
+            "kinds": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "limit": {
+              "type": "integer"
+            },
+            "notebook": {
+              "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)",
+              "type": "string"
+            },
+            "orphans": {
+              "type": "boolean"
+            },
+            "prefix": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            },
+            "where": {
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "name": "blink_doc_graph"
+      },
+      {
+        "description": "Find shortest path between two documents or targets with optional direction and edge kind filters.",
+        "inputSchema": {
+          "properties": {
+            "direction": {
+              "enum": [
+                "in",
+                "out",
+                "both"
+              ],
+              "type": "string"
+            },
+            "from": {
+              "type": "string"
+            },
+            "kinds": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "max_depth": {
+              "type": "integer"
+            },
+            "notebook": {
+              "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)",
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "from",
+            "to"
+          ],
+          "type": "object"
+        },
+        "name": "blink_doc_path"
+      },
+      {
+        "description": "Append an immutable event file under trails/ without mutating the target document.",
+        "inputSchema": {
+          "properties": {
+            "actor": {
+              "type": "string"
+            },
+            "new_rev": {
+              "type": "string"
+            },
+            "note": {
+              "type": "string"
+            },
+            "notebook": {
+              "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)",
+              "type": "string"
+            },
+            "op": {
+              "type": "string"
+            },
+            "op_id": {
+              "type": "string"
+            },
+            "prev_rev": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "type": "object"
+        },
+        "name": "blink_doc_trail_append"
+      },
+      {
+        "description": "List chronological trail events for a target document or entire notebook.",
+        "inputSchema": {
+          "properties": {
+            "notebook": {
+              "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)",
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "blink_doc_trail_show"
+      },
+      {
+        "description": "List available and registered Blink notebooks.",
+        "inputSchema": {
+          "properties": {
+            "notebook": {
+              "description": "Named notebook (under BLINK_HOME/notebooks or notebooks.json; filesystem paths rejected unless opted in)",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "blink_doc_notebooks"
+      }
+    ]
+  }
+}
