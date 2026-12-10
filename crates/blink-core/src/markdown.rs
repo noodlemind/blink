@@ -570,14 +570,20 @@ pub fn read_line_count_and_len_with_sidecar(
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("refusing to read symlink or non-regular file: {}", filepath.display()),
+            format!(
+                "refusing to read symlink or non-regular file: {}",
+                filepath.display()
+            ),
         ));
     }
     let byte_len = meta.len();
     if byte_len > MAX_NOTE_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("file exceeds maximum size ({byte_len} bytes > {MAX_NOTE_BYTES}): {}", filepath.display()),
+            format!(
+                "file exceeds maximum size ({byte_len} bytes > {MAX_NOTE_BYTES}): {}",
+                filepath.display()
+            ),
         ));
     }
 
@@ -614,7 +620,10 @@ pub fn read_line_count_and_len_with_sidecar(
         if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("file changed during open (possible symlink race): {}", filepath.display()),
+                format!(
+                    "file changed during open (possible symlink race): {}",
+                    filepath.display()
+                ),
             ));
         }
     }
@@ -624,7 +633,11 @@ pub fn read_line_count_and_len_with_sidecar(
     if bytes.len() as u64 > MAX_NOTE_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("file exceeds maximum size ({} bytes > {MAX_NOTE_BYTES}): {}", bytes.len(), filepath.display()),
+            format!(
+                "file exceeds maximum size ({} bytes > {MAX_NOTE_BYTES}): {}",
+                bytes.len(),
+                filepath.display()
+            ),
         ));
     }
     let content = String::from_utf8(bytes).map_err(|err| {
@@ -639,6 +652,7 @@ pub fn read_line_count_and_len_with_sidecar(
 
 /// Persist the `(byte_len, line_count)` sidecar to an explicit `sidecar` path,
 /// creating parent directories if needed.
+#[allow(clippy::disallowed_methods)] // Fast-path cache sidecar (.offset) outside the Markdown notebook.
 pub fn write_line_count_and_len_to_sidecar(
     sidecar: &Path,
     byte_len: u64,

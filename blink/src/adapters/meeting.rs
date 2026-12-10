@@ -258,7 +258,10 @@ fn strip_trailing_time(tokens: &[&str]) -> (usize, Option<String>) {
             let total_used = start_used + 1 + end_used;
             if total_used < tokens.len() {
                 let prefix = optional_time_prefix(tokens, tokens.len() - total_used, true);
-                return (total_used + prefix, Some(format!("{start_time}-{end_time}")));
+                return (
+                    total_used + prefix,
+                    Some(format!("{start_time}-{end_time}")),
+                );
             }
             return (0, None);
         }
@@ -978,7 +981,9 @@ mod tests {
     #[test]
     fn strip_trailing_meet_and_time_ranges_work_cleanly() {
         assert_eq!(
-            strip_trailing_meet("Product Requirement Discussion tomorrow 10:00 \u{2013} 13:00 /meet"),
+            strip_trailing_meet(
+                "Product Requirement Discussion tomorrow 10:00 \u{2013} 13:00 /meet"
+            ),
             Some("Product Requirement Discussion tomorrow 10:00 \u{2013} 13:00".into())
         );
         assert_eq!(
@@ -1004,7 +1009,10 @@ mod tests {
         assert_eq!(en_dash.date, Some(tomorrow));
         assert_eq!(en_dash.time.as_deref(), Some("10:00-13:00"));
 
-        let hyphen = parse_meeting_spec("Product Requirement Discussion tomorrow 10:00 - 13:00", today);
+        let hyphen = parse_meeting_spec(
+            "Product Requirement Discussion tomorrow 10:00 - 13:00",
+            today,
+        );
         assert_eq!(hyphen.title, "Product Requirement Discussion");
         assert_eq!(hyphen.date, Some(tomorrow));
         assert_eq!(hyphen.time.as_deref(), Some("10:00-13:00"));
@@ -1029,23 +1037,19 @@ mod tests {
         assert_eq!(split_ampm.date, Some(tomorrow));
         assert_eq!(split_ampm.time.as_deref(), Some("10:00-13:30"));
 
-        let spaced_ampm_before_date = parse_meeting_spec("Review 10:00 am - 1:30 pm tomorrow", today);
+        let spaced_ampm_before_date =
+            parse_meeting_spec("Review 10:00 am - 1:30 pm tomorrow", today);
         assert_eq!(spaced_ampm_before_date.title, "Review");
         assert_eq!(spaced_ampm_before_date.date, Some(tomorrow));
-        assert_eq!(
-            spaced_ampm_before_date.time.as_deref(),
-            Some("10:00-13:30")
-        );
+        assert_eq!(spaced_ampm_before_date.time.as_deref(), Some("10:00-13:30"));
 
         let single_ampm = parse_meeting_spec("Sync tomorrow at 2:30 pm", today);
         assert_eq!(single_ampm.title, "Sync");
         assert_eq!(single_ampm.date, Some(tomorrow));
         assert_eq!(single_ampm.time.as_deref(), Some("14:30"));
 
-        let hdr = parse_meeting_header(
-            "- 📝 [[Product Requirement Discussion]] (10:00-13:00)",
-        )
-        .unwrap();
+        let hdr =
+            parse_meeting_header("- 📝 [[Product Requirement Discussion]] (10:00-13:00)").unwrap();
         assert_eq!(hdr.scheduled_time.as_deref(), Some("10:00-13:00"));
         assert!(hdr.has_end_time);
 

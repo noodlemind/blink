@@ -54,8 +54,8 @@ pub fn run(engine: &Blink, json: bool) -> Result<BenchReport, Box<dyn std::error
         recall_times.push(start.elapsed().as_secs_f64() * 1000.0);
     }
 
-    capture_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    recall_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    capture_times.sort_by(f64::total_cmp);
+    recall_times.sort_by(f64::total_cmp);
 
     let report = BenchReport {
         capture_p50_ms: percentile(&capture_times, 50),
@@ -96,7 +96,7 @@ fn measure_startup_ms() -> f64 {
         let _ = Command::new(&exe).arg("help").output();
         times.push(start.elapsed().as_secs_f64() * 1000.0);
     }
-    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    times.sort_by(f64::total_cmp);
     percentile(&times, 50)
 }
 

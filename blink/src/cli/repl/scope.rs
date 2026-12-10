@@ -17,8 +17,8 @@ use super::{render_todo_list, ReplState, ScopeKind};
 
 #[cfg(any(unix, windows))]
 use super::super::composer::{
-    ComposerCallbacks, ComposerState, ScopeEditTarget, ScopeItemId, ScopePanelState, ScopeRows,
-    ScopeTaskItem,
+    ComposerCallbacks, ComposerState, NotebookDashboardInfo, ScopeEditTarget, ScopeItemId,
+    ScopeNotebookItem, ScopePanelState, ScopeRows, ScopeTaskItem,
 };
 #[cfg(any(unix, windows))]
 use super::{
@@ -34,6 +34,7 @@ use crate::adapters::checkbox::{
 use crate::engine::{CheckboxItem, CheckboxMutationReceipt, NoteRef};
 #[cfg(any(unix, windows))]
 use blink_core::markdown::file_date;
+use blink_core::paths::resolve_blink_home_info;
 #[cfg(any(unix, windows))]
 use blink_core::{Mutation, ReadPort, ReadRequest};
 
@@ -87,7 +88,120 @@ pub(super) fn print_scope<W: Write>(
             Ok(())
         }
         ScopeKind::Links => unreachable!("line-oriented links use ReplCommand::Links"),
+        ScopeKind::Notebooks => {
+            let (dim, bold, cyan, reset) = if use_color {
+                ("\x1b[2m", "\x1b[1m", "\x1b[36m", "\x1b[0m")
+            } else {
+                ("", "", "", "")
+            };
+            let (resolved, source) = resolve_blink_home_info(None);
+            let source_label = if eng.paths().root == resolved {
+                source.as_str()
+            } else {
+                "override"
+            };
+            let doc_count = eng.doctor().map(|r| r.doc_count as usize).unwrap_or(0);
+            let cache_dir = eng.paths().cache_dir();
+            let filter = query.trim().to_lowercase();
+            let entries = eng.list_notebooks().unwrap_or_default();
+            writeln!(
+                writer,
+                "  {bold}home:{reset} {} {dim}({source_label}){reset}",
+                eng.paths().root.display()
+            )?;
+            writeln!(
+                writer,
+                "  {bold}active:{reset} {cyan}{}{reset}  {dim}({} notebooks \u{00b7} {doc_count} indexed \u{00b7} cache: {}){reset}",
+                eng.paths().notebook_name,
+                entries.len(),
+                cache_dir.display()
+            )?;
+            let mut matched = 0usize;
+            for entry in entries {
+                if !filter.is_empty()
+                    && !entry.name.to_lowercase().contains(&filter)
+                    && !entry
+                        .path
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&filter)
+                {
+                    continue;
+                }
+                matched += 1;
+                let marker = if entry.active { "*" } else { " " };
+                let reg = if entry.registered { " [reg]" } else { "" };
+                let md_count = count_markdown_files_in_dir(&entry.path);
+                writeln!(
+                    writer,
+                    "  {cyan}{marker}{reset} {}{dim}{reg}  \u{00b7} {md_count} md  \u{00b7} {}{reset}",
+                    entry.name,
+                    entry.path.display()
+                )?;
+            }
+            if matched == 0 {
+                writeln!(writer, "  {dim}no matching notebooks{reset}")?;
+            }
+            Ok(())
+        }
     }
+}
+
+fn count_markdown_files_in_dir(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                count += 1;
+            }
+        } else if path.is_dir() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if matches!(s.as_ref(), "notes" | "trails") {
+                count += count_markdown_files_in_dir(&path);
+            }
+        }
+    }
+    count
+}
+
+#[cfg(any(unix, windows))]
+fn load_notebook_dashboard(eng: &Blink) -> (NotebookDashboardInfo, Vec<ScopeNotebookItem>) {
+    let (resolved, source) = resolve_blink_home_info(None);
+    let home_source = if eng.paths().root == resolved {
+        source.as_str().to_string()
+    } else {
+        "override".to_string()
+    };
+    let entries = eng.list_notebooks().unwrap_or_default();
+    let total_notebooks = entries.len();
+    let items = entries
+        .into_iter()
+        .map(|entry| {
+            let md_count = count_markdown_files_in_dir(&entry.path);
+            ScopeNotebookItem::new(
+                entry.name,
+                entry.path,
+                entry.active,
+                entry.registered,
+                md_count,
+            )
+        })
+        .collect();
+    let indexed_docs = eng.doctor().map(|r| r.doc_count as usize).unwrap_or(0);
+    let info = NotebookDashboardInfo {
+        home_path: eng.paths().root.clone(),
+        home_source,
+        active_notebook: eng.paths().notebook_name.clone(),
+        cache_dir: eng.paths().cache_dir().to_path_buf(),
+        total_notebooks,
+        indexed_docs,
+    };
+    (info, items)
 }
 
 fn node_item(node: NodeSummary, query: &str) -> SearchPopupItem {
@@ -234,6 +348,7 @@ fn load_rows(
                 .collect(),
         ),
         ScopeKind::Notes => ScopeRows::Notes(initial_notes(eng)),
+        ScopeKind::Notebooks => ScopeRows::Notebooks(load_notebook_dashboard(eng).1),
     })
 }
 
@@ -249,10 +364,17 @@ pub(super) fn enter<F: FnOnce() -> Blink>(
         ScopeKind::Tasks => ScopeRows::Tasks(Vec::new()),
         ScopeKind::Links => ScopeRows::Links(Vec::new()),
         ScopeKind::Notes => ScopeRows::Notes(Vec::new()),
+        ScopeKind::Notebooks => ScopeRows::Notebooks(Vec::new()),
     };
     let mut scope = ScopePanelState::new(rows);
     if kind == ScopeKind::Tasks {
         scope.task_order = eng.load_task_order();
+    } else if kind == ScopeKind::Notebooks {
+        let (info, items) = load_notebook_dashboard(eng);
+        scope.dashboard_info = Some(info);
+        scope.rows = ScopeRows::Notebooks(items);
+        composer.enter_scope(scope, query, cb);
+        return;
     }
     let notice = match load_rows(eng, kind, Some(&scope)) {
         Ok(rows) => {
@@ -297,11 +419,17 @@ pub(super) fn refresh<F: FnOnce() -> Blink>(
         return;
     };
     let eng = get_or_init(cb.engine, cb.init_opt);
-    match load_rows(eng, scope.kind(), Some(scope)) {
-        Ok(rows) => scope.rows = rows,
-        Err(err) => {
-            composer.notice = Some(err.to_string());
-            return;
+    if scope.kind() == ScopeKind::Notebooks {
+        let (info, items) = load_notebook_dashboard(eng);
+        scope.dashboard_info = Some(info);
+        scope.rows = ScopeRows::Notebooks(items);
+    } else {
+        match load_rows(eng, scope.kind(), Some(scope)) {
+            Ok(rows) => scope.rows = rows,
+            Err(err) => {
+                composer.notice = Some(err.to_string());
+                return;
+            }
         }
     }
     refilter(composer, cb, selected);

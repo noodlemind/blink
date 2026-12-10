@@ -1,0 +1,45 @@
+{
+  "command": "doc.graph",
+  "content_trust": "untrusted",
+  "data": {
+    "cycles": [],
+    "dangling": [],
+    "edges": [
+      {
+        "dst": "spec one",
+        "dst_path": "specs/s1.md",
+        "kind": "wikilink",
+        "src_line": 8,
+        "src_path": "plans/p1.md"
+      }
+    ],
+    "nodes": [
+      {
+        "id": "plans/p1.md",
+        "in_degree": 0,
+        "kind": "plan",
+        "out_degree": 1,
+        "rel_path": "plans/p1.md",
+        "resolved": true,
+        "stable_id": "plan/1",
+        "status": "active",
+        "title": "Plan One"
+      },
+      {
+        "id": "specs/s1.md",
+        "in_degree": 1,
+        "kind": "spec",
+        "out_degree": 0,
+        "rel_path": "specs/s1.md",
+        "resolved": true,
+        "stable_id": "spec/1",
+        "status": "active",
+        "title": "Spec One"
+      }
+    ],
+    "orphans": []
+  },
+  "notebook": "active",
+  "ok": true,
+  "schema_version": 1
+}

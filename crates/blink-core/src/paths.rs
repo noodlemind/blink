@@ -210,12 +210,7 @@ fn platform_cache_root() -> Option<PathBuf> {
                 return Some(PathBuf::from(trimmed).join("blink").join("cache"));
             }
         }
-        dirs_home().map(|h| {
-            h.join("AppData")
-                .join("Local")
-                .join("blink")
-                .join("cache")
-        })
+        dirs_home().map(|h| h.join("AppData").join("Local").join("blink").join("cache"))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -254,8 +249,10 @@ fn temp_cache_root() -> PathBuf {
             Ok(meta) => {
                 if !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == uid {
                     if meta.mode() & 0o077 != 0 {
-                        let _ =
-                            std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700));
+                        let _ = std::fs::set_permissions(
+                            &candidate,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
                     }
                     return candidate;
                 }
@@ -266,8 +263,10 @@ fn temp_cache_root() -> PathBuf {
                     .create(&candidate)
                     .is_ok()
                 {
-                    let _ =
-                        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700));
+                    let _ = std::fs::set_permissions(
+                        &candidate,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
                     return candidate;
                 }
             }
@@ -683,7 +682,11 @@ mod tests {
             let base_cache = temp_cache_root();
             assert!(paths.cache_dir().starts_with(&base_cache));
             let mode = std::fs::metadata(&base_cache).unwrap().permissions().mode();
-            assert_eq!(mode & 0o077, 0, "temp cache root must not be group/world accessible");
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "temp cache root must not be group/world accessible"
+            );
         }
 
         match prev_blink_cache {

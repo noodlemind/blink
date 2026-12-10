@@ -9,9 +9,7 @@ use serde_json::{json, Value};
 
 use crate::adapters::doc_graph::{render_dot, render_mermaid};
 use crate::adapters::trail::TrailEventInput;
-use crate::engine::{
-    Blink, GraphDirection, GraphFormat, GraphQueryOptions, SupersedeRequest,
-};
+use crate::engine::{Blink, GraphDirection, GraphFormat, GraphQueryOptions, SupersedeRequest};
 
 use super::app::CliOptions;
 use super::io::is_stdin_tty;
@@ -110,11 +108,7 @@ impl CliError {
         }
     }
 
-    pub fn from_boxed(
-        command: &str,
-        notebook: &str,
-        err: Box<dyn std::error::Error>,
-    ) -> Self {
+    pub fn from_boxed(command: &str, notebook: &str, err: Box<dyn std::error::Error>) -> Self {
         if let Some(core) = err.downcast_ref::<CoreError>() {
             return Self::from_core(command, notebook, core);
         }
@@ -175,12 +169,7 @@ struct ErrEnvelope<'a> {
     data: Option<&'a Value>,
 }
 
-pub fn format_json_ok(
-    command: &str,
-    notebook: &str,
-    id: Option<&Value>,
-    data: Value,
-) -> String {
+pub fn format_json_ok(command: &str, notebook: &str, id: Option<&Value>, data: Value) -> String {
     serde_json::to_string(&OkEnvelope {
         schema_version: 1,
         ok: true,
@@ -214,11 +203,7 @@ pub fn emit_json_ok(command: &str, notebook: &str, id: Option<&Value>, data: Val
     println!("{}", format_json_ok(command, notebook, id, data));
 }
 
-pub fn run_doc_command(
-    engine: &Blink,
-    args: &[String],
-    opts: &CliOptions,
-) -> Result<(), CliError> {
+pub fn run_doc_command(engine: &Blink, args: &[String], opts: &CliOptions) -> Result<(), CliError> {
     let nb = engine.paths().notebook_name.as_str();
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(CliError::usage(
@@ -240,7 +225,11 @@ pub fn run_doc_command(
                 ));
             }
             let target_path = rest.first().ok_or_else(|| {
-                CliError::usage(cmd, nb, "usage: blink doc put <path> [--expect-rev <rev|none>]")
+                CliError::usage(
+                    cmd,
+                    nb,
+                    "usage: blink doc put <path> [--expect-rev <rev|none>]",
+                )
             })?;
             let (content, expect_rev, create_only) = if opts.stdin_json {
                 let raw = read_stdin_string(cmd, nb)?;
@@ -250,7 +239,13 @@ pub fn run_doc_command(
                 let content = v
                     .get("content")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| CliError::invalid_input(cmd, nb, "stdin JSON requires string field `content`"))?
+                    .ok_or_else(|| {
+                        CliError::invalid_input(
+                            cmd,
+                            nb,
+                            "stdin JSON requires string field `content`",
+                        )
+                    })?
                     .to_string();
                 let json_rev = v
                     .get("expect_rev")
@@ -317,12 +312,17 @@ pub fn run_doc_command(
                 ));
             }
             let target = rest.first().ok_or_else(|| {
-                CliError::usage(cmd, nb, "usage: blink doc get <path|id|#docid> [--backlinks]")
+                CliError::usage(
+                    cmd,
+                    nb,
+                    "usage: blink doc get <path|id|#docid> [--backlinks]",
+                )
             })?;
             let view = engine
                 .get_doc(target, opts.backlinks)
                 .map_err(|e| CliError::from_boxed(cmd, nb, e))?;
-            let data = serde_json::to_value(&view).map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
+            let data =
+                serde_json::to_value(&view).map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
             if opts.json {
                 emit_json_ok(cmd, nb, None, data);
             } else {
@@ -361,12 +361,8 @@ pub fn run_doc_command(
                     .get("expect_rev")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let rev = merge_required_rev(
-                    cmd,
-                    nb,
-                    opts.expect_rev.as_deref(),
-                    json_rev.as_deref(),
-                )?;
+                let rev =
+                    merge_required_rev(cmd, nb, opts.expect_rev.as_deref(), json_rev.as_deref())?;
                 let body = v
                     .get("replace_body")
                     .and_then(Value::as_str)
@@ -433,13 +429,14 @@ pub fn run_doc_command(
                     CliError::invalid_input(cmd, nb, format!("invalid stdin JSON: {e}"))
                 })?;
                 let json_rev = v.get("expect_rev").and_then(Value::as_str);
-                let expect_rev =
-                    merge_required_rev(cmd, nb, opts.expect_rev.as_deref(), json_rev)?;
+                let expect_rev = merge_required_rev(cmd, nb, opts.expect_rev.as_deref(), json_rev)?;
                 let new_path = opts
                     .to
                     .clone()
                     .or_else(|| v.get("new_path").and_then(Value::as_str).map(PathBuf::from))
-                    .ok_or_else(|| CliError::usage(cmd, nb, "missing --to <new_path> or `new_path`"))?;
+                    .ok_or_else(|| {
+                        CliError::usage(cmd, nb, "missing --to <new_path> or `new_path`")
+                    })?;
                 let new_content = v
                     .get("new_content")
                     .and_then(Value::as_str)
@@ -493,7 +490,8 @@ pub fn run_doc_command(
             let receipt = engine
                 .supersede_doc(req)
                 .map_err(|e| CliError::from_core(cmd, nb, &e))?;
-            let data = serde_json::to_value(&receipt).map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
+            let data =
+                serde_json::to_value(&receipt).map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
             if opts.json {
                 emit_json_ok(cmd, nb, None, data);
             } else if !opts.quiet {
@@ -514,7 +512,11 @@ pub fn run_doc_command(
                 ));
             }
             let target = rest.first().ok_or_else(|| {
-                CliError::usage(cmd, nb, "usage: blink doc retire <target> --expect-rev <rev>")
+                CliError::usage(
+                    cmd,
+                    nb,
+                    "usage: blink doc retire <target> --expect-rev <rev>",
+                )
             })?;
             let expect_rev = merge_required_rev(cmd, nb, opts.expect_rev.as_deref(), None)?;
             let receipt = engine
@@ -525,7 +527,8 @@ pub fn run_doc_command(
                     opts.actor.as_deref(),
                 )
                 .map_err(|e| CliError::from_core(cmd, nb, &e))?;
-            let data = serde_json::to_value(&receipt).map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
+            let data =
+                serde_json::to_value(&receipt).map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
             if opts.json {
                 emit_json_ok(cmd, nb, None, data);
             } else if !opts.quiet {
@@ -754,8 +757,8 @@ pub fn run_doc_command(
                 )
                 .map_err(|e| CliError::from_boxed(cmd, nb, e))?;
             if opts.json || opts.format == Some(GraphFormat::Json) {
-                let data = serde_json::to_value(&res)
-                    .map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
+                let data =
+                    serde_json::to_value(&res).map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
                 emit_json_ok(cmd, nb, None, data);
             } else if !res.found {
                 println!("no path found from `{}` to `{}`", res.from, res.to);
@@ -807,10 +810,7 @@ pub fn run_doc_command(
                                 .get("prev_rev")
                                 .and_then(Value::as_str)
                                 .map(str::to_string),
-                            new_rev: v
-                                .get("new_rev")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
+                            new_rev: v.get("new_rev").and_then(Value::as_str).map(str::to_string),
                             op_id: opts.op_id.clone().or_else(|| {
                                 v.get("op_id").and_then(Value::as_str).map(str::to_string)
                             }),
@@ -913,10 +913,7 @@ struct BatchLine {
     args: Value,
 }
 
-pub fn run_batch(
-    home: PathBuf,
-    default_notebook: Option<&str>,
-) -> Result<i32, CliError> {
+pub fn run_batch(home: PathBuf, default_notebook: Option<&str>) -> Result<i32, CliError> {
     if is_stdin_tty() {
         return Err(CliError::invalid_input(
             "batch",
@@ -948,7 +945,8 @@ pub fn run_batch(
                 continue;
             }
             Err(e) => {
-                let err = CliError::io("batch", default_notebook.unwrap_or("active"), e.to_string());
+                let err =
+                    CliError::io("batch", default_notebook.unwrap_or("active"), e.to_string());
                 println!("{}", format_json_err(&err, None));
                 worst_exit = pick_worse_exit(worst_exit, err.exit_code());
                 break;
@@ -1026,12 +1024,7 @@ pub fn run_batch(
             Ok((cmd, data)) => {
                 println!(
                     "{}",
-                    format_json_ok(
-                        &cmd,
-                        &engine.paths().notebook_name,
-                        req.id.as_ref(),
-                        data
-                    )
+                    format_json_ok(&cmd, &engine.paths().notebook_name, req.id.as_ref(), data)
                 );
             }
             Err(err) => {
@@ -1186,9 +1179,18 @@ fn exec_batch_op(engine: &Blink, op: &str, args: &Value) -> Result<(String, Valu
                     new_path: PathBuf::from(new_path),
                     new_content,
                     update_old,
-                    op_id: args.get("op_id").and_then(Value::as_str).map(str::to_string),
-                    actor: args.get("actor").and_then(Value::as_str).map(str::to_string),
-                    reason: args.get("reason").and_then(Value::as_str).map(str::to_string),
+                    op_id: args
+                        .get("op_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    actor: args
+                        .get("actor")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    reason: args
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 })
                 .map_err(|e| CliError::from_core(cmd, nb, &e))?;
             Ok((
@@ -1221,7 +1223,11 @@ fn exec_batch_op(engine: &Blink, op: &str, args: &Value) -> Result<(String, Valu
             ))
         }
         "list" | "search" => {
-            let cmd = if op == "list" { "doc.list" } else { "doc.search" };
+            let cmd = if op == "list" {
+                "doc.list"
+            } else {
+                "doc.search"
+            };
             let query = args.get("query").and_then(Value::as_str);
             let prefix = args.get("prefix").and_then(Value::as_str);
             let limit = match args.get("limit") {
@@ -1296,10 +1302,7 @@ fn exec_batch_op(engine: &Blink, op: &str, args: &Value) -> Result<(String, Valu
                 .get("dangling")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let cycles = args
-                .get("cycles")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let cycles = args.get("cycles").and_then(Value::as_bool).unwrap_or(false);
             let result = engine
                 .doc_graph(&GraphQueryOptions {
                     target,
@@ -1314,8 +1317,8 @@ fn exec_batch_op(engine: &Blink, op: &str, args: &Value) -> Result<(String, Valu
                     limit,
                 })
                 .map_err(|e| CliError::from_boxed(cmd, nb, e))?;
-            let mut data = serde_json::to_value(&result)
-                .map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
+            let mut data =
+                serde_json::to_value(&result).map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
             if let Some(obj) = data.as_object_mut() {
                 match format {
                     GraphFormat::Mermaid => {
@@ -1370,7 +1373,10 @@ fn exec_batch_op(engine: &Blink, op: &str, args: &Value) -> Result<(String, Valu
                         .and_then(Value::as_str)
                         .unwrap_or("note")
                         .to_string(),
-                    actor: args.get("actor").and_then(Value::as_str).map(str::to_string),
+                    actor: args
+                        .get("actor")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     prev_rev: args
                         .get("prev_rev")
                         .and_then(Value::as_str)
@@ -1379,7 +1385,10 @@ fn exec_batch_op(engine: &Blink, op: &str, args: &Value) -> Result<(String, Valu
                         .get("new_rev")
                         .and_then(Value::as_str)
                         .map(str::to_string),
-                    op_id: args.get("op_id").and_then(Value::as_str).map(str::to_string),
+                    op_id: args
+                        .get("op_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     note: args.get("note").and_then(Value::as_str).map(str::to_string),
                 })
                 .map_err(|e| CliError::from_core(cmd, nb, &e))?;
@@ -1557,7 +1566,11 @@ fn merge_required_rev(
         )),
         (Some(fv), _) => Ok(fv.to_string()),
         (None, Some(jv)) => Ok(jv.to_string()),
-        (None, None) => Err(CliError::usage(cmd, nb, "missing required --expect-rev <rev>")),
+        (None, None) => Err(CliError::usage(
+            cmd,
+            nb,
+            "missing required --expect-rev <rev>",
+        )),
     }
 }
 
@@ -1659,11 +1672,7 @@ fn parse_json_prop_ops(cmd: &str, nb: &str, val: &Value) -> Result<Vec<PropOp>, 
     Ok(ops)
 }
 
-fn extract_json_values_list(
-    cmd: &str,
-    nb: &str,
-    item: &Value,
-) -> Result<Vec<YamlValue>, CliError> {
+fn extract_json_values_list(cmd: &str, nb: &str, item: &Value) -> Result<Vec<YamlValue>, CliError> {
     if let Some(arr) = item.get("values").and_then(Value::as_array) {
         return Ok(arr.iter().map(json_to_yaml_value).collect());
     }
@@ -1815,7 +1824,11 @@ fn parse_direction_arg(args: &Value, cmd: &str, nb: &str) -> Result<GraphDirecti
     match args.get("direction").and_then(Value::as_str) {
         None => Ok(GraphDirection::Both),
         Some(raw) => GraphDirection::parse(raw).ok_or_else(|| {
-            CliError::invalid_input(cmd, nb, format!("invalid `direction` `{raw}` (expected in|out|both)"))
+            CliError::invalid_input(
+                cmd,
+                nb,
+                format!("invalid `direction` `{raw}` (expected in|out|both)"),
+            )
         }),
     }
 }

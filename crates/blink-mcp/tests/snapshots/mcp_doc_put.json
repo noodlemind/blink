@@ -1,0 +1,13 @@
+{
+  "id": 3,
+  "jsonrpc": "2.0",
+  "result": {
+    "content": [
+      {
+        "text": "{\"content_trust\":\"untrusted\",\"error\":{\"code\":\"E_INVALID_INPUT\",\"message\":\"missing string `path`\"},\"notebook\":\"active\",\"ok\":false}",
+        "type": "text"
+      }
+    ],
+    "isError": true
+  }
+}

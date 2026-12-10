@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, clippy::unwrap_used)]
+
 use std::fs;
 use std::time::Duration;
 
@@ -719,7 +721,8 @@ fn filtered_edge_traversal_and_graph_snapshot_work() {
     let (sub, idx, _guard) = setup();
     sub.mutate(&Mutation::PutFile {
         path: std::path::PathBuf::from("notes/plan.md"),
-        content: "---\nid: p/1\ntitle: \"Plan 1\"\nkind: plan\n---\n\nSee [[Target Doc]] #ops\n".into(),
+        content: "---\nid: p/1\ntitle: \"Plan 1\"\nkind: plan\n---\n\nSee [[Target Doc]] #ops\n"
+            .into(),
         expect_rev: None,
         create_only: true,
     })

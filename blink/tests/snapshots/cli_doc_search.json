@@ -1,0 +1,25 @@
+{
+  "command": "doc.search",
+  "content_trust": "untrusted",
+  "data": {
+    "results": [
+      {
+        "frontmatter": {
+          "id": "plan/1",
+          "kind": "plan",
+          "status": "active",
+          "title": "Plan One"
+        },
+        "path": "<HOME>/notebooks/active/plans/p1.md",
+        "rel_path": "plans/p1.md",
+        "rev": "<REV>",
+        "score": 0.0,
+        "stable_id": "plan/1",
+        "title": "Plan One"
+      }
+    ]
+  },
+  "notebook": "active",
+  "ok": true,
+  "schema_version": 1
+}

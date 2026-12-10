@@ -10,7 +10,9 @@ use blink_core::paths::{
 use crate::adapters::checkbox::{create_checkbox_ref, normalize_checkbox_capture};
 #[cfg(feature = "bench")]
 use crate::bench;
-use crate::engine::{Blink, CaptureOutcome, CompleteError, GraphDirection, GraphFormat, RecallOptions};
+use crate::engine::{
+    Blink, CaptureOutcome, CompleteError, GraphDirection, GraphFormat, RecallOptions,
+};
 
 use super::block::{capture_from_editor, capture_from_stdin};
 use super::doc::{format_json_err, run_batch, run_doc_command, CliError};
@@ -34,6 +36,7 @@ pub struct CliOptions {
     pub verbose: bool,
     pub no_index: bool,
     pub quiet: bool,
+    pub verify: bool,
     pub days: Option<u32>,
     pub home: Option<PathBuf>,
     pub notebook: Option<String>,
@@ -185,6 +188,23 @@ fn run_inner(args: Vec<String>) -> Result<i32, CliError> {
             run_doc_command(&engine, &sub_args, &opts)?;
             Ok(0)
         }
+        RouteAction::Doctor => {
+            let (resolved_home, _) = resolve_blink_home_info(opts.home.as_deref());
+            let engine = Blink::with_home_and_notebook(resolved_home, opts.notebook.as_deref())
+                .map_err(|e| CliError::from_boxed("doctor", nb_label, e.into()))?;
+            let report = if opts.verify {
+                engine.doctor_verify()
+            } else {
+                engine.doctor()
+            }
+            .map_err(|e| CliError::from_boxed("doctor", nb_label, e))?;
+            print_doctor(&report, opts.json);
+            if report.verification.as_ref().is_some_and(|v| !v.ok) {
+                Ok(1)
+            } else {
+                Ok(0)
+            }
+        }
         other => {
             let (resolved_home, _) = resolve_blink_home_info(opts.home.as_deref());
             let engine = Blink::with_home_and_notebook(resolved_home, opts.notebook.as_deref())
@@ -312,7 +332,7 @@ fn run_home_command(
     }
 }
 
-fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
+pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
     let mut opts = CliOptions::default();
 
     let mut filtered = Vec::new();
@@ -459,6 +479,7 @@ fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             "--verbose" | "-v" => opts.verbose = true,
             "--no-index" => opts.no_index = true,
             "-q" | "--quiet" => opts.quiet = true,
+            "--verify" => opts.verify = true,
             "--backlinks" => opts.backlinks = true,
             "--orphans" => opts.orphans = true,
             "--dangling" => opts.dangling = true,
@@ -928,7 +949,12 @@ fn dispatch(
             Ok(())
         }
         RouteAction::Doctor => {
-            print_doctor(&engine.doctor()?, opts.json);
+            let report = if opts.verify {
+                engine.doctor_verify()?
+            } else {
+                engine.doctor()?
+            };
+            print_doctor(&report, opts.json);
             Ok(())
         }
         RouteAction::Reindex => {

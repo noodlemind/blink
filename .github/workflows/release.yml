@@ -9,6 +9,11 @@ on:
         description: 'Existing release tag (e.g. v0.5.0) to publish to npm from GitHub Release assets'
         required: false
         type: string
+      dist_tag:
+        description: 'npm dist-tag to publish under (e.g. latest, next)'
+        required: false
+        default: 'latest'
+        type: string
 
 jobs:
   release-please:
@@ -105,6 +110,10 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        if: ${{ inputs.publish_tag == '' }}
+        shell: bash
+        run: (cd artifacts && sha256sum blink-* > SHA256SUMS.txt)
       - name: Attach binaries to the GitHub release
         if: ${{ inputs.publish_tag == '' }}
         env:
@@ -135,7 +144,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Pre-publish npm pack install & SDK smoke gate
+        run: node scripts/smoke-pack.js
       - name: Ensure npm supports trusted publishing
         run: npm install -g npm@latest
       - name: Publish @clype/blink to npm via OIDC trusted publishing
-        run: npm publish --access public
+        env:
+          DIST_TAG: ${{ inputs.dist_tag || 'latest' }}
+          IS_PUBLIC: ${{ github.event.repository.visibility == 'public' }}
+        run: |
+          FLAGS="--access public --tag $DIST_TAG"
+          if [ "$IS_PUBLIC" = "true" ]; then
+            FLAGS="$FLAGS --provenance"
+          fi
+          npm publish $FLAGS

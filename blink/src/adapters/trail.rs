@@ -3,7 +3,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use blink_core::frontmatter::{encode_yaml_scalar, parse_yaml_frontmatter, split_frontmatter_span, YamlValue};
+use blink_core::frontmatter::{
+    encode_yaml_scalar, parse_yaml_frontmatter, split_frontmatter_span, YamlValue,
+};
 use blink_core::fs_safe::{read_to_string_contained, write_file_atomic_contained};
 use blink_core::lock::FileLock;
 use blink_core::{CoreError, NotebookPaths};
@@ -47,7 +49,9 @@ pub struct TrailEvent {
 pub fn sanitize_trail_key(raw: &str) -> Result<String, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(CoreError::InvalidInput("trail target cannot be empty".into()));
+        return Err(CoreError::InvalidInput(
+            "trail target cannot be empty".into(),
+        ));
     }
     let mut slug: String = trimmed
         .chars()
@@ -96,13 +100,20 @@ pub fn append_event_with_lock(
     let target = input.target.trim().to_string();
     let op = input.op.trim().to_string();
     if target.is_empty() {
-        return Err(CoreError::InvalidInput("trail target cannot be empty".into()));
+        return Err(CoreError::InvalidInput(
+            "trail target cannot be empty".into(),
+        ));
     }
     if op.is_empty() {
         return Err(CoreError::InvalidInput("trail op cannot be empty".into()));
     }
 
-    if let Some(op_id) = input.op_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(op_id) = input
+        .op_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if let Some(existing) = find_event_by_op_id(paths, &target, op_id)? {
             return Ok(existing);
         }
@@ -127,25 +138,45 @@ pub fn append_event_with_lock(
         "at: {}\n",
         encode_yaml_scalar(&YamlValue::String(at.clone()))
     ));
-    if let Some(actor) = input.actor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(actor) = input
+        .actor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         fm.push_str(&format!(
             "actor: {}\n",
             encode_yaml_scalar(&YamlValue::String(actor.to_string()))
         ));
     }
-    if let Some(prev) = input.prev_rev.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(prev) = input
+        .prev_rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         fm.push_str(&format!(
             "prev_rev: {}\n",
             encode_yaml_scalar(&YamlValue::String(prev.to_string()))
         ));
     }
-    if let Some(new_r) = input.new_rev.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(new_r) = input
+        .new_rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         fm.push_str(&format!(
             "new_rev: {}\n",
             encode_yaml_scalar(&YamlValue::String(new_r.to_string()))
         ));
     }
-    if let Some(op_id) = input.op_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(op_id) = input
+        .op_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         fm.push_str(&format!(
             "op_id: {}\n",
             encode_yaml_scalar(&YamlValue::String(op_id.to_string()))
@@ -168,12 +199,7 @@ pub fn append_event_with_lock(
         let suffix = rand_hex_8(attempt);
         let rel = format!("trails/{key}/{unix_ms:013}-{suffix}.md");
         let rel_path_buf = PathBuf::from(&rel);
-        match write_file_atomic_contained(
-            &paths.notebook_dir,
-            &rel_path_buf,
-            fm.as_bytes(),
-            true,
-        ) {
+        match write_file_atomic_contained(&paths.notebook_dir, &rel_path_buf, fm.as_bytes(), true) {
             Ok(()) => {
                 let full = paths.validate_notebook_path(&rel_path_buf)?;
                 return Ok(TrailEvent {

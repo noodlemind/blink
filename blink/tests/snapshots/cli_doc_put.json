@@ -1,0 +1,15 @@
+{
+  "command": "doc.put",
+  "content_trust": "untrusted",
+  "data": {
+    "docid": "<DOCID>",
+    "path": "<HOME>/notebooks/active/plans/p1.md",
+    "prev_rev": null,
+    "rel_path": "plans/p1.md",
+    "rev": "<REV>",
+    "stable_id": "plan/1"
+  },
+  "notebook": "active",
+  "ok": true,
+  "schema_version": 1
+}

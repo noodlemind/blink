@@ -1,0 +1,24 @@
+{
+  "command": "doc.get",
+  "content_trust": "untrusted",
+  "data": {
+    "backlinks": [],
+    "body": "---\nid: plan/1\ntitle: Plan One\nkind: plan\nstatus: active\n---\n\nLinks [[Spec One]].\n",
+    "docid": null,
+    "frontmatter": {
+      "id": "plan/1",
+      "kind": "plan",
+      "status": "active",
+      "title": "Plan One"
+    },
+    "path": "<HOME>/notebooks/active/plans/p1.md",
+    "rel_path": "plans/p1.md",
+    "rev": "<REV>",
+    "stable_id": "plan/1",
+    "superseded_by": [],
+    "title": "Plan One"
+  },
+  "notebook": "active",
+  "ok": true,
+  "schema_version": 1
+}

@@ -4,11 +4,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use blink_core::markdown::{
-    extract_links, extract_title, file_date, leading_spaces, normalize_node_key, note_stem_title,
-    parse_blocks, parse_entries, parse_frontmatter, strip_bullet_prefix,
+    extract_links, extract_title, file_date, normalize_node_key, note_stem_title, parse_blocks,
+    parse_entries, parse_frontmatter, strip_bullet_prefix,
 };
 #[cfg(not(feature = "sqlite-index"))]
-use blink_core::markdown::{is_zettel_content, unwrap_node_target};
+use blink_core::markdown::{is_zettel_content, leading_spaces, unwrap_node_target};
 use blink_core::{CoreError, LinkKind, MutatePort, Mutation, ReadPort, ReadRequest};
 use chrono::NaiveDate;
 
@@ -1073,19 +1073,8 @@ fn find_whole_word_range(haystack: &str, needle: &str) -> Option<(usize, usize)>
     None
 }
 
-// Re-export helpers so dead-code warnings don't fire across feature splits.
-#[allow(dead_code)]
-fn _keep_imports_used() {
-    let _ = (
-        file_date,
-        leading_spaces,
-        parse_blocks,
-        parse_frontmatter,
-        note_stem_title,
-    );
-}
-
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use blink_core::paths::NotebookPaths;

@@ -1,16 +1,17 @@
 #!/usr/bin/env node
-const fs = require('node:fs');
-const path = require('node:path');
-const { PLATFORMS, ROOT } = require('./resolve-binary');
-const {
-  assertStaticWindowsRuntime,
-} = require('./check-windows-runtime');
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { PLATFORMS, ROOT } from './resolve-binary.js';
+import { assertStaticWindowsRuntime } from './check-windows-runtime.js';
+
+const __filename = fileURLToPath(import.meta.url);
 
 function binaryPath(root, platform) {
   return path.join(root, 'binaries', platform.dir, platform.exec);
 }
 
-function validateBinaries(root = ROOT) {
+export function validateBinaries(root = ROOT) {
   const missing = PLATFORMS.filter(
     (platform) => !fs.existsSync(binaryPath(root, platform)),
   );
@@ -32,7 +33,17 @@ function validateBinaries(root = ROOT) {
   assertStaticWindowsRuntime(binaryPath(root, windows));
 }
 
-if (require.main === module) {
+function isMain() {
+  if (!process.argv[1]) return false;
+  const argvPath = path.resolve(process.argv[1]);
+  try {
+    return fs.realpathSync(argvPath) === fs.realpathSync(__filename);
+  } catch {
+    return argvPath === __filename;
+  }
+}
+
+if (isMain()) {
   try {
     validateBinaries();
     console.log(
@@ -46,5 +57,3 @@ if (require.main === module) {
     process.exitCode = 1;
   }
 }
-
-module.exports = { validateBinaries };

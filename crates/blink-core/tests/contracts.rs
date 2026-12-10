@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, clippy::unwrap_used)]
+
 use std::fs;
 use std::path::PathBuf;
 

@@ -30,38 +30,9 @@ impl Default for UserConfig {
 }
 
 pub fn validate_notebook_name(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed == "~"
-        || trimmed.starts_with("~/")
-        || trimmed.starts_with('/')
-        || trimmed.ends_with('/')
-        || trimmed.contains('\\')
-        || trimmed.contains(':')
-        || trimmed.contains('\0')
-        || trimmed.chars().any(char::is_control)
-    {
-        return Err(format!("invalid notebook name: {raw:?}"));
-    }
-
-    let segments: Vec<&str> = trimmed.split('/').collect();
-    if segments.len() > 4 {
-        return Err(format!(
-            "notebook name exceeds max depth (4 segments): {raw:?}"
-        ));
-    }
-    for seg in &segments {
-        if seg.is_empty()
-            || *seg == "."
-            || *seg == ".."
-            || seg.starts_with('.')
-            || seg.starts_with('-')
-            || seg.ends_with([' ', '.'])
-        {
-            return Err(format!("unsafe notebook segment in {raw:?}"));
-        }
-    }
-    Ok(segments.join("/"))
+    blink_core::NotebookName::parse(raw)
+        .map(blink_core::NotebookName::into_string)
+        .map_err(|err| err.to_string())
 }
 
 pub fn sanitize_notebook_name(raw: &str) -> String {
@@ -142,10 +113,19 @@ pub fn save_config(config_path: &Path, config: &UserConfig) -> std::io::Result<(
     let mut sanitized = config.clone();
     sanitized.active_notebook = sanitize_notebook_name(&config.active_notebook);
     let json = serde_json::to_string_pretty(&sanitized)?;
-    fs::write(config_path, json)
+    let parent = config_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".blink-tmp-")
+        .tempfile_in(parent)?;
+    use std::io::Write as _;
+    tmp.write_all(json.as_bytes())?;
+    tmp.as_file_mut().sync_all()?;
+    tmp.persist(config_path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

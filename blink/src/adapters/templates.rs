@@ -94,7 +94,14 @@ pub fn create_template(dir: &Path, name: &str) -> io::Result<PathBuf> {
     if !path.exists() {
         let display_name = name.trim();
         let starter = format!("{display_name} ({{{{date}}}})\n  - {{{{cursor}}}}\n");
-        fs::write(&path, starter)?;
+        // Templates live outside the Markdown notebook directory.
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".blink-template-")
+            .tempfile_in(dir)?;
+        use std::io::Write as _;
+        tmp.write_all(starter.as_bytes())?;
+        tmp.as_file_mut().sync_all()?;
+        tmp.persist(&path).map_err(|e| e.error)?;
     }
     Ok(path)
 }

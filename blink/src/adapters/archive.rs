@@ -74,6 +74,7 @@ pub fn rotate_daily_files(paths: &AppPaths, days: u32) -> std::io::Result<u32> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

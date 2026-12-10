@@ -9,6 +9,7 @@
 //! All optional subsystems (SQLite FTS5 + backlink graph, checkboxes, fallback spool, sessions, CLI)
 //! live outside `blink-core` as adapters.
 
+pub mod domain;
 pub mod error;
 pub mod frontmatter;
 pub mod fs_safe;
@@ -17,8 +18,10 @@ pub mod markdown;
 pub mod paths;
 pub mod ports;
 pub mod substrate;
+pub mod trace;
 pub mod types;
 
+pub use domain::{edge_kind_matches, ContentRev, DocId, NotebookName, NotebookRelPath, StableId};
 pub use error::CoreError;
 pub use frontmatter::{ParsedFrontmatter, PropOp, YamlValue};
 pub use lock::FileLock;

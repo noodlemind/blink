@@ -52,7 +52,8 @@ pub fn open_file_conflict_safe(
     let edited = fs::read_to_string(tmp.path())?;
     if !status.success() {
         if edited != original_text {
-            let recovery_path = write_recovery_file(&engine.paths().recovery_dir(), edited.as_bytes())?;
+            let recovery_path =
+                write_recovery_file(&engine.paths().recovery_dir(), edited.as_bytes())?;
             return Err(format!(
                 "editor exited with error ({status}); saved your edits to {}",
                 recovery_path.display()
@@ -69,7 +70,8 @@ pub fn open_file_conflict_safe(
     match engine.put_file(file, &edited, Some(&before_rev), false) {
         Ok(_) => Ok(()),
         Err(CoreError::Conflict(_)) => {
-            let recovery_path = write_recovery_file(&engine.paths().recovery_dir(), edited.as_bytes())?;
+            let recovery_path =
+                write_recovery_file(&engine.paths().recovery_dir(), edited.as_bytes())?;
             Err(format!(
                 "conflict: {} changed while editing; saved recovery copy to {}",
                 file.display(),
@@ -78,7 +80,8 @@ pub fn open_file_conflict_safe(
             .into())
         }
         Err(err) => {
-            let recovery_path = write_recovery_file(&engine.paths().recovery_dir(), edited.as_bytes())?;
+            let recovery_path =
+                write_recovery_file(&engine.paths().recovery_dir(), edited.as_bytes())?;
             Err(format!(
                 "failed to save {}: {err}; saved recovery copy to {}",
                 file.display(),
@@ -94,10 +97,7 @@ fn write_recovery_file(recovery_dir: &Path, bytes: &[u8]) -> io::Result<PathBuf>
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "unsafe recovery directory: {}",
-                    recovery_dir.display()
-                ),
+                format!("unsafe recovery directory: {}", recovery_dir.display()),
             ));
         }
     } else {
@@ -249,8 +249,8 @@ fn ensure_blocking_editor(program: &str, args: &mut Vec<String>) -> Result<(), S
         )
     });
     match base.as_str() {
-        "code" | "code-insiders" | "cursor" | "windsurf" | "zed" | "atom" | "pulsar"
-        | "bbedit" | "gedit" | "gnome-text-editor" => {
+        "code" | "code-insiders" | "cursor" | "windsurf" | "zed" | "atom" | "pulsar" | "bbedit"
+        | "gedit" | "gnome-text-editor" => {
             if !args.iter().any(|a| a == "--wait" || a == "-w") {
                 args.insert(0, "--wait".into());
             }

@@ -1,0 +1,22 @@
+{
+  "archived_files": 0,
+  "doc_count": 2,
+  "fallback_pending": 0,
+  "flushed_queue": 0,
+  "home": "<HOME>",
+  "index_exists": true,
+  "index_path": "<CACHE>/notebooks/<NB_KEY>/index.sqlite",
+  "notebook": "<HOME>/notebooks/active",
+  "queue_pending": 0,
+  "recovery_pending": 0,
+  "suggest_flush": false,
+  "suggest_reindex": false,
+  "verification": {
+    "checked_files": 2,
+    "duplicate_ids": 0,
+    "index_mismatches": 0,
+    "issues": [],
+    "ok": true,
+    "pending_wal_entries": 0
+  }
+}

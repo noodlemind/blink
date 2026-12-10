@@ -3,8 +3,9 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use blink_core::paths::{expand_tilde, resolve_blink_home, NotebookPaths};
+use blink_core::NotebookName;
 
-use super::config::{load_config, load_registry, validate_notebook_name, UserConfig};
+use super::config::{load_config, load_registry, UserConfig};
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -64,18 +65,19 @@ impl AppPaths {
             let normalized = normalize_path_lexical(&abs);
             (selected, normalized)
         } else {
-            let valid = validate_notebook_name(&selected)
-                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+            let valid = NotebookName::parse(&selected)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+            let valid_str = valid.as_str().to_string();
             let registry = load_registry(&root.join("notebooks.json"))?;
-            if let Some(mapped) = registry.get(&valid) {
+            if let Some(mapped) = registry.get(&valid_str) {
                 let resolved = resolve_registry_target(&root, mapped)?;
-                (valid, resolved)
+                (valid_str, resolved)
             } else {
                 let mut nb_dir = root.join("notebooks");
-                for seg in valid.split('/') {
+                for seg in valid.segments() {
                     nb_dir.push(seg);
                 }
-                (valid, nb_dir)
+                (valid_str, nb_dir)
             }
         };
 

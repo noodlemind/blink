@@ -73,10 +73,16 @@ impl MarkdownSubstrate {
         Ok((content, lines))
     }
 
-    fn ensure_unique_stable_id(&self, stable_id: &str, self_rel_path: &str) -> Result<(), CoreError> {
+    fn ensure_unique_stable_id(
+        &self,
+        stable_id: &str,
+        self_rel_path: &str,
+    ) -> Result<(), CoreError> {
         let trimmed = stable_id.trim();
         if trimmed.is_empty() {
-            return Err(CoreError::InvalidInput("frontmatter id cannot be empty".into()));
+            return Err(CoreError::InvalidInput(
+                "frontmatter id cannot be empty".into(),
+            ));
         }
         let mut all_docs = Vec::new();
         collect_non_trail_markdown_files(&self.paths.notebook_dir, true, &mut all_docs)?;
@@ -116,6 +122,16 @@ impl MarkdownSubstrate {
         }
         let validated = self.paths.validate_notebook_path(path)?;
         let rel_path = self.paths.rel_path(&validated)?;
+        if !Path::new(&rel_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            || rel_path.split('/').any(|seg| seg.starts_with('.'))
+        {
+            return Err(CoreError::InvalidInput(format!(
+                "notebook documents must use a `.md` extension without dotfiles: {rel_path}"
+            )));
+        }
         let parsed_fm = parse_yaml_frontmatter_strict(content)?;
         let stable_id = parsed_fm.id();
 
@@ -238,7 +254,11 @@ impl MarkdownSubstrate {
                 } else if new_body.starts_with(['\n', '\r']) {
                     format!("{prefix}{new_body}")
                 } else {
-                    let nl = if prefix.contains("\r\n") { "\r\n" } else { "\n" };
+                    let nl = if prefix.contains("\r\n") {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    };
                     format!("{prefix}{nl}{new_body}")
                 }
             } else {
@@ -805,9 +825,7 @@ impl ReadPort for MarkdownSubstrate {
             for entry in fs::read_dir(dir)?.filter_map(|e| e.ok()) {
                 let name = entry.file_name();
                 let name_s = name.to_string_lossy();
-                if NotebookPaths::is_ignored_entry_name(&name_s)
-                    || is_reserved_subdir(&name_s)
-                {
+                if NotebookPaths::is_ignored_entry_name(&name_s) || is_reserved_subdir(&name_s) {
                     continue;
                 }
                 let p = entry.path();
@@ -1281,7 +1299,8 @@ impl MutatePort for MarkdownSubstrate {
                     } else {
                         fs::create_dir_all(&notes_dir)?;
                     }
-                    let (zettel_id, validated_note) = self.allocate_unique_note(&notes_dir, &base_id, &slug)?;
+                    let (zettel_id, validated_note) =
+                        self.allocate_unique_note(&notes_dir, &base_id, &slug)?;
 
                     let mut content = String::new();
                     content.push_str("---\n");
@@ -1722,6 +1741,7 @@ impl TextMatcher {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::NotebookPaths;

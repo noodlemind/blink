@@ -1,6 +1,6 @@
-const { spawnSync } = require('node:child_process');
+import { spawnSync } from 'node:child_process';
 
-function launchNative(binary, args, options = {}) {
+export function launchNative(binary, args, options = {}) {
   const spawn = options.spawnSync || spawnSync;
   const reportError = options.reportError || console.error;
   const result = spawn(binary, args, { stdio: 'inherit' });
@@ -22,5 +22,3 @@ function launchNative(binary, args, options = {}) {
 
   return result.status;
 }
-
-module.exports = { launchNative };
