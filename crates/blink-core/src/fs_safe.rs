@@ -429,6 +429,7 @@ fn reject_unsafe_path_component(part: &std::ffi::OsStr, target: &Path) -> Result
     if s.is_empty()
         || s == "."
         || s == ".."
+        || s.contains(':')
         || s.ends_with([' ', '.'])
         || s.chars().any(char::is_control)
     {

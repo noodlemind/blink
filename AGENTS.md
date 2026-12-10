@@ -10,7 +10,7 @@ Guidance for agents working in this repository.
 - **Test**: `cargo test --workspace` — workspace tests. `npm test` runs Node tests and then `cargo test --workspace`
 - **Single Rust test**: `cargo test --lib -p blink cli::route` or `cargo test --test integration capture_and_recall`
 - **Node tests**: `npm run test:node` (`test/resolve-binary.test.js`, `test/check-binaries.test.js`, `test/check-architecture.test.js`, `test/audit-docs-and-pkg.test.js`, `test/sdk.test.js`, `test/install-scripts.test.js`)
-- **Pack smoke gate**: `npm run check:pack` (`scripts/smoke-pack.js`) — verifies tarball contents and tests clean `--ignore-scripts` and postinstall npm installs + ESM `import('@clype/blink')`
+- **Pack smoke gate**: `npm run check:pack` (`scripts/smoke-pack.js`) — verifies tarball contents and tests clean `--ignore-scripts` and default npm installs + ESM `import('@clype/blink')`
 - **Lint & Format**: `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --all-features -- -D warnings` (workspace lints deny `unwrap_used` in production code and raw `std::fs::write` via `clippy.toml`; `deny.toml` audits licenses/sources)
 - **Bench gate**: `npm run check:bench` (after release build) or `BLINK_HOME=$(mktemp -d) cargo run --release -- bench`
 - **Run**: `./target/release/blink ++ "note text"` (`++` forces capture; a bare word searches)
@@ -26,8 +26,7 @@ crates/blink-index-sqlite/  # Derived SQLite FTS5 + graph index (disposable)
 crates/blink-mcp/           # Optional MCP stdio JSON-RPC 2.0 server (`blink ext mcp`; not in default-members)
 blink/                      # Adapters, Blink facade, CLI, REPL
 bin/blink                   # Dev shell launcher (packaged binary, then target/release, then target/debug)
-bin/blink.js                # npm bin shim; always works with --ignore-scripts and npx
-scripts/link-native.js      # postinstall: Unix symlink swap when installed under node_modules
+bin/blink.js                # npm bin shim; works cleanly with zero install scripts and npx
 ```
 
 Do not add crate dependencies for CLI quoting or editor launching. `tempfile` is already a dependency of `blink`.
@@ -93,11 +92,10 @@ Capture writes the file before any index work. The CLI calls `Blink`; it does no
 
 ## Packaging
 
-`package.json` uses `"type": "module"`, exposes a zero-dependency ESM + TypeScript SDK (`sdk/index.js` + `sdk/index.d.ts` via `"exports"`/`"types"`), and keeps `"bin"` at `bin/blink.js` so one npm package still publishes every platform through OIDC. `files` includes `bin/blink.js`, `sdk/`, `scripts/launch-native.js`, `scripts/resolve-binary.js`, `scripts/link-native.js`, and `binaries/`.
+`package.json` uses `"type": "module"`, exposes a zero-dependency ESM + TypeScript SDK (`sdk/index.js` + `sdk/index.d.ts` via `"exports"`/`"types"`), and keeps `"bin"` at `bin/blink.js` so one npm package still publishes every platform through OIDC. `files` includes `bin/blink.js`, `sdk/`, `scripts/launch-native.js`, `scripts/resolve-binary.js`, and `binaries/` (zero `postinstall` or install-time lifecycle scripts).
 
 - `prepublishOnly` refuses to publish if a platform binary is missing (`scripts/check-binaries.js`).
-- Pre-publish smoke gate (`scripts/smoke-pack.js`, `npm run check:pack`) packs the tarball, verifies file contents, and installs into isolated prefixes (`--ignore-scripts` and postinstall) to smoke-test both the CLI and ESM `import('@clype/blink')` before `npm publish`.
-- `postinstall` runs `scripts/link-native.js`. It no-ops in this repo. Under `node_modules` on Unix it replaces the npm shim (`$npm_config_prefix/bin/blink`, `node_modules/.bin/blink`, or the `blink` next to `node`) with a symlink to `binaries/<platform>-<arch>/blink` when that shim points at `bin/blink.js`. Failures are swallowed and the install exits 0.
+- Pre-publish smoke gate (`scripts/smoke-pack.js`, `npm run check:pack`) packs the tarball, verifies file contents (and absence of `postinstall`), and installs into isolated prefixes (`--ignore-scripts` and default) to smoke-test both the CLI and ESM `import('@clype/blink')` before `npm publish`.
 - GitHub Release asset names: `blink-macos-arm64`, `blink-macos-x86_64`, `blink-linux-x86_64`, `blink-windows-x86_64.exe`, plus `SHA256SUMS.txt`. `scripts/install.sh` and `scripts/install.ps1` verify SHA-256 digests before installing (fail closed unless `BLINK_SKIP_CHECKSUM=1`).
 - Optional MCP server: `cargo build --release -p blink-mcp` builds `target/release/blink-mcp` (not bundled in the default npm package or release archive); place it alongside `blink` or on `PATH` to run `blink ext mcp`. By default `blink-mcp` only accepts validated notebook names (`notebooks/` or `notebooks.json`) unless `BLINK_MCP_ALLOW_PATH_NOTEBOOK=1` is set.
 
@@ -110,4 +108,4 @@ Rust tests that touch the store must set `BLINK_HOME` to a temp directory. In ad
 - **Golden contracts**: `blink/tests/golden_contracts.rs` (`blink/tests/snapshots/*.json`) and `crates/blink-mcp/tests/mcp_golden.rs` (`crates/blink-mcp/tests/snapshots/*.json`; update intentionally with `UPDATE_SNAPSHOTS=1`).
 - **Formal & crash recovery**: `blink/tests/wal_model.rs` (exhaustive BFS model checker for `supersede` WAL invariants) and crash-point fault-injection tests in `blink/src/engine/doc.rs`.
 
-Node tests live in `test/` and load helpers from `scripts/` (`scripts/check-architecture.js` validates workspace crate dependency rules cleanly) without running a postinstall against this checkout.
+Node tests live in `test/` and load helpers from `scripts/` (`scripts/check-architecture.js` validates workspace crate dependency rules cleanly) with zero install-time lifecycle scripts.

@@ -40,7 +40,6 @@
     "sdk/",
     "scripts/launch-native.js",
     "scripts/resolve-binary.js",
-    "scripts/link-native.js",
     "binaries/"
   ],
   "scripts": {
@@ -59,7 +58,6 @@
     "test:no-default": "cargo test -p blink --no-default-features",
     "test": "npm run test:node && cargo test --workspace",
     "check": "npm run fmt:check && npm run lint && npm run lint:no-default && npm run check:arch && npm test && npm run test:no-default",
-    "postinstall": "node scripts/link-native.js",
     "prepublishOnly": "node scripts/check-binaries.js"
   },
   "engines": {

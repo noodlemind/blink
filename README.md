@@ -17,8 +17,7 @@ Or run one-off without installing globally:
 npx @clype/blink "quick note"
 ```
 
-- On Unix global installs, a best-effort `postinstall` swaps the npm shim for a direct symlink to the native binary (~4 ms startup).
-- `npx` and `npm install --ignore-scripts` continue to work transparently through the Node launcher (`bin/blink.js`).
+- Zero install scripts (`npx` and `npm install -g` launch transparently through `bin/blink.js` with no `postinstall` hook); standalone direct native binaries can also be installed via `scripts/install.sh` / `scripts/install.ps1`.
 - Windows binaries statically link the runtime (no Visual C++ Redistributable required).
 
 ## Quick Start

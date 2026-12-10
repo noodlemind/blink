@@ -3,7 +3,7 @@
 ## Sub-features
 - Self-contained npm `README.md` (zero broken `docs/*.md` or private repo URLs on npmjs.com)
 - Native ESM package (`package.json`), typed Node/TS SDK (`sdk/index.js`, `sdk/index.d.ts`), and `MIT` `LICENSE`
-- Platform binary launcher (`bin/blink.js`), Unix `postinstall` symlink swap (`scripts/link-native.js`), release binary gate (`scripts/check-binaries.js`), and pack smoke gate (`scripts/smoke-pack.js`)
+- Platform binary launcher (`bin/blink.js`), release binary gate (`scripts/check-binaries.js`), and pack smoke gate (`scripts/smoke-pack.js`) with zero `postinstall` scripts
 - Cryptographic `SHA256SUMS.txt` verification in standalone installers (`scripts/install.sh`, `scripts/install.ps1`)
 - Version parity across `package.json`, `Cargo.toml`, and `blink/Cargo.toml`
 - Architecture & toolchain hygiene (`rust-toolchain.toml`, `clippy.toml`, `deny.toml`, `scripts/check-architecture.js`)
@@ -18,7 +18,6 @@
 - `bin/blink.js`
 - `sdk/index.js`
 - `sdk/index.d.ts`
-- `scripts/link-native.js`
 - `scripts/check-binaries.js`
 - `scripts/smoke-pack.js`
 - `scripts/install.sh`

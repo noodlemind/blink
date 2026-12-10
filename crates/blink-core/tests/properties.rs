@@ -273,6 +273,10 @@ fn prop_domain_types_and_path_containment_reject_adversarial_inputs() {
         }
     }
 
+    assert!(NotebookRelPath::parse("./C:/temp/a.md").is_err());
+    assert!(NotebookRelPath::parse("./C:\\temp\\a.md").is_err());
+    assert!(NotebookRelPath::parse("notes/a:b.md").is_err());
+
     // Also verify sha256: prefix and # prefix normalization round-trip cleanly.
     let rev = ContentRev::from_bytes(b"hello blink");
     let prefixed = format!("sha256:{}", rev.as_str());

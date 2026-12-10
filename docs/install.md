@@ -23,7 +23,7 @@ Supported targets:
 - Linux (`linux-x64`)
 - Windows (`win32-x64`, statically linked CRT)
 
-On Unix global installs, `scripts/link-native.js` (`postinstall`) replaces the npm shim with a direct symlink to `binaries/<platform>-<arch>/blink` when installed under `node_modules`. `bin/blink.js` remains intact so `npx` and `--ignore-scripts` always work.
+Blink ships zero npm install scripts (`postinstall` is omitted) and launches cleanly across `npm install -g`, `npx`, and `--ignore-scripts` via `bin/blink.js`. Standalone direct binaries with SHA-256 verification are also available via `scripts/install.sh` and `scripts/install.ps1`.
 
 ## Build from Source
 

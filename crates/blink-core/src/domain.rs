@@ -151,6 +151,7 @@ impl NotebookRelPath {
             }
             if part == ".."
                 || part.ends_with([' ', '.'])
+                || part.contains(':')
                 || (clean_parts.is_empty() && part.starts_with('~'))
             {
                 return Err(CoreError::InvalidInput(format!(

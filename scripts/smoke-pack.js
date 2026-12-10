@@ -105,6 +105,11 @@ async function main() {
     const tarball = path.join(tmpRoot, info.filename);
     assert.ok(fs.existsSync(tarball), `missing tarball ${tarball}`);
 
+    const pkgJson = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'),
+    );
+    assert.equal(pkgJson.scripts?.postinstall, undefined, 'package.json must not define a postinstall script');
+
     const packedPaths = new Set((info.files || []).map((f) => f.path));
     for (const required of [
       'package.json',
@@ -115,10 +120,13 @@ async function main() {
       'sdk/index.d.ts',
       'scripts/launch-native.js',
       'scripts/resolve-binary.js',
-      'scripts/link-native.js',
     ]) {
       assert.ok(packedPaths.has(required), `tarball missing required file: ${required}`);
     }
+    assert.ok(
+      !packedPaths.has('scripts/link-native.js'),
+      'tarball must not include removed scripts/link-native.js',
+    );
     for (const packed of packedPaths) {
       assert.ok(
         !/^(?:lib|target|crates|test|docs|\.git)\//.test(packed),
@@ -127,7 +135,7 @@ async function main() {
     }
 
     for (const ignoreScripts of [true, false]) {
-      const mode = ignoreScripts ? 'ignore-scripts' : 'with-postinstall';
+      const mode = ignoreScripts ? 'ignore-scripts' : 'default';
       const prefix = path.join(tmpRoot, `install-${mode}`);
       const home = path.join(tmpRoot, `home-${mode}`);
       const cache = path.join(tmpRoot, `cache-${mode}`);
