@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.1](https://github.com/noodlemind/blink/compare/v0.12.0...v0.12.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **release:** install matrix Rust target on pinned toolchain ([#107](https://github.com/noodlemind/blink/issues/107)) ([0ea1bc4](https://github.com/noodlemind/blink/commit/0ea1bc43db9fdf7f4e539f739e17909be9863672))
+
 ## [0.12.0](https://github.com/noodlemind/blink/compare/v0.11.0...v0.12.0) (2026-12-10)
 
 
