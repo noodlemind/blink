@@ -27,7 +27,7 @@ test('renderHomebrewFormula produces valid Homebrew formula with all 3 platforms
   });
 
   assert.match(rb, /^class Blink < Formula/m);
-  assert.match(rb, /version "0\.12\.1"/);
+  assert.doesNotMatch(rb, /^\s*version\s+/m);
   assert.match(rb, /license "MIT"/);
   assert.match(rb, /homepage "https:\/\/github\.com\/noodlemind\/blink"/);
   assert.match(rb, /https:\/\/github\.com\/noodlemind\/blink\/releases\/download\/v0\.12\.1\/blink-macos-arm64/);

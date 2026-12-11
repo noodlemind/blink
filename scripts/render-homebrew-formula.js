@@ -49,7 +49,6 @@ export function renderHomebrewFormula({
   return `class Blink < Formula
   desc "Local-first plain-text outliner, notebook, and structured Markdown CLI"
   homepage "${homepage}"
-  version "${cleanVersion}"
   license "MIT"
 
   on_macos do
