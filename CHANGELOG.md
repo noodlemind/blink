@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.2](https://github.com/noodlemind/blink/compare/v0.12.1...v0.12.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **release:** omit redundant version in Homebrew formula ([#110](https://github.com/noodlemind/blink/issues/110)) ([63f04be](https://github.com/noodlemind/blink/commit/63f04be64421f715847e6b1434fc32170095ef4b))
+
 ## [0.12.1](https://github.com/noodlemind/blink/compare/v0.12.0...v0.12.1) (2026-12-10)
 
 
