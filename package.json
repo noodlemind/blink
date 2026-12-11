@@ -1,6 +1,6 @@
 {
   "name": "@clype/blink",
-  "version": "0.12.1",
+  "version": "0.12.2",
   "type": "module",
   "description": "Fast local-first capture and retrieval CLI & typed Node/TS SDK (native binary, per-platform bundled)",
   "keywords": [
