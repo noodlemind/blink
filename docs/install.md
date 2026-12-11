@@ -2,7 +2,16 @@
 
 Blink ships as a native Rust binary bundled per platform inside `@clype/blink`. Users do not need Rust or Cargo.
 
-## npm (Recommended)
+## Homebrew (macOS & Linux)
+
+Installs the native `blink` binary directly with no Node.js or Rust toolchain required:
+
+```bash
+brew install noodlemind/tap/blink
+blink
+```
+
+## npm (Recommended for Node/TS Environments)
 
 Requires Node.js 18+:
 

@@ -9,7 +9,7 @@ Guidance for agents working in this repository.
 - **Build**: `cargo build --release --workspace` — release binary at `target/release/blink` (workspace default member is `blink`)
 - **Test**: `cargo test --workspace` — workspace tests. `npm test` runs Node tests and then `cargo test --workspace`
 - **Single Rust test**: `cargo test --lib -p blink cli::route` or `cargo test --test integration capture_and_recall`
-- **Node tests**: `npm run test:node` (`test/resolve-binary.test.js`, `test/check-binaries.test.js`, `test/check-architecture.test.js`, `test/audit-docs-and-pkg.test.js`, `test/sdk.test.js`, `test/install-scripts.test.js`)
+- **Node tests**: `npm run test:node` (`test/resolve-binary.test.js`, `test/check-binaries.test.js`, `test/check-architecture.test.js`, `test/audit-docs-and-pkg.test.js`, `test/sdk.test.js`, `test/install-scripts.test.js`, `test/homebrew-formula.test.js`)
 - **Pack smoke gate**: `npm run check:pack` (`scripts/smoke-pack.js`) — verifies tarball contents and tests clean `--ignore-scripts` and default npm installs + ESM `import('@clype/blink')`
 - **Lint & Format**: `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --all-features -- -D warnings` (workspace lints deny `unwrap_used` in production code and raw `std::fs::write` via `clippy.toml`; `deny.toml` audits licenses/sources)
 - **Bench gate**: `npm run check:bench` (after release build) or `BLINK_HOME=$(mktemp -d) cargo run --release -- bench`
@@ -97,6 +97,7 @@ Capture writes the file before any index work. The CLI calls `Blink`; it does no
 - `prepublishOnly` refuses to publish if a platform binary is missing (`scripts/check-binaries.js`).
 - Pre-publish smoke gate (`scripts/smoke-pack.js`, `npm run check:pack`) packs the tarball, verifies file contents (and absence of `postinstall`), and installs into isolated prefixes (`--ignore-scripts` and default) to smoke-test both the CLI and ESM `import('@clype/blink')` before `npm publish`.
 - GitHub Release asset names: `blink-macos-arm64`, `blink-macos-x86_64`, `blink-linux-x86_64`, `blink-windows-x86_64.exe`, plus `SHA256SUMS.txt`. `scripts/install.sh` and `scripts/install.ps1` verify SHA-256 digests before installing (fail closed unless `BLINK_SKIP_CHECKSUM=1`).
+- Homebrew tap (`noodlemind/homebrew-tap`): `brew install noodlemind/tap/blink`. `scripts/render-homebrew-formula.js` renders `Formula/blink.rb` from `SHA256SUMS.txt`; `.github/workflows/release.yml` auto-updates `Formula/blink.rb` on `latest` releases when `secrets.HOMEBREW_TAP_TOKEN` is set.
 - Optional MCP server: `cargo build --release -p blink-mcp` builds `target/release/blink-mcp` (not bundled in the default npm package or release archive); place it alongside `blink` or on `PATH` to run `blink ext mcp`. By default `blink-mcp` only accepts validated notebook names (`notebooks/` or `notebooks.json`) unless `BLINK_MCP_ALLOW_PATH_NOTEBOOK=1` is set.
 
 ## Tests

@@ -160,3 +160,30 @@ jobs:
             FLAGS="$FLAGS --provenance"
           fi
           npm publish $FLAGS
+      - name: Update Homebrew tap (noodlemind/homebrew-tap)
+        if: ${{ (inputs.dist_tag || 'latest') == 'latest' }}
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping Homebrew tap update."
+            exit 0
+          fi
+          if [ ! -f artifacts/SHA256SUMS.txt ]; then
+            (cd artifacts && sha256sum blink-* > SHA256SUMS.txt)
+          fi
+          TAP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TAP_DIR"' EXIT
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/noodlemind/homebrew-tap.git" "$TAP_DIR"
+          node scripts/render-homebrew-formula.js \
+            --version "${RELEASE_TAG#v}" \
+            --sums artifacts/SHA256SUMS.txt \
+            --out "$TAP_DIR/Formula/blink.rb"
+          cd "$TAP_DIR"
+          if ! git diff --quiet Formula/blink.rb || [ -n "$(git status --porcelain Formula/blink.rb)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Formula/blink.rb
+            git commit -m "chore(formula): update blink to ${RELEASE_TAG}"
+            git push origin HEAD:main
+          fi

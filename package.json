@@ -54,7 +54,7 @@
     "audit:docs": "node scripts/audit-docs-and-pkg.js",
     "audit:pty": "python3 scripts/verify-pty.py",
     "audit": "node scripts/run-audit.js",
-    "test:node": "node --test test/resolve-binary.test.js test/check-binaries.test.js test/check-architecture.test.js test/audit-docs-and-pkg.test.js test/sdk.test.js test/install-scripts.test.js",
+    "test:node": "node --test test/resolve-binary.test.js test/check-binaries.test.js test/check-architecture.test.js test/audit-docs-and-pkg.test.js test/sdk.test.js test/install-scripts.test.js test/homebrew-formula.test.js",
     "test:no-default": "cargo test -p blink --no-default-features",
     "test": "npm run test:node && cargo test --workspace",
     "check": "npm run fmt:check && npm run lint && npm run lint:no-default && npm run check:arch && npm test && npm run test:no-default",

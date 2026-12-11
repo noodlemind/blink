@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a reproducible bug in Blink CLI, TUI, MCP, or SDK
+title: "fix: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Concise description of the unexpected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands, keystrokes, or SDK calls to reproduce the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Blink version
+      placeholder: "blink --version (e.g. blink 0.12.1)"
+    validations:
+      required: true
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Installation method
+      options:
+        - npm (@clype/blink)
+        - Homebrew (noodlemind/tap/blink)
+        - Standalone installer (install.sh / install.ps1)
+        - Built from source (cargo)
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and architecture
+      placeholder: "e.g. macOS 15 arm64, Ubuntu 24.04 x86_64, Windows 11 x64"
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics (optional)
+      description: Output of `blink doctor --verify` (with personal paths redacted).
+      render: text
