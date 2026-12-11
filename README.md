@@ -4,7 +4,16 @@ Blink is a fast, local-first plain-text outliner, notebook, and structured Markd
 
 ## Install
 
-Requires [Node.js](https://nodejs.org/) 18+. Blink ships prebuilt native binaries for macOS (`arm64` and `x86_64`), Linux (`x86_64`), and Windows (`x86_64`) — no Rust toolchain required.
+### Homebrew (macOS & Linux, no Node.js required)
+
+```bash
+brew install noodlemind/tap/blink
+blink
+```
+
+### npm (macOS, Linux, Windows; Node.js 18+)
+
+Blink ships prebuilt native binaries for macOS (`arm64` and `x86_64`), Linux (`x86_64`), and Windows (`x86_64`) — no Rust toolchain required.
 
 ```bash
 npm install -g @clype/blink
