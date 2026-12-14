@@ -70,6 +70,7 @@ impl Blink {
             create_only,
         )?;
         drop(lock);
+        self.clear_ref_hints_for_path(&receipt.path);
         self.refresh_paths(std::slice::from_ref(&receipt.path));
         Ok(receipt)
     }
@@ -111,6 +112,7 @@ impl Blink {
             replace_body.as_deref(),
         )?;
         drop(lock);
+        self.clear_ref_hints_for_path(&receipt.path);
         self.refresh_paths(std::slice::from_ref(&receipt.path));
         Ok(receipt)
     }

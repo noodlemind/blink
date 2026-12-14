@@ -37,6 +37,7 @@ blink "deploy pipeline tomorrow"       # one-shot quick note capture
 echo "multi-line idea" | blink         # capture from stdin
 blink todo "review PR next week #p1"   # add a scheduled task
 blink search kubernetes                # instant offline search
+blink web                              # open local browser companion UI (alias: serve)
 blink meet "Sprint Sync"               # start a meeting capture session
 blink open "Sprint Sync"               # open top match in $VISUAL / $EDITOR
 blink home ~/Documents/blink           # configure where notes are stored
@@ -156,6 +157,18 @@ Use quoted text or `blink ++ <words>` when calling Blink from global hotkey scri
 blink "buy milk"
 blink ++ buy milk
 ```
+
+## Local Browser Companion (`blink web`)
+
+Prefer a visual view for browsing Today, triaging tasks, clicking `[[backlinks]]`, or demoing Blink alongside the terminal? Start the built-in local web companion (alias `blink serve`):
+
+```bash
+blink web                              # binds 127.0.0.1:4173 (or free port) and opens browser
+blink web --port 8787 --no-open        # custom port without auto-opening a browser tab
+blink --notebook work web              # target a specific notebook
+```
+
+`blink web` stays in the foreground until `Ctrl+C`, reads and writes the exact same Markdown store with CAS conflict protection, and mirrors captures made from the CLI or TUI live. Heavy external editing still defers cleanly to `$EDITOR` or opening the notebook folder directly.
 
 ## Performance & Diagnostics
 

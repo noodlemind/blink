@@ -35,6 +35,14 @@ export const SOURCE_RULES = [
     reason: 'CLI modules must talk to Blink facade, never directly to SQLite index',
   },
   {
+    dir: 'blink/src/web',
+    forbidden: [
+      { pattern: /\bblink_index_sqlite\b/, label: 'blink_index_sqlite' },
+      { pattern: /\brusqlite\b/, label: 'rusqlite' },
+    ],
+    reason: 'Web modules must talk to Blink facade, never directly to SQLite index',
+  },
+  {
     dir: 'crates/blink-core/src',
     forbidden: [
       { pattern: /\brusqlite\b/, label: 'rusqlite' },

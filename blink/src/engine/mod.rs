@@ -54,6 +54,7 @@ pub struct Blink {
     substrate: MarkdownSubstrate,
     #[cfg(feature = "sqlite-index")]
     index: blink_index_sqlite::SqliteIndex,
+    ref_hints: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (PathBuf, u32)>>>,
 }
 
 impl Blink {
@@ -80,6 +81,7 @@ impl Blink {
             substrate,
             #[cfg(feature = "sqlite-index")]
             index,
+            ref_hints: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -101,6 +103,12 @@ impl Blink {
     pub fn invalidate_sync(&self) {
         #[cfg(feature = "sqlite-index")]
         self.index.invalidate_sync();
+    }
+
+    pub(crate) fn clear_ref_hints_for_path(&self, path: &Path) {
+        if let Ok(mut hints) = self.ref_hints.lock() {
+            hints.retain(|_, (p, _)| p != path);
+        }
     }
 
     pub fn capture(&self, text: &str) -> io::Result<NoteRef> {
@@ -126,39 +134,78 @@ impl Blink {
     pub fn capture_for_date(&self, date: chrono::NaiveDate, text: &str) -> io::Result<NoteRef> {
         let today = chrono::Local::now().date_naive();
         let expanded = dates::expand_natural_date_links(text, today);
-        let req = if date == today {
-            CaptureRequest::timestamped(expanded)
-        } else {
-            CaptureRequest::raw(expanded)
-        }
-        .with_target(CaptureTarget::Date(date));
-        let rec = self.substrate.capture(&req).map_err(core_to_io_error)?;
-        self.refresh_paths(std::slice::from_ref(&rec.filepath));
-        Ok(map_capture_record(rec))
+        self.capture_for_date_inner(date, expanded, false)
+    }
+
+    pub fn capture_literal_for_date(
+        &self,
+        date: chrono::NaiveDate,
+        text: &str,
+    ) -> io::Result<NoteRef> {
+        self.capture_for_date_inner(date, text.to_string(), false)
     }
 
     pub fn capture_raw_for_date(&self, date: chrono::NaiveDate, text: &str) -> io::Result<NoteRef> {
         let expanded = dates::expand_natural_date_links(text, chrono::Local::now().date_naive());
-        let rec = self
-            .substrate
-            .capture(&CaptureRequest::raw(expanded).with_target(CaptureTarget::Date(date)))
-            .map_err(core_to_io_error)?;
-        self.refresh_paths(std::slice::from_ref(&rec.filepath));
+        self.capture_for_date_inner(date, expanded, true)
+    }
+
+    pub fn capture_raw_literal_for_date(
+        &self,
+        date: chrono::NaiveDate,
+        text: &str,
+    ) -> io::Result<NoteRef> {
+        self.capture_for_date_inner(date, text.to_string(), true)
+    }
+
+    fn capture_for_date_inner(
+        &self,
+        date: chrono::NaiveDate,
+        text: String,
+        force_raw: bool,
+    ) -> io::Result<NoteRef> {
+        let today = chrono::Local::now().date_naive();
+        let req = if !force_raw && date == today {
+            CaptureRequest::timestamped(text)
+        } else {
+            CaptureRequest::raw(text)
+        }
+        .with_target(CaptureTarget::Date(date));
+        let rec = self.substrate.capture(&req).map_err(core_to_io_error)?;
+        self.invalidate_sync();
         Ok(map_capture_record(rec))
     }
 
     pub fn capture_under(&self, path: &Path, parent_line: u32, text: &str) -> io::Result<NoteRef> {
         let expanded = dates::expand_natural_date_links(text, chrono::Local::now().date_naive());
+        self.capture_under_inner(path, parent_line, expanded)
+    }
+
+    pub fn capture_under_literal(
+        &self,
+        path: &Path,
+        parent_line: u32,
+        text: &str,
+    ) -> io::Result<NoteRef> {
+        self.capture_under_inner(path, parent_line, text.to_string())
+    }
+
+    fn capture_under_inner(
+        &self,
+        path: &Path,
+        parent_line: u32,
+        text: String,
+    ) -> io::Result<NoteRef> {
         let rec = self
             .substrate
             .capture(
-                &CaptureRequest::raw(expanded).with_target(CaptureTarget::UnderBlock {
+                &CaptureRequest::raw(text).with_target(CaptureTarget::UnderBlock {
                     path: path.to_path_buf(),
                     parent_line,
                 }),
             )
             .map_err(core_to_io_error)?;
-        self.refresh_paths(std::slice::from_ref(&rec.filepath));
+        self.invalidate_sync();
         Ok(map_capture_record(rec))
     }
 
@@ -604,6 +651,7 @@ impl Blink {
 
     pub fn mutate(&self, mutation: &Mutation) -> Result<MutationReceipt, CoreError> {
         let receipt = self.substrate.mutate(mutation)?;
+        self.clear_ref_hints_for_path(&receipt.path);
         self.refresh_paths(std::slice::from_ref(&receipt.path));
         Ok(receipt)
     }
@@ -768,6 +816,24 @@ impl Blink {
         }
     }
 
+    fn record_unique_ref_hints(&self, items: &[CheckboxItem]) {
+        let mut counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(items.len());
+        for item in items {
+            *counts.entry(item.ref_id.to_ascii_lowercase()).or_insert(0) += 1;
+        }
+        if let Ok(mut hints) = self.ref_hints.lock() {
+            for item in items {
+                let key = item.ref_id.to_ascii_lowercase();
+                if counts.get(&key).copied() == Some(1) {
+                    hints.insert(key, (item.path.clone(), item.line));
+                } else {
+                    hints.remove(&key);
+                }
+            }
+        }
+    }
+
     pub(crate) fn list_scope_checkboxes(
         &self,
         include_done: bool,
@@ -777,6 +843,7 @@ impl Blink {
         if let Ok(tasks) = self.index.list_tasks(&self.substrate, include_done, None) {
             let mut items = indexed_tasks_to_checkbox_items(tasks);
             checkbox::sort_tasks(&mut items, order, |item| item);
+            self.record_unique_ref_hints(&items);
             return Ok(items);
         }
         let opts = CheckboxListOptions {
@@ -790,6 +857,7 @@ impl Blink {
         }
         .map_err(core_to_io_error)?;
         checkbox::sort_tasks(&mut items, order, |item| item);
+        self.record_unique_ref_hints(&items);
         Ok(items)
     }
 
@@ -834,12 +902,98 @@ impl Blink {
     fn change_checkbox_by_ref(
         &self,
         ref_id: &str,
-        transform: impl FnOnce(&str) -> Option<String>,
+        transform: impl Fn(&str) -> Option<String>,
     ) -> Result<CheckboxMutationReceipt, CompleteError> {
-        let (item, old_line, new_line, migrated) =
-            checkbox::mutate_checkbox_by_ref(&self.substrate, &self.substrate, ref_id, transform)?;
-        self.refresh_paths(&migrated);
-        self.refresh_paths(std::slice::from_ref(&item.path));
+        const MAX_CONFLICT_RETRIES: usize = 16;
+        let exact_key = ref_id
+            .trim()
+            .trim_start_matches('#')
+            .trim_start_matches('^')
+            .to_ascii_lowercase();
+        let mut attempt = 0usize;
+        loop {
+            match self.try_change_checkbox_once(ref_id, &exact_key, &transform) {
+                Err(CompleteError::Io(ref e))
+                    if e.kind() == io::ErrorKind::InvalidData
+                        && attempt + 1 < MAX_CONFLICT_RETRIES =>
+                {
+                    attempt += 1;
+                    std::thread::yield_now();
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn try_change_checkbox_once(
+        &self,
+        ref_id: &str,
+        exact_key: &str,
+        transform: &impl Fn(&str) -> Option<String>,
+    ) -> Result<CheckboxMutationReceipt, CompleteError> {
+        let hint = self
+            .ref_hints
+            .lock()
+            .ok()
+            .and_then(|hints| hints.get(exact_key).cloned());
+        let hint_attempt = match hint {
+            Some((hint_path, hint_line)) => match checkbox::mutate_checkbox_at_hint(
+                &self.substrate,
+                &self.substrate,
+                &hint_path,
+                hint_line,
+                exact_key,
+                transform,
+            ) {
+                Ok(res) => Some(res),
+                Err(CompleteError::Io(e)) if e.kind() == io::ErrorKind::InvalidData => {
+                    return Err(CompleteError::Io(e));
+                }
+                Err(_) => {
+                    if let Ok(mut hints) = self.ref_hints.lock() {
+                        hints.remove(exact_key);
+                    }
+                    None
+                }
+            },
+            None => None,
+        };
+
+        let fast_attempt = hint_attempt.or_else(|| {
+            self.find_checkbox_by_ref(ref_id)
+                .ok()
+                .flatten()
+                .filter(|item| item.ref_id.eq_ignore_ascii_case(exact_key))
+                .and_then(|item| {
+                    checkbox::replace_checkbox_direct(
+                        &self.substrate,
+                        &self.substrate,
+                        item,
+                        transform,
+                    )
+                    .ok()
+                })
+        });
+
+        let (item, old_line, new_line, migrated) = match fast_attempt {
+            Some(res) => res,
+            None => checkbox::mutate_checkbox_by_ref(
+                &self.substrate,
+                &self.substrate,
+                ref_id,
+                transform,
+            )?,
+        };
+        if let Ok(mut hints) = self.ref_hints.lock() {
+            hints.insert(
+                item.ref_id.to_ascii_lowercase(),
+                (item.path.clone(), item.line),
+            );
+        }
+        if !migrated.is_empty() {
+            self.refresh_paths(&migrated);
+        }
+        self.invalidate_sync();
         Ok(CheckboxMutationReceipt {
             item,
             old_line,

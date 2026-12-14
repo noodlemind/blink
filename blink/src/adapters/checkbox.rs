@@ -622,6 +622,53 @@ pub(crate) fn mutate_checkbox_by_ref(
     replace_checkbox(reader, mutator, item, migrated, transform)
 }
 
+pub(crate) fn replace_checkbox_direct(
+    reader: &dyn ReadPort,
+    mutator: &dyn MutatePort,
+    item: CheckboxItem,
+    transform: impl FnOnce(&str) -> Option<String>,
+) -> Result<(CheckboxItem, String, String, Vec<PathBuf>), CompleteError> {
+    replace_checkbox(reader, mutator, item, Vec::new(), transform)
+}
+
+pub(crate) fn mutate_checkbox_at_hint(
+    reader: &dyn ReadPort,
+    mutator: &dyn MutatePort,
+    path: &std::path::Path,
+    line: u32,
+    exact_key: &str,
+    transform: impl FnOnce(&str) -> Option<String>,
+) -> Result<(CheckboxItem, String, String, Vec<PathBuf>), CompleteError> {
+    let line_res = reader.read(&ReadRequest::line_range(path, line, line, 0))?;
+    let old_line = line_res.body;
+    let (done, text, persisted_ref) =
+        parse_checkbox_line_with_ref(&old_line).ok_or(CompleteError::NotFound)?;
+    let actual_ref = persisted_ref
+        .map(|id| id.to_ascii_lowercase())
+        .unwrap_or_else(|| compute_ref_id(path, line));
+    if actual_ref != exact_key {
+        return Err(CompleteError::NotFound);
+    }
+    let new_line = transform(&old_line).ok_or(CompleteError::NotFound)?;
+    if old_line != new_line {
+        mutator.mutate(&Mutation::ReplaceLine {
+            path: path.to_path_buf(),
+            line,
+            expected: old_line.clone(),
+            replacement: new_line.clone(),
+        })?;
+    }
+    let item = CheckboxItem {
+        done,
+        priority: parse_checkbox_priority(&text),
+        text,
+        path: path.to_path_buf(),
+        line,
+        ref_id: actual_ref,
+    };
+    Ok((item, old_line, new_line, Vec::new()))
+}
+
 fn replace_checkbox(
     reader: &dyn ReadPort,
     mutator: &dyn MutatePort,

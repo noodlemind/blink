@@ -31,6 +31,8 @@ use super::todo::{run_done, run_list};
 #[derive(Default)]
 pub struct CliOptions {
     pub open: bool,
+    pub no_open: bool,
+    pub port: Option<u16>,
     pub explain: bool,
     pub json: bool,
     pub verbose: bool,
@@ -129,7 +131,10 @@ fn run_inner(args: Vec<String>) -> Result<i32, CliError> {
         && (opts.open
             || matches!(
                 action,
-                RouteAction::Open(_) | RouteAction::Meet { .. } | RouteAction::Prompt
+                RouteAction::Open(_)
+                    | RouteAction::Meet { .. }
+                    | RouteAction::Prompt
+                    | RouteAction::Web
             )
             || (stdin_tty && matches!(action, RouteAction::Block)))
     {
@@ -175,6 +180,30 @@ fn run_inner(args: Vec<String>) -> Result<i32, CliError> {
             })
             .map_err(|e| CliError::from_boxed("prompt", nb_label, e))?;
             Ok(0)
+        }
+        RouteAction::Web => {
+            let (resolved_home, _) = resolve_blink_home_info(opts.home.as_deref());
+            let _ = Blink::with_home_and_notebook(resolved_home.clone(), opts.notebook.as_deref())
+                .map_err(|e| CliError::from_boxed("web", nb_label, e.into()))?;
+            #[cfg(feature = "web")]
+            {
+                crate::web::run_web_command(
+                    resolved_home,
+                    opts.notebook.clone(),
+                    opts.port,
+                    !opts.no_open,
+                )
+                .map_err(|e| CliError::from_boxed("web", nb_label, e))?;
+                Ok(0)
+            }
+            #[cfg(not(feature = "web"))]
+            {
+                Err(CliError::usage(
+                    "web",
+                    nb_label,
+                    "blink was built without the `web` feature",
+                ))
+            }
         }
         RouteAction::Ext { name, args } => {
             run_external_with_context(&name, &args, opts.home.as_deref(), opts.notebook.as_deref())
@@ -378,6 +407,14 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             }
             continue;
         }
+        if let Some(raw_port) = a.strip_prefix("--port=") {
+            if let Some(p) = raw_port.parse::<u16>().ok().filter(|p| *p > 0) {
+                opts.port = Some(p);
+            } else {
+                opts.unknown_flags.push(a);
+            }
+            continue;
+        }
         if let Some(raw_days) = a.strip_prefix("--days=") {
             if let Ok(n) = raw_days.parse::<u32>() {
                 opts.days = Some(n);
@@ -474,6 +511,19 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
 
         match a.as_str() {
             "--open" => opts.open = true,
+            "--no-open" => opts.no_open = true,
+            "--port" => {
+                if let Some(p) = iter
+                    .peek()
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .filter(|p| *p > 0)
+                {
+                    opts.port = Some(p);
+                    iter.next();
+                } else {
+                    opts.unknown_flags.push(a);
+                }
+            }
             "--explain" => opts.explain = true,
             "--json" => opts.json = true,
             "--verbose" | "-v" => opts.verbose = true,
@@ -707,6 +757,7 @@ fn dispatch(
         | RouteAction::Version
         | RouteAction::Home(_)
         | RouteAction::Prompt
+        | RouteAction::Web
         | RouteAction::Ext { .. }
         | RouteAction::Doc(_) => unreachable!("handled before dispatch"),
         RouteAction::PipeBlock => {
@@ -1020,5 +1071,28 @@ mod tests {
         assert!(msg.contains("/restricted/blink"));
         assert!(msg.contains("blink home <writable-path>"));
         assert!(msg.contains("BLINK_HOME"));
+    }
+
+    #[test]
+    fn parses_web_port_and_no_open_flags() {
+        let (rest1, opts1) = parse_args(vec![
+            "web".into(),
+            "--port".into(),
+            "4500".into(),
+            "--no-open".into(),
+        ]);
+        assert_eq!(rest1, vec!["web".to_string()]);
+        assert_eq!(opts1.port, Some(4500));
+        assert!(opts1.no_open);
+        assert!(opts1.unknown_flags.is_empty());
+
+        let (rest2, opts2) = parse_args(vec!["serve".into(), "--port=8080".into()]);
+        assert_eq!(rest2, vec!["serve".to_string()]);
+        assert_eq!(opts2.port, Some(8080));
+        assert!(!opts2.no_open);
+
+        let (_rest3, opts3) = parse_args(vec!["web".into(), "--port".into(), "0".into()]);
+        assert_eq!(opts3.port, None);
+        assert_eq!(opts3.unknown_flags, vec!["--port".to_string()]);
     }
 }
