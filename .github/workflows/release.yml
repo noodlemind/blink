@@ -163,18 +163,29 @@ jobs:
       - name: Update Homebrew tap (noodlemind/homebrew-tap)
         if: ${{ (inputs.dist_tag || 'latest') == 'latest' }}
         env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
-          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
-            echo "HOMEBREW_TAP_TOKEN not set; skipping Homebrew tap update."
+          if [ -z "$HOMEBREW_TAP_DEPLOY_KEY" ] && [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "Neither HOMEBREW_TAP_DEPLOY_KEY nor HOMEBREW_TAP_TOKEN is set; skipping Homebrew tap update."
             exit 0
           fi
           if [ ! -f artifacts/SHA256SUMS.txt ]; then
             (cd artifacts && sha256sum blink-* > SHA256SUMS.txt)
           fi
           TAP_DIR=$(mktemp -d)
-          trap 'rm -rf "$TAP_DIR"' EXIT
-          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/noodlemind/homebrew-tap.git" "$TAP_DIR"
+          SSH_DIR=$(mktemp -d)
+          trap 'rm -rf "$TAP_DIR" "$SSH_DIR"' EXIT
+          if [ -n "$HOMEBREW_TAP_DEPLOY_KEY" ]; then
+            chmod 700 "$SSH_DIR"
+            printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" > "$SSH_DIR/id_ed25519"
+            chmod 600 "$SSH_DIR/id_ed25519"
+            printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$SSH_DIR/known_hosts"
+            export GIT_SSH_COMMAND="ssh -i $SSH_DIR/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$SSH_DIR/known_hosts"
+            git clone "git@github.com:noodlemind/homebrew-tap.git" "$TAP_DIR"
+          else
+            git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/noodlemind/homebrew-tap.git" "$TAP_DIR"
+          fi
           node scripts/render-homebrew-formula.js \
             --version "${RELEASE_TAG#v}" \
             --sums artifacts/SHA256SUMS.txt \

@@ -97,7 +97,7 @@ Capture writes the file before any index work. The CLI calls `Blink`; it does no
 - `prepublishOnly` refuses to publish if a platform binary is missing (`scripts/check-binaries.js`).
 - Pre-publish smoke gate (`scripts/smoke-pack.js`, `npm run check:pack`) packs the tarball, verifies file contents (and absence of `postinstall`), and installs into isolated prefixes (`--ignore-scripts` and default) to smoke-test both the CLI and ESM `import('@clype/blink')` before `npm publish`.
 - GitHub Release asset names: `blink-macos-arm64`, `blink-macos-x86_64`, `blink-linux-x86_64`, `blink-windows-x86_64.exe`, plus `SHA256SUMS.txt`. `scripts/install.sh` and `scripts/install.ps1` verify SHA-256 digests before installing (fail closed unless `BLINK_SKIP_CHECKSUM=1`).
-- Homebrew tap (`noodlemind/homebrew-tap`): `brew install noodlemind/tap/blink`. `scripts/render-homebrew-formula.js` renders `Formula/blink.rb` from `SHA256SUMS.txt`; `.github/workflows/release.yml` auto-updates `Formula/blink.rb` on `latest` releases when `secrets.HOMEBREW_TAP_TOKEN` is set.
+- Homebrew tap (`noodlemind/homebrew-tap`): `brew install noodlemind/tap/blink`. `scripts/render-homebrew-formula.js` renders `Formula/blink.rb` from `SHA256SUMS.txt`; `.github/workflows/release.yml` auto-updates `Formula/blink.rb` on `latest` releases when `secrets.HOMEBREW_TAP_DEPLOY_KEY` (or `secrets.HOMEBREW_TAP_TOKEN`) is set.
 - Optional MCP server: `cargo build --release -p blink-mcp` builds `target/release/blink-mcp` (not bundled in the default npm package or release archive); place it alongside `blink` or on `PATH` to run `blink ext mcp`. By default `blink-mcp` only accepts validated notebook names (`notebooks/` or `notebooks.json`) unless `BLINK_MCP_ALLOW_PATH_NOTEBOOK=1` is set.
 
 ## Tests
