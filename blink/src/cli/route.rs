@@ -24,6 +24,8 @@ const COMMANDS: &[&str] = &[
     "home",
     "doc",
     "ext",
+    "web",
+    "serve",
     "help",
 ];
 
@@ -48,6 +50,7 @@ pub enum RouteAction {
     Version,
     Home(HomeAction),
     Prompt,
+    Web,
     Capture(String),
     Recall(String),
     Block,
@@ -203,6 +206,7 @@ pub fn resolve_route(args: &[String], stdin_tty: bool) -> RouteAction {
                 }
             }
             "doc" => RouteAction::Doc(args[1..].to_vec()),
+            "web" | "serve" => RouteAction::Web,
             _ => RouteAction::Help,
         };
     }
@@ -468,5 +472,11 @@ mod tests {
             resolve_route(&["home".into(), "/tmp/my-blink".into()], true),
             RouteAction::Home(HomeAction::Set("/tmp/my-blink".into()))
         );
+    }
+
+    #[test]
+    fn routes_web_and_serve() {
+        assert_eq!(resolve_route(&["web".into()], true), RouteAction::Web);
+        assert_eq!(resolve_route(&["serve".into()], false), RouteAction::Web);
     }
 }

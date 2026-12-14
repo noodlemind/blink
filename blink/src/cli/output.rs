@@ -153,6 +153,7 @@ pub fn print_help() {
          blink todo             list open tasks\n  \
          blink todo done <text>  complete a task\n  \
          blink                  keep writing (interactive)\n  \
+         blink web              open local browser UI\n  \
          blink block            write more than one line\n  \
          blink meet             capture a session\n\n\
          Notes default to ~/blink (override with `blink home <path>` or BLINK_HOME)."
@@ -176,9 +177,10 @@ pub fn print_advanced_help() {
          blink doctor [--verify] diagnostics & invariant verification\n  \
          blink reindex           rebuild search index\n  \
          blink home [path]       show or set notes directory (--reset clears)\n  \
+         blink web [--port N] [--no-open]  start local web companion UI (alias: serve)\n  \
          blink ext <name>        run external blink-<name> binary\n  \
          blink doc <op>          structured document & lifecycle commands (put/get/amend/supersede/retire/list/search/links/trail/notebooks)\n  \
          blink bench             performance benchmarks\n\n\
-         flags: --home <path> --notebook <name|path> --version --json --batch --verify --where <k=v> --expect-rev <rev> --explain --open --no-index --days -q"
+         flags: --home <path> --notebook <name|path> --port <N> --no-open --version --json --batch --verify --where <k=v> --expect-rev <rev> --explain --open --no-index --days -q"
     );
 }

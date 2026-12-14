@@ -11,18 +11,28 @@ import {
   runArchitectureChecks,
 } from '../scripts/check-architecture.js';
 
-function createFakeRepo({ cliForbidden = false, coreForbidden = false, missingToolchain = false } = {}) {
+function createFakeRepo({
+  cliForbidden = false,
+  webForbidden = false,
+  coreForbidden = false,
+  missingToolchain = false,
+} = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'blink-arch-test-'));
   for (const f of ['rust-toolchain.toml', 'clippy.toml', 'deny.toml']) {
     if (missingToolchain && f === 'rust-toolchain.toml') continue;
     fs.writeFileSync(path.join(root, f), '# test\n');
   }
   fs.mkdirSync(path.join(root, 'blink', 'src', 'cli'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'blink', 'src', 'web'), { recursive: true });
   fs.mkdirSync(path.join(root, 'crates', 'blink-core', 'src'), { recursive: true });
 
   fs.writeFileSync(
     path.join(root, 'blink', 'src', 'cli', 'app.rs'),
     cliForbidden ? 'use blink_index_sqlite::SqliteIndex;\n' : 'pub fn ok() {}\n',
+  );
+  fs.writeFileSync(
+    path.join(root, 'blink', 'src', 'web', 'api.rs'),
+    webForbidden ? 'use rusqlite::Connection;\n' : 'pub fn ok() {}\n',
   );
   fs.writeFileSync(
     path.join(root, 'crates', 'blink-core', 'src', 'lib.rs'),
@@ -67,7 +77,7 @@ test('validateMetadataDependencies: accepts valid workspace graph and rejects vi
   assert.strictEqual(errs.length, 4);
 });
 
-test('validateSourceBoundaries: detects CLI->sqlite leaks, core->serde_json leaks, and missing factory configs', () => {
+test('validateSourceBoundaries: detects CLI->sqlite leaks, web->sqlite leaks, core->serde_json leaks, and missing factory configs', () => {
   const okRoot = createFakeRepo();
   try {
     assert.deepStrictEqual(validateSourceBoundaries(okRoot), []);
@@ -75,10 +85,15 @@ test('validateSourceBoundaries: detects CLI->sqlite leaks, core->serde_json leak
     fs.rmSync(okRoot, { recursive: true, force: true });
   }
 
-  const badCli = createFakeRepo({ cliForbidden: true, coreForbidden: true, missingToolchain: true });
+  const badCli = createFakeRepo({
+    cliForbidden: true,
+    webForbidden: true,
+    coreForbidden: true,
+    missingToolchain: true,
+  });
   try {
     const errs = validateSourceBoundaries(badCli);
-    assert.strictEqual(errs.length, 3);
+    assert.strictEqual(errs.length, 4);
   } finally {
     fs.rmSync(badCli, { recursive: true, force: true });
   }

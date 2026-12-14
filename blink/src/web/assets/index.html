@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script nonce="__BLINK_CSP_NONCE__">try{const s=localStorage.getItem('color-scheme');if(s==='light'||s==='dark')document.querySelector('meta[name="color-scheme"]').content=s;}catch{}</script>
+  <title>blink</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header class="perimeter-bar" aria-label="Workspace perimeter">
+    <div class="perimeter-left">
+      <button id="drawer-toggle" class="perimeter-btn menu-trigger" type="button" aria-label="Toggle navigation drawer" aria-expanded="false">
+        <span class="menu-lines" aria-hidden="true"><span></span><span></span></span>
+        <span class="brand-caret" aria-hidden="true">›</span>
+        <span class="brand-word">blink</span>
+      </button>
+      <span class="crumb-sep" aria-hidden="true">/</span>
+      <button id="nb-crumb-btn" class="perimeter-btn nb-crumb" type="button" title="Switch notebook">active</button>
+    </div>
+    <div class="perimeter-right">
+      <span id="sync-pill" class="sync-pill" title="Store synchronized">Synced</span>
+      <button id="open-search-btn" class="perimeter-btn search-trigger" type="button" title="Search (⌘K)">
+        <span>Search</span>
+        <kbd class="keycap">⌘K</kbd>
+      </button>
+      <button id="theme-toggle" class="perimeter-btn theme-toggle" type="button" title="Toggle light/dark theme">
+        <span class="theme-icon-sun" aria-hidden="true">☀</span>
+        <span class="theme-icon-moon" aria-hidden="true">☾</span>
+        <span class="sr-only theme-action-text-light">Switch to light theme</span>
+        <span class="sr-only theme-action-text-dark">Switch to dark theme</span>
+      </button>
+    </div>
+  </header>
+
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="nav-drawer" class="nav-drawer" aria-label="Workspace navigation" hidden>
+    <div class="drawer-top">
+      <div class="drawer-head">
+        <span class="drawer-brand"><span class="brand-caret" aria-hidden="true">›</span> blink <span id="version-badge" class="version-tag"></span></span>
+        <button id="drawer-close" class="quiet-icon-btn" type="button" aria-label="Close navigation drawer">×</button>
+      </div>
+
+      <div class="drawer-notebook">
+        <div class="drawer-label-row">
+          <label for="notebook-select" class="drawer-label">Notebook</label>
+          <button id="new-notebook-btn" class="drawer-text-btn" type="button">+ New</button>
+        </div>
+        <select id="notebook-select" class="drawer-select"></select>
+      </div>
+
+      <nav class="drawer-nav" aria-label="Views">
+        <button type="button" class="drawer-nav-btn is-active" data-view="today">
+          <span>Today</span>
+          <kbd class="keycap">/today</kbd>
+        </button>
+        <button type="button" class="drawer-nav-btn" data-view="tasks">
+          <span>Tasks</span>
+          <span id="nav-task-count" class="drawer-count"></span>
+        </button>
+        <button type="button" class="drawer-nav-btn" data-view="pages">
+          <span>Pages</span>
+          <kbd class="keycap">/page</kbd>
+        </button>
+        <button type="button" id="drawer-search-btn" class="drawer-nav-btn">
+          <span>Search</span>
+          <kbd class="keycap">⌘K</kbd>
+        </button>
+      </nav>
+
+      <div class="drawer-pages">
+        <div class="drawer-label-row">
+          <span class="drawer-label">Pages</span>
+          <button id="new-page-btn" class="drawer-text-btn" type="button">+ New</button>
+        </div>
+        <div id="sidebar-pages-list" class="drawer-pages-list"></div>
+      </div>
+    </div>
+
+    <div class="drawer-footer">
+      <span id="home-path-label" class="drawer-home-path" title=""></span>
+      <span class="drawer-shortcut-hint">↑ edit · Tab nest · / cmds · ? search</span>
+    </div>
+  </aside>
+
+  <div id="auth-view" class="auth-view" hidden>
+    <div class="auth-panel">
+      <h1>Session token required</h1>
+      <p>Paste the token from the URL printed by <code>blink web</code>, or reopen the tokenized URL.</p>
+      <form id="auth-form" class="auth-form">
+        <input id="auth-token-input" class="line-input" type="password" placeholder="Paste session token" required>
+        <button type="submit" class="accent-btn">Unlock</button>
+      </form>
+    </div>
+  </div>
+
+  <main id="main-content" class="canvas-column" tabindex="-1"></main>
+
+  <div class="bottom-fade" aria-hidden="true"></div>
+  <section id="capture-dock" class="capture-dock" aria-label="Blink composer">
+    <div id="composer-popover" class="composer-popover" role="listbox" aria-label="Composer suggestions" hidden></div>
+    <form id="capture-form" class="composer-frame" data-mode="default">
+      <div class="composer-row">
+        <span id="composer-prompt" class="composer-prompt" aria-hidden="true">›</span>
+        <div class="composer-input-wrap">
+          <div id="composer-ghost-layer" class="composer-ghost-layer" aria-hidden="true"></div>
+          <textarea
+            id="capture-input"
+            class="capture-input"
+            rows="1"
+            autocomplete="off"
+            spellcheck="true"
+            placeholder="Write a thought, [] task, ? search, or /…"
+            aria-label="Blink composer"
+          ></textarea>
+        </div>
+        <span id="composer-right-tag" class="composer-right-tag" hidden></span>
+      </div>
+      <div class="composer-status" aria-live="polite">
+        <span id="composer-status-left" class="composer-status-left"></span>
+        <span id="composer-status-right" class="composer-status-right"></span>
+      </div>
+    </form>
+  </section>
+
+  <dialog id="search-dialog" class="modal-dialog search-dialog" closedby="any" aria-labelledby="search-dialog-title">
+    <div class="dialog-top">
+      <h1 id="search-dialog-title" class="sr-only">Search notes</h1>
+      <span class="search-glyph" aria-hidden="true">⌕</span>
+      <input
+        id="search-dialog-input"
+        class="search-dialog-input"
+        type="search"
+        placeholder="Jump to page, task, or #tag…"
+        autocomplete="off"
+        autofocus
+      >
+      <button type="button" id="search-close-btn" class="quiet-icon-btn" aria-label="Close search">×</button>
+    </div>
+    <div id="search-dialog-results" class="search-dialog-results"></div>
+  </dialog>
+
+  <dialog id="new-item-dialog" class="modal-dialog create-dialog" closedby="any" aria-labelledby="new-item-title">
+    <form id="new-item-form" method="dialog" class="create-dialog-form">
+      <div class="create-dialog-head">
+        <h1 id="new-item-title" class="create-dialog-title">Create</h1>
+        <button type="button" id="new-item-close-btn" class="quiet-icon-btn" aria-label="Close dialog">×</button>
+      </div>
+      <label id="new-item-label" for="new-item-input" class="create-label">Name</label>
+      <input id="new-item-input" class="line-input" type="text" autocomplete="off" autofocus required>
+      <p id="new-item-hint" class="create-hint"></p>
+      <div class="create-actions">
+        <button type="button" id="new-item-cancel-btn" class="quiet-btn">Cancel</button>
+        <button type="submit" id="new-item-submit-btn" class="accent-btn">Create</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+  <script nonce="__BLINK_CSP_NONCE__" src="/app.js"></script>
+</body>
+</html>

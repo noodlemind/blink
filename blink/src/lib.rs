@@ -13,3 +13,5 @@ pub mod adapters;
 pub mod bench;
 pub mod cli;
 pub mod engine;
+#[cfg(feature = "web")]
+pub mod web;

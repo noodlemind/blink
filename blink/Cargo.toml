@@ -11,9 +11,10 @@ name = "blink"
 path = "src/main.rs"
 
 [features]
-default = ["sqlite-index", "bench"]
+default = ["sqlite-index", "bench", "web"]
 sqlite-index = ["dep:blink-index-sqlite"]
 bench = []
+web = []
 
 [dependencies]
 blink-core = { path = "../crates/blink-core" }
