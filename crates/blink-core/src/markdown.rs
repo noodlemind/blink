@@ -190,7 +190,10 @@ pub fn is_zettel_content(content: &str, path: &Path) -> bool {
     if crate::frontmatter::split_frontmatter_span(content).is_some() {
         return true;
     }
-    let in_notes_dir = if path.is_relative() {
+    let is_unrooted_relative = !path
+        .components()
+        .any(|comp| matches!(comp, Component::Prefix(_) | Component::RootDir));
+    let in_notes_dir = if is_unrooted_relative {
         let mut comps = path.components().filter_map(|comp| match comp {
             Component::Normal(name) => Some(name),
             _ => None,
@@ -871,5 +874,18 @@ mod tests {
 
         let zettel_hier = Path::new("/tmp/notes/blink/notebooks/project/sub/notes/spec.md");
         assert!(is_zettel_content("Plain body", zettel_hier));
+
+        assert!(is_zettel_content("Plain body", Path::new("notes/spec.md")));
+
+        #[cfg(windows)]
+        {
+            let win_daily = Path::new(r"C:\tmp\notes\blink\notebooks\active\2026-12-19.md");
+            assert!(!is_zettel_content(
+                "# 2026-12-19\n\n- 10:00 hello\n",
+                win_daily
+            ));
+            let win_zettel = Path::new(r"C:\tmp\notes\blink\notebooks\active\notes\sub\spec.md");
+            assert!(is_zettel_content("Plain body", win_zettel));
+        }
     }
 }

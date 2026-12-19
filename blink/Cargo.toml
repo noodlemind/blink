@@ -4,6 +4,7 @@ version = "0.13.0"
 edition = "2021"
 description = "Fast local-first capture and retrieval CLI"
 license = "MIT"
+publish = false
 readme = "../README.md"
 
 [[bin]]

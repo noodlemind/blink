@@ -4,6 +4,7 @@ version = "0.10.0"
 edition = "2021"
 description = "Optional MCP stdio server binary wrapping blink-core and Blink engine"
 license = "MIT"
+publish = false
 
 [[bin]]
 name = "blink-mcp"
