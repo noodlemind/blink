@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.1](https://github.com/noodlemind/blink/compare/v0.13.0...v0.13.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* resolve P0-P5 audit, formal-model, security, and Codex review findings ([#114](https://github.com/noodlemind/blink/issues/114)) ([bfee327](https://github.com/noodlemind/blink/commit/bfee327d76cfd1a4d500a25b6e18d5b4106aa75a))
+
 ## [0.13.0](https://github.com/noodlemind/blink/compare/v0.12.1...v0.13.0) (2026-12-14)
 
 
