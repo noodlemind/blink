@@ -12,7 +12,7 @@ blink/                      # Engine facade, domain adapters, CLI/TUI composer &
 Architecture rules enforced by `scripts/check-architecture.js`:
 - `blink-core` has zero SQLite, JSON, or CLI dependencies.
 - `blink-index-sqlite` reads Markdown only through `blink-core` (`ReadPort` + parsers), never bypassing kernel invariants.
-- `blink/src/cli/**` talks only to `Blink` facade and core types — never `blink_index_sqlite` or `rusqlite`.
+- `blink/src/cli/**` and `blink/src/web/**` talk only to `Blink` facade and core types — never `blink_index_sqlite` or `rusqlite`.
 
 ---
 
@@ -66,3 +66,4 @@ Decomposed into `types.rs`, `parsers.rs`, `store.rs`, and `lib.rs`:
 - **`engine/` (`mod.rs`, `doc.rs`, `types.rs`)**: `Blink` facade composing `MarkdownSubstrate`, derived index, structured `doc` operations (with `supersede` WAL crash recovery and fault-injection tests), and diagnostics.
 - **`adapters/`**: Checkboxes & permanent `^ref` IDs, natural-language date/recurrence parsing (`dates.rs`), meeting sessions, link/tag graph + `doc_graph`, ripgrep fallback, archive, maintenance, and typed `WalPhase` state machine (`wal.rs`).
 - **`cli/`**: Argument routing (`route.rs`), interactive composer (`composer.rs` + `composer/{render,scope,tty}.rs`) with DEC Mode 2026 + OSC 133 rendering, REPL (`repl.rs` + `repl/{commands,editor,meeting,scope,state}.rs`) supporting `/page` live pickup, `/today [all]`, and `/nb` multi-notebook dashboard, plus `--json` / `--batch` doc automation (`doc.rs`).
+- **`web/`**: Foreground loopback HTTP server & local browser companion (`mod.rs`, `http.rs`, `api.rs`, `security.rs`, `assets/`), guarded by per-session bearer/cookie auth, strict `Host`/`Origin`/`Sec-Fetch-Site` checks, and `web_model.rs` BFS invariants.

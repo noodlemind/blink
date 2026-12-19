@@ -1,9 +1,18 @@
 import { spawnSync } from 'node:child_process';
+import os from 'node:os';
 
 export function launchNative(binary, args, options = {}) {
   const spawn = options.spawnSync || spawnSync;
   const reportError = options.reportError || console.error;
-  const result = spawn(binary, args, { stdio: 'inherit' });
+  const ignoreSigint = () => {};
+
+  process.on('SIGINT', ignoreSigint);
+  let result;
+  try {
+    result = spawn(binary, args, { stdio: 'inherit' });
+  } finally {
+    process.removeListener('SIGINT', ignoreSigint);
+  }
 
   if (result.error) {
     reportError(`blink: failed to start native binary: ${result.error.message}`);
@@ -11,8 +20,8 @@ export function launchNative(binary, args, options = {}) {
   }
 
   if (result.signal) {
-    reportError(`blink: native binary terminated by ${result.signal}`);
-    return 1;
+    const sigNum = os.constants.signals[result.signal];
+    return typeof sigNum === 'number' ? 128 + sigNum : 1;
   }
 
   if (typeof result.status !== 'number') {

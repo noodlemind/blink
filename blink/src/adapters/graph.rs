@@ -1,15 +1,21 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use blink_core::frontmatter::{
+    encode_yaml_scalar, parse_yaml_frontmatter_strict, ParsedFrontmatter, YamlValue,
+};
+use blink_core::fs_safe::{read_to_string_contained, write_file_atomic_contained};
+use blink_core::lock::FileLock;
 use blink_core::markdown::{
     extract_links, extract_title, file_date, normalize_node_key, note_stem_title, parse_blocks,
-    parse_entries, parse_frontmatter, strip_bullet_prefix,
+    parse_entries, strip_bullet_prefix,
 };
 #[cfg(not(feature = "sqlite-index"))]
-use blink_core::markdown::{is_zettel_content, leading_spaces, unwrap_node_target};
-use blink_core::{CoreError, LinkKind, MutatePort, Mutation, ReadPort, ReadRequest};
+use blink_core::markdown::{
+    is_zettel_content, leading_spaces, parse_frontmatter, unwrap_node_target,
+};
+use blink_core::{CoreError, LinkKind, MutatePort, Mutation, NotebookPaths, ReadPort, ReadRequest};
 use chrono::NaiveDate;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,14 +401,21 @@ pub fn unlinked_references_markdown(
             continue;
         }
         let content = reader.read(&ReadRequest::file(&file))?.body;
+        let body_start = if is_zettel_content(&content, &file) {
+            parse_frontmatter(&content).1
+        } else {
+            0
+        };
         let blocks = parse_blocks(&content, &file);
         let mut in_fence = false;
-        for (idx, line) in content.lines().enumerate() {
-            if line.trim_start().starts_with("```") {
+        for (idx, line) in content.lines().enumerate().skip(body_start) {
+            let trimmed = line.trim_start();
+            let after_bullet = strip_bullet_prefix(trimmed).map_or(trimmed, str::trim_start);
+            if after_bullet.starts_with("```") {
                 in_fence = !in_fence;
                 continue;
             }
-            if in_fence || line.trim_start().starts_with('#') {
+            if in_fence || is_markdown_heading(line) {
                 continue;
             }
             let line_no = (idx + 1) as u32;
@@ -430,6 +443,16 @@ pub fn unlinked_references_markdown(
         }
     }
     Ok(hits)
+}
+
+#[cfg(not(feature = "sqlite-index"))]
+fn is_markdown_heading(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 {
+        return false;
+    }
+    matches!(trimmed.as_bytes().get(hashes), None | Some(b' ' | b'\t'))
 }
 
 #[cfg(not(feature = "sqlite-index"))]
@@ -484,43 +507,80 @@ fn line_is_unlinked_match(line: &str, term: &str, canonical: &str, aliases: &[St
 }
 
 /// Add `alias` to a Zettel Markdown note's YAML frontmatter atomically, avoiding duplicates
-/// while preserving all existing frontmatter keys, ordering, and comments.
-pub fn add_alias_to_note_file(path: &Path, alias: &str) -> io::Result<Vec<String>> {
+/// while preserving all existing frontmatter keys, ordering, comments, and `---`/`...` fences.
+pub fn add_alias_to_note_file(
+    paths: &NotebookPaths,
+    path: &Path,
+    alias: &str,
+) -> Result<Vec<String>, CoreError> {
     let clean = alias.trim();
     if clean.is_empty() || clean.contains('\n') || clean.contains('\r') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "alias cannot be empty or multiline",
+        return Err(CoreError::InvalidInput(
+            "alias cannot be empty or multiline".into(),
         ));
     }
-    let raw = fs::read_to_string(path)?;
-    let (mut fm, _) = parse_frontmatter(&raw);
-    let canonical_title = fm.title.clone().unwrap_or_else(|| note_stem_title(path));
-    let clean_norm = normalize_node_key(clean);
-    if normalize_node_key(&canonical_title) == clean_norm
-        || fm
-            .aliases
-            .iter()
-            .any(|existing| normalize_node_key(existing) == clean_norm)
-    {
-        return Ok(fm.aliases);
-    }
-    fm.aliases.push(clean.to_string());
 
-    let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-    let items: Vec<String> = fm.aliases.iter().map(|a| yaml_scalar(a)).collect();
-    let aliases_line = format!("aliases: [{}]", items.join(", "));
-    let lines: Vec<&str> = raw.lines().collect();
+    let _lock = FileLock::acquire(&paths.lock_file())?;
+    let validated = paths.validate_notebook_path(path)?;
+    let rel_path = paths.rel_path(&validated)?;
+    let raw = read_to_string_contained(&paths.notebook_dir, &validated)?;
+
+    let has_bom = raw.starts_with('\u{FEFF}');
+    let raw_no_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    let newline = if raw_no_bom.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let lines: Vec<&str> = raw_no_bom.lines().collect();
 
     let end_idx = if lines.first().map(|l| l.trim()) == Some("---") {
         lines
             .iter()
             .enumerate()
             .skip(1)
-            .find_map(|(idx, l)| (l.trim() == "---").then_some(idx))
+            .find_map(|(idx, l)| matches!(l.trim(), "---" | "...").then_some(idx))
     } else {
         None
     };
+
+    let yaml_fm: ParsedFrontmatter = if let Some(end) = end_idx {
+        let mut normalized_fm = String::from("---\n");
+        for l in &lines[1..end] {
+            normalized_fm.push_str(l);
+            normalized_fm.push('\n');
+        }
+        normalized_fm.push_str("---\n");
+        parse_yaml_frontmatter_strict(&normalized_fm)?
+    } else {
+        ParsedFrontmatter::default()
+    };
+
+    if crate::engine::doc::is_sealed_frontmatter(&yaml_fm) {
+        return Err(CoreError::Conflict(format!(
+            "document {rel_path} is sealed and cannot be modified in place"
+        )));
+    }
+
+    let mut aliases = yaml_fm.aliases();
+    let canonical_title = yaml_fm
+        .title()
+        .unwrap_or_else(|| note_stem_title(&validated));
+    let clean_norm = normalize_node_key(clean);
+    if normalize_node_key(&canonical_title) == clean_norm
+        || aliases
+            .iter()
+            .any(|existing| normalize_node_key(existing) == clean_norm)
+    {
+        return Ok(aliases);
+    }
+    aliases.push(clean.to_string());
+
+    let items: Vec<String> = aliases
+        .iter()
+        .map(|a| encode_yaml_scalar(&YamlValue::String(a.clone())))
+        .collect();
+    let aliases_line = format!("aliases: [{}]", items.join(", "));
 
     let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 4);
     if let Some(end) = end_idx {
@@ -566,7 +626,10 @@ pub fn add_alias_to_note_file(path: &Path, alias: &str) -> io::Result<Vec<String
         }
     } else {
         out_lines.push("---".to_string());
-        out_lines.push(format!("title: {}", yaml_scalar(&canonical_title)));
+        out_lines.push(format!(
+            "title: {}",
+            encode_yaml_scalar(&YamlValue::String(canonical_title))
+        ));
         out_lines.push(aliases_line);
         out_lines.push("---".to_string());
         for line in lines {
@@ -574,41 +637,18 @@ pub fn add_alias_to_note_file(path: &Path, alias: &str) -> io::Result<Vec<String
         }
     }
 
-    let mut out = out_lines.join(newline);
-    if raw.ends_with('\n') || out_lines.is_empty() {
+    let mut out = String::with_capacity(raw.len() + 64);
+    if has_bom {
+        out.push('\u{FEFF}');
+    }
+    out.push_str(&out_lines.join(newline));
+    if raw_no_bom.ends_with('\n') || out_lines.is_empty() {
         out.push_str(newline);
     }
 
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "note path has no parent directory",
-        )
-    })?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(out.as_bytes())?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
+    write_file_atomic_contained(&paths.notebook_dir, &validated, out.as_bytes(), false)?;
 
-    Ok(fm.aliases)
-}
-
-fn yaml_scalar(raw: &str) -> String {
-    let needs_quotes = raw.is_empty()
-        || raw.contains(':')
-        || raw.contains('#')
-        || raw.contains('"')
-        || raw.contains('\'')
-        || raw.contains('[')
-        || raw.contains(']')
-        || raw.contains(',')
-        || raw.starts_with(' ')
-        || raw.ends_with(' ');
-    if needs_quotes {
-        format!("\"{}\"", raw.replace('\\', "\\\\").replace('"', "\\\""))
-    } else {
-        raw.to_string()
-    }
+    Ok(aliases)
 }
 
 fn file_display_label(path: &std::path::Path) -> String {
@@ -662,7 +702,6 @@ pub fn extract_urls(text: &str) -> Vec<(String, Option<String>)> {
     let clean_text = strip_code_blocks_for_urls(text);
     let mut masked = clean_text.clone();
 
-    // Pass 1: Markdown links `[label](https?://...)` with balanced parentheses
     let mut search_from = 0usize;
     while let Some(rel_open) = masked[search_from..].find('[') {
         let open = search_from + rel_open;
@@ -716,7 +755,6 @@ pub fn extract_urls(text: &str) -> Vec<(String, Option<String>)> {
         }
     }
 
-    // Pass 2: bare `https://` / `http://` URLs in remaining text
     let mut idx = 0usize;
     while idx < masked.len() {
         let rest = &masked[idx..];
@@ -793,6 +831,7 @@ pub fn list_saved_links(
             continue;
         };
         let source_label = file_display_label(&file);
+        let fenced_lines = collect_fenced_lines(&read.body);
         let entries = parse_entries(&read.body, &file);
         let entry_map: HashMap<&str, &blink_core::Entry> =
             entries.iter().map(|e| (e.docid.as_str(), e)).collect();
@@ -801,6 +840,9 @@ pub fn list_saved_links(
             blocks.iter().map(|b| (b.line, b.text.as_str())).collect();
 
         for block in &blocks {
+            if fenced_lines.contains(&block.line) {
+                continue;
+            }
             let urls = extract_urls(&block.text);
             if urls.is_empty() {
                 continue;
@@ -868,6 +910,24 @@ fn strip_urls_for_context(text: &str) -> String {
         cleaned = cleaned.replace(&url, "");
     }
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn collect_fenced_lines(text: &str) -> HashSet<u32> {
+    let mut fenced = HashSet::new();
+    let mut in_fence = false;
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        let after_bullet = strip_bullet_prefix(trimmed).map_or(trimmed, str::trim_start);
+        if after_bullet.starts_with("```") {
+            fenced.insert((idx + 1) as u32);
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            fenced.insert((idx + 1) as u32);
+        }
+    }
+    fenced
 }
 
 /// Atomically convert an unlinked reference into an explicit `[[wikilink]]` via CAS `ReplaceLine`.
@@ -1083,6 +1143,8 @@ mod tests {
     #[test]
     fn add_alias_preserves_custom_frontmatter_and_comments() {
         let dir = tempfile::tempdir().unwrap();
+        let paths = NotebookPaths::new(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path()).unwrap();
         let path = dir.path().join("note.md");
         fs::write(
             &path,
@@ -1090,7 +1152,7 @@ mod tests {
         )
         .unwrap();
 
-        let aliases = add_alias_to_note_file(&path, "SSO").unwrap();
+        let aliases = add_alias_to_note_file(&paths, &path, "SSO").unwrap();
         assert_eq!(aliases, vec!["OAuth", "SSO"]);
         let updated = fs::read_to_string(&path).unwrap();
         assert!(updated.contains("# custom header comment"));
@@ -1098,6 +1160,37 @@ mod tests {
         assert!(updated.contains("aliases: [OAuth, SSO]"));
         assert!(updated.contains("tags: [security]"));
         assert!(updated.ends_with("Body text.\n"));
+    }
+
+    #[test]
+    fn add_alias_rejects_sealed_and_preserves_dotdotdot_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = NotebookPaths::new(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path()).unwrap();
+        let dot_path = dir.path().join("dot.md");
+        {
+            use std::io::Write;
+            fs::File::create(&dot_path)
+                .unwrap()
+                .write_all(b"---\ntitle: Dot Note\n...\n\nBody.\n")
+                .unwrap();
+        }
+        let aliases = add_alias_to_note_file(&paths, &dot_path, "yes").unwrap();
+        assert_eq!(aliases, vec!["yes"]);
+        let updated = fs::read_to_string(&dot_path).unwrap();
+        assert!(updated.contains("aliases: [\"yes\"]"));
+        assert!(updated.contains("\n...\n"));
+
+        let sealed_path = dir.path().join("sealed.md");
+        {
+            use std::io::Write;
+            fs::File::create(&sealed_path)
+                .unwrap()
+                .write_all(b"---\ntitle: Sealed\nsealed: true\n...\n\nBody.\n")
+                .unwrap();
+        }
+        let err = add_alias_to_note_file(&paths, &sealed_path, "Alias").unwrap_err();
+        assert!(matches!(err, CoreError::Conflict(_)));
     }
 
     #[test]

@@ -65,6 +65,42 @@ test('renderHomebrewFormula rejects invalid version or SHA-256 digests', () => {
     }),
     /invalid SHA-256/,
   );
+
+  for (const badHomepage of [
+    'http://github.com/noodlemind/blink',
+    'https://github.com/noodlemind/blink" + eval',
+    'https://github.com/noodlemind/blink#frag',
+    'https://github.com/noodlemind/blink\\n',
+  ]) {
+    assert.throws(
+      () => renderHomebrewFormula({
+        version: '0.13.0',
+        homepage: badHomepage,
+        sha256MacosArm64: SAMPLE_ARM,
+        sha256MacosX64: SAMPLE_INTEL,
+        sha256LinuxX64: SAMPLE_LINUX,
+      }),
+      /invalid homepage URL/,
+    );
+  }
+
+  for (const badRepo of [
+    'noodlemind',
+    'noodlemind/blink/extra',
+    'noodlemind/blink"injection',
+    '../noodlemind/blink',
+  ]) {
+    assert.throws(
+      () => renderHomebrewFormula({
+        version: '0.13.0',
+        releaseRepo: badRepo,
+        sha256MacosArm64: SAMPLE_ARM,
+        sha256MacosX64: SAMPLE_INTEL,
+        sha256LinuxX64: SAMPLE_LINUX,
+      }),
+      /invalid releaseRepo/,
+    );
+  }
 });
 
 test('parseSha256Sums and CLI --sums render Formula/blink.rb cleanly', () => {

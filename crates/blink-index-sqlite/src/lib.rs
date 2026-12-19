@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use blink_core::frontmatter::parse_yaml_frontmatter;
+use blink_core::frontmatter::{parse_yaml_frontmatter, ParsedFrontmatter};
 use blink_core::fs_safe::compute_rev;
 use blink_core::markdown::{
     extract_links, file_date, is_zettel_content, normalize_node_key, note_stem_title, parse_blocks,
-    parse_entries, parse_frontmatter, unwrap_node_target,
+    parse_entries, unwrap_node_target,
 };
 use blink_core::{
-    CoreError, DerivedIndex, FindHit, FindPort, FindQuery, FindScope, LinkKind, ReadPort,
+    CoreError, DerivedIndex, Entry, FindHit, FindPort, FindQuery, FindScope, LinkKind, ReadPort,
     ReadRequest,
 };
 use rusqlite::types::Value as SqlValue;
@@ -27,6 +27,8 @@ pub use parsers::{
 };
 pub use store::{sanitize_fts_query, SCHEMA_VERSION};
 pub use types::*;
+
+pub type DocHitWithMeta = (FindHit, String, Option<String>, String);
 
 use parsers::{
     collect_fenced_lines, collect_immediate_children_str, index_file_meetings_conn,
@@ -183,11 +185,15 @@ impl SqliteIndex {
         }
 
         let mut report = SyncReport::default();
+        let tx = store.conn.unchecked_transaction()?;
+        let mut affected_keys: HashSet<String> = HashSet::new();
 
         for old_path in existing.keys() {
             if !disk_map.contains_key(old_path) {
-                store.delete_file_rows(old_path)?;
-                store.delete_file_meta(old_path)?;
+                collect_node_keys_for_path(&tx, old_path, &mut affected_keys)?;
+                delete_file_rows_conn(&tx, old_path)?;
+                tx.prepare_cached("DELETE FROM indexed_files WHERE path = ?1")?
+                    .execute(params![old_path])?;
                 report.files_removed += 1;
             }
         }
@@ -197,14 +203,16 @@ impl SqliteIndex {
                 old_m != *mtime_ns || old_c != *ctime_ns || old_s != *size_bytes
             });
             if needs_update {
-                index_single_file(store, reader, path, *mtime_ns, *ctime_ns, *size_bytes)?;
+                collect_node_keys_for_path(&tx, path_str, &mut affected_keys)?;
+                index_single_file_conn(&tx, reader, path, *mtime_ns, *ctime_ns, *size_bytes)?;
                 report.files_reindexed += 1;
             }
         }
 
         if report.files_removed > 0 || report.files_reindexed > 0 {
-            store.prune_orphan_virtual_nodes()?;
-            resolve_edge_destinations_conn(&store.conn)?;
+            reconcile_affected_nodes_conn(&tx, reader, &affected_keys)?;
+            prune_orphan_virtual_nodes_conn(&tx)?;
+            resolve_edge_destinations_conn(&tx)?;
             blink_core::trace::emit(
                 "index.sync",
                 None,
@@ -214,6 +222,7 @@ impl SqliteIndex {
                 ),
             );
         }
+        tx.commit()?;
 
         state.last_sync = Some(Instant::now());
         Ok(report)
@@ -433,7 +442,6 @@ impl SqliteIndex {
             let mut seen_edges: HashSet<(String, u32, String, String)> = HashSet::new();
             let mut out = Vec::new();
 
-            // Seed with canonical rel_path, stable_id, and normalized title if resolvable, plus raw target & normalized key.
             if let Some(rel) = resolve_file_rel_conn(&store.conn, trimmed)? {
                 if seen_nodes.insert(rel.clone()) {
                     frontier.push(rel.clone());
@@ -488,13 +496,13 @@ impl SqliteIndex {
                 }
             };
 
+            let mut stmt = store.conn.prepare(sql)?;
             for _ in 0..max_depth {
                 if frontier.is_empty() {
                     break;
                 }
                 let mut next_frontier = Vec::new();
                 for node in &frontier {
-                    let mut stmt = store.conn.prepare(sql)?;
                     let rows = stmt.query_map(params![node], |row| {
                         Ok(IndexedEdge {
                             src_path: row.get(0)?,
@@ -676,12 +684,12 @@ impl SqliteIndex {
 
             let mut out = Vec::new();
             let mut seen = HashSet::new();
+            let mut stmt = store.conn.prepare(
+                "SELECT src_path FROM edges
+                 WHERE kind = 'fm:supersedes' AND (dst = ?1 OR dst_path = ?1)
+                 ORDER BY src_path ASC",
+            )?;
             for cand in &candidates {
-                let mut stmt = store.conn.prepare(
-                    "SELECT src_path FROM edges
-                     WHERE kind = 'fm:supersedes' AND (dst = ?1 OR dst_path = ?1)
-                     ORDER BY src_path ASC",
-                )?;
                 let rows = stmt.query_map(params![cand], |row| row.get::<_, String>(0))?;
                 for r in rows {
                     let s = r?;
@@ -728,6 +736,22 @@ impl SqliteIndex {
         self.with_synced_store(reader, |store| Ok(store.get_by_docid(docid)?))
     }
 
+    pub fn get_by_docid_with_meta(
+        &self,
+        reader: &dyn ReadPort,
+        docid: &str,
+    ) -> Result<Option<DocHitWithMeta>, IndexError> {
+        self.with_synced_store(reader, |store| {
+            let Some(hit) = store.get_by_docid(docid)? else {
+                return Ok(None);
+            };
+            let Some((rel_path, stable_id, rev)) = store.get_file_meta_by_path(&hit.path)? else {
+                return Ok(None);
+            };
+            Ok(Some((hit, rel_path, stable_id, rev)))
+        })
+    }
+
     pub fn list_nodes(
         &self,
         reader: &dyn ReadPort,
@@ -755,8 +779,7 @@ impl SqliteIndex {
         aliases: &[String],
     ) -> Result<Vec<BacklinkHit>, IndexError> {
         self.with_synced_store(reader, |store| {
-            let mut cache = HashMap::new();
-            linked_references_with_store(store, reader, title, aliases, &mut cache)
+            linked_references_with_store(store, title, aliases)
         })
     }
 
@@ -772,7 +795,7 @@ impl SqliteIndex {
             return Ok(Vec::new());
         }
         self.with_synced_store(reader, |store| {
-            unlinked_references_with_store(store, reader, title, aliases, exclude_path, limit)
+            unlinked_references_with_store(store, title, aliases, exclude_path, limit)
         })
     }
 
@@ -783,26 +806,29 @@ impl SqliteIndex {
         unlinked_limit: u32,
     ) -> Result<NodeBundle, IndexError> {
         self.with_synced_store(reader, |store| {
-            let Some(node) = store.resolve_node(target)? else {
-                return Ok((None, Vec::new(), Vec::new()));
+            let clean = unwrap_node_target(target);
+            let node_opt = store.resolve_node(clean)?;
+            let (title, aliases, exclude_path) = match &node_opt {
+                Some(node) => (
+                    node.title.as_str(),
+                    node.aliases.as_slice(),
+                    node.path.as_deref(),
+                ),
+                None => (clean, &[][..], None),
             };
-            let mut cache = HashMap::new();
-            let linked = linked_references_with_store(
-                store,
-                reader,
-                &node.title,
-                &node.aliases,
-                &mut cache,
-            )?;
+            let linked = if node_opt.is_some() {
+                linked_references_with_store(store, title, aliases)?
+            } else {
+                Vec::new()
+            };
             let unlinked = unlinked_references_with_store(
                 store,
-                reader,
-                &node.title,
-                &node.aliases,
-                node.path.as_deref(),
+                title,
+                aliases,
+                exclude_path,
                 unlinked_limit,
             )?;
-            Ok((Some(node), linked, unlinked))
+            Ok((node_opt, linked, unlinked))
         })
     }
 
@@ -816,24 +842,18 @@ impl SqliteIndex {
             return Ok(Vec::new());
         }
         self.with_synced_store(reader, |store| {
-            let mut cache = HashMap::new();
             let mut hits = if let Some(node) = store.resolve_node(node_key)? {
-                linked_references_with_store(store, reader, &node.title, &node.aliases, &mut cache)?
+                linked_references_with_store(store, &node.title, &node.aliases)?
             } else {
                 let matching = store.list_nodes(node_key, 10)?;
                 if matching.is_empty() {
-                    linked_references_with_store(store, reader, node_key, &[], &mut cache)?
+                    linked_references_with_store(store, node_key, &[])?
                 } else {
                     let mut collected = Vec::new();
                     let mut seen = HashSet::new();
                     for node in matching {
-                        for hit in linked_references_with_store(
-                            store,
-                            reader,
-                            &node.title,
-                            &node.aliases,
-                            &mut cache,
-                        )? {
+                        for hit in linked_references_with_store(store, &node.title, &node.aliases)?
+                        {
                             if seen.insert((hit.source_path.clone(), hit.source_line)) {
                                 collected.push(hit);
                             }
@@ -924,36 +944,36 @@ impl SqliteIndex {
             } else {
                 read_res.rev
             };
+            let parsed_fm = parse_yaml_frontmatter(&content);
             let entries = parse_entries(&content, &file);
             let path_str = file.to_string_lossy().to_string();
             let (mtime_ns, ctime_ns, size_bytes) = file_fingerprint(&file)?;
 
             for entry in &entries {
-                tx.execute(
-                    "INSERT INTO documents (docid, path, title, body, line_start, line_end, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        entry.docid,
-                        path_str,
-                        entry.title,
-                        entry.body,
-                        entry.line_start,
-                        entry.line_end,
-                        entry.created_at,
-                    ],
-                )?;
+                insert_entry_conn(&tx, entry)?;
                 total += 1;
             }
 
-            index_file_graph_tx(
-                &tx, &file, &path_str, &rel_path, &rev, &content, mtime_ns, size_bytes,
+            index_file_graph_conn(
+                &tx,
+                FileGraphInput {
+                    path: &file,
+                    path_str: &path_str,
+                    rel_path: &rel_path,
+                    rev: &rev,
+                    content: &content,
+                    entries: &entries,
+                    parsed_fm: &parsed_fm,
+                    mtime_ns,
+                    size_bytes,
+                },
             )?;
 
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT OR REPLACE INTO indexed_files (path, mtime_ns, ctime_ns, size_bytes)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![path_str, mtime_ns, ctime_ns, size_bytes],
-            )?;
+            )?
+            .execute(params![path_str, mtime_ns, ctime_ns, size_bytes])?;
         }
 
         resolve_edge_destinations_conn(&tx)?;
@@ -1001,21 +1021,29 @@ impl DerivedIndex for SqliteIndex {
         let path_str = path.to_string_lossy().to_string();
         if !path.exists() {
             let tx = store.conn.unchecked_transaction()?;
+            let mut affected_keys = HashSet::new();
+            collect_node_keys_for_path(&tx, &path_str, &mut affected_keys)?;
             delete_file_rows_conn(&tx, &path_str)?;
             tx.execute(
                 "DELETE FROM indexed_files WHERE path = ?1",
                 params![path_str],
             )?;
+            reconcile_affected_nodes_conn(&tx, reader, &affected_keys)?;
+            prune_orphan_virtual_nodes_conn(&tx)?;
+            resolve_edge_destinations_conn(&tx)?;
             tx.commit()?;
-            store.prune_orphan_virtual_nodes()?;
-            resolve_edge_destinations_conn(&store.conn)?;
             return Ok(0);
         }
 
         let (mtime_ns, ctime_ns, size_bytes) = file_fingerprint(path)?;
-        let n = index_single_file(store, reader, path, mtime_ns, ctime_ns, size_bytes)?;
-        store.prune_orphan_virtual_nodes()?;
-        resolve_edge_destinations_conn(&store.conn)?;
+        let tx = store.conn.unchecked_transaction()?;
+        let mut affected_keys = HashSet::new();
+        collect_node_keys_for_path(&tx, &path_str, &mut affected_keys)?;
+        let n = index_single_file_conn(&tx, reader, path, mtime_ns, ctime_ns, size_bytes)?;
+        reconcile_affected_nodes_conn(&tx, reader, &affected_keys)?;
+        prune_orphan_virtual_nodes_conn(&tx)?;
+        resolve_edge_destinations_conn(&tx)?;
+        tx.commit()?;
         Ok(n)
     }
 
@@ -1037,17 +1065,20 @@ impl DerivedIndex for SqliteIndex {
 
 fn linked_references_with_store(
     store: &Store,
-    _reader: &dyn ReadPort,
     title: &str,
     aliases: &[String],
-    _cache: &mut HashMap<PathBuf, Vec<String>>,
 ) -> Result<Vec<BacklinkHit>, IndexError> {
     store.linked_references(title, aliases).map_err(Into::into)
 }
 
+fn is_eligible_unlinked_term(raw: &str) -> bool {
+    let t = raw.trim();
+    let count = t.chars().count();
+    count >= 3 || (count == 2 && t.chars().all(|c| c.is_ascii_uppercase()))
+}
+
 fn unlinked_references_with_store(
     store: &Store,
-    _reader: &dyn ReadPort,
     title: &str,
     aliases: &[String],
     exclude_path: Option<&Path>,
@@ -1057,11 +1088,11 @@ fn unlinked_references_with_store(
         return Ok(Vec::new());
     }
     let mut terms: Vec<String> = Vec::new();
-    if title.trim().chars().count() >= 3 {
+    if is_eligible_unlinked_term(title) {
         terms.push(title.trim().to_string());
     }
     for alias in aliases {
-        if alias.trim().chars().count() >= 3 {
+        if is_eligible_unlinked_term(alias) {
             terms.push(alias.trim().to_string());
         }
     }
@@ -1092,10 +1123,12 @@ fn unlinked_references_with_store(
                     continue;
                 }
                 let line_no = doc.line_start + idx as u32;
-                if !seen_lines.insert((doc.path.clone(), line_no)) {
+                let line_key = (doc.path.clone(), line_no);
+                if seen_lines.contains(&line_key) {
                     continue;
                 }
                 if line_contains_unlinked_term(line, &term, title, aliases) {
+                    seen_lines.insert(line_key);
                     hits.push(UnlinkedHit {
                         docid: doc.docid.clone(),
                         path: doc.path.clone(),
@@ -1137,8 +1170,148 @@ impl FindPort for SqliteFindAdapter<'_> {
     }
 }
 
-fn index_single_file(
-    store: &Store,
+struct FileGraphInput<'a> {
+    path: &'a Path,
+    path_str: &'a str,
+    rel_path: &'a str,
+    rev: &'a str,
+    content: &'a str,
+    entries: &'a [Entry],
+    parsed_fm: &'a ParsedFrontmatter,
+    mtime_ns: i64,
+    size_bytes: i64,
+}
+
+fn collect_node_keys_for_path(
+    conn: &Connection,
+    path: &str,
+    out: &mut HashSet<String>,
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare_cached("SELECT norm_key FROM nodes WHERE path = ?1")?;
+    let rows = stmt.query_map(params![path], |row| row.get::<_, String>(0))?;
+    for r in rows {
+        out.insert(r?);
+    }
+    Ok(())
+}
+
+fn prune_orphan_virtual_nodes_conn(conn: &Connection) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "DELETE FROM nodes
+         WHERE kind = 'virtual'
+           AND NOT EXISTS (
+               SELECT 1 FROM links WHERE links.target_norm = nodes.norm_key
+           )",
+    )?
+    .execute([])?;
+    Ok(())
+}
+
+fn reconcile_affected_nodes_conn(
+    conn: &Connection,
+    reader: &dyn ReadPort,
+    affected_keys: &HashSet<String>,
+) -> Result<(), IndexError> {
+    if affected_keys.is_empty() {
+        return Ok(());
+    }
+    let mut missing_keys = Vec::new();
+    {
+        let mut check_stmt = conn.prepare_cached(
+            "SELECT 1 FROM nodes WHERE norm_key = ?1 AND kind != 'virtual' LIMIT 1",
+        )?;
+        for key in affected_keys {
+            let exists: bool = check_stmt.query_row(params![key], |_| Ok(())).is_ok();
+            if !exists {
+                missing_keys.push(key.clone());
+            }
+        }
+    }
+    if missing_keys.is_empty() {
+        return Ok(());
+    }
+
+    let missing_set: HashSet<String> = missing_keys.iter().cloned().collect();
+    let mut restored_keys: HashSet<String> = HashSet::new();
+    let mut candidate_files: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt =
+            conn.prepare_cached("SELECT path, title FROM files ORDER BY rel_path ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (p, t) = row?;
+            let nk = normalize_node_key(&t);
+            if missing_set.contains(&nk) {
+                candidate_files.push((p, nk));
+            }
+        }
+    }
+
+    for (path_str, nk) in candidate_files {
+        if restored_keys.contains(&nk) {
+            continue;
+        }
+        let path = PathBuf::from(&path_str);
+        let Ok(read_res) = reader.read(&ReadRequest::file(&path)) else {
+            continue;
+        };
+        if is_zettel_content(&read_res.body, &path) {
+            let fm = parse_yaml_frontmatter(&read_res.body);
+            let title = fm.title().unwrap_or_else(|| {
+                read_res
+                    .body
+                    .lines()
+                    .skip(fm.body_start_line)
+                    .find_map(|l| l.trim().strip_prefix("# ").map(|t| t.trim().to_string()))
+                    .unwrap_or_else(|| note_stem_title(&path))
+            });
+            let aliases_joined = fm.aliases().join("\n");
+            conn.prepare_cached(
+                "INSERT OR REPLACE INTO nodes (norm_key, zettel_id, title, kind, path, aliases)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![
+                nk,
+                fm.id(),
+                title,
+                NodeKind::Zettel.as_str(),
+                path_str,
+                aliases_joined,
+            ])?;
+            restored_keys.insert(nk);
+        } else if let Some(date) = file_date(&path) {
+            let title = date.format("%Y-%m-%d").to_string();
+            conn.prepare_cached(
+                "INSERT OR REPLACE INTO nodes (norm_key, zettel_id, title, kind, path, aliases)
+                 VALUES (?1, NULL, ?2, ?3, ?4, '')",
+            )?
+            .execute(params![nk, title, NodeKind::Daily.as_str(), path_str])?;
+            restored_keys.insert(nk);
+        }
+    }
+
+    let mut link_stmt =
+        conn.prepare_cached("SELECT target_raw FROM links WHERE target_norm = ?1 LIMIT 1")?;
+    let mut virt_stmt = conn.prepare_cached(
+        "INSERT OR IGNORE INTO nodes (norm_key, zettel_id, title, kind, path, aliases)
+         VALUES (?1, NULL, ?2, ?3, NULL, '')",
+    )?;
+    for key in missing_keys {
+        if restored_keys.contains(&key) {
+            continue;
+        }
+        if let Ok(target_raw) = link_stmt.query_row(params![key], |row| row.get::<_, String>(0)) {
+            virt_stmt.execute(params![key, target_raw, NodeKind::Virtual.as_str()])?;
+        }
+    }
+
+    Ok(())
+}
+
+fn index_single_file_conn(
+    conn: &Connection,
     reader: &dyn ReadPort,
     path: &Path,
     mtime_ns: i64,
@@ -1154,61 +1327,54 @@ fn index_single_file(
     } else {
         read_res.rev
     };
+    let parsed_fm = parse_yaml_frontmatter(&content);
     let entries = parse_entries(&content, path);
 
-    let tx = store.conn.unchecked_transaction()?;
-    delete_file_rows_conn(&tx, &path_str)?;
+    delete_file_rows_conn(conn, &path_str)?;
     let mut total = 0u32;
     for entry in &entries {
-        insert_entry_conn(&tx, entry)?;
+        insert_entry_conn(conn, entry)?;
         total += 1;
     }
     index_file_graph_conn(
-        &tx, path, &path_str, &rel_path, &rev, &content, mtime_ns, size_bytes,
+        conn,
+        FileGraphInput {
+            path,
+            path_str: &path_str,
+            rel_path: &rel_path,
+            rev: &rev,
+            content: &content,
+            entries: &entries,
+            parsed_fm: &parsed_fm,
+            mtime_ns,
+            size_bytes,
+        },
     )?;
-    tx.execute(
+    conn.prepare_cached(
         "INSERT OR REPLACE INTO indexed_files (path, mtime_ns, ctime_ns, size_bytes)
          VALUES (?1, ?2, ?3, ?4)",
-        params![path_str, mtime_ns, ctime_ns, size_bytes],
-    )?;
-    tx.commit()?;
+    )?
+    .execute(params![path_str, mtime_ns, ctime_ns, size_bytes])?;
     Ok(total)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn index_file_graph_tx(
-    tx: &rusqlite::Transaction<'_>,
-    path: &Path,
-    path_str: &str,
-    rel_path: &str,
-    rev: &str,
-    content: &str,
-    mtime_ns: i64,
-    size_bytes: i64,
-) -> rusqlite::Result<()> {
-    index_file_graph_conn(
-        tx, path, path_str, rel_path, rev, content, mtime_ns, size_bytes,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn index_file_graph_conn(
-    conn: &Connection,
-    path: &Path,
-    path_str: &str,
-    rel_path: &str,
-    rev: &str,
-    content: &str,
-    mtime_ns: i64,
-    size_bytes: i64,
-) -> rusqlite::Result<()> {
-    let entries = parse_entries(content, path);
+fn index_file_graph_conn(conn: &Connection, input: FileGraphInput<'_>) -> rusqlite::Result<()> {
+    let FileGraphInput {
+        path,
+        path_str,
+        rel_path,
+        rev,
+        content,
+        entries,
+        parsed_fm,
+        mtime_ns,
+        size_bytes,
+    } = input;
     let is_zettel = is_zettel_content(content, path);
-    let parsed_fm = parse_yaml_frontmatter(content);
-    let (fm, fm_body_start) = if is_zettel {
-        parse_frontmatter(content)
+    let fm_body_start = if is_zettel {
+        parsed_fm.body_start_line
     } else {
-        (Default::default(), parsed_fm.body_start_line)
+        0
     };
 
     let file_title = parsed_fm.title().unwrap_or_else(|| {
@@ -1229,139 +1395,137 @@ fn index_file_graph_conn(
     let fm_json = parsed_fm.to_json_string();
     let stable_id = parsed_fm.id();
 
-    conn.execute(
+    conn.prepare_cached(
         "INSERT OR REPLACE INTO files (path, rel_path, stable_id, rev, title, body, fm_text, fm_json, mtime_ns, size_bytes)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            path_str,
-            rel_path,
-            stable_id,
-            rev,
-            file_title,
-            file_body,
-            fm_text,
-            fm_json,
-            mtime_ns,
-            size_bytes,
-        ],
-    )?;
+    )?
+    .execute(params![
+        path_str,
+        rel_path,
+        stable_id,
+        rev,
+        file_title,
+        file_body,
+        fm_text,
+        fm_json,
+        mtime_ns,
+        size_bytes,
+    ])?;
 
-    for (key, val) in &parsed_fm.entries {
-        let scalars = val.scalar_strings();
-        for (ord, (scalar_val, val_type)) in scalars.iter().enumerate() {
-            conn.execute(
-                "INSERT OR REPLACE INTO fm_scalar (path, key, value, value_type, ord)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![rel_path, key, scalar_val, val_type, ord as i64],
-            )?;
+    {
+        let mut fm_stmt = conn.prepare_cached(
+            "INSERT OR REPLACE INTO fm_scalar (path, key, value, value_type, ord)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        let mut edge_stmt = conn.prepare_cached(
+            "INSERT OR IGNORE INTO edges (src_path, src_line, kind, dst, dst_path)
+             VALUES (?1, 0, ?2, ?3, NULL)",
+        )?;
+        for (key, val) in &parsed_fm.entries {
+            let scalars = val.scalar_strings();
+            for (ord, (scalar_val, val_type)) in scalars.iter().enumerate() {
+                fm_stmt.execute(params![rel_path, key, scalar_val, val_type, ord as i64])?;
 
-            let key_lower = key.to_ascii_lowercase();
-            let trimmed_val = scalar_val.trim();
-            let extracted = extract_links(trimmed_val);
-            let mut emitted_wikilink = false;
-            for link in extracted {
-                let target_norm = normalize_node_key(&link.target);
-                if target_norm.is_empty() {
-                    continue;
+                let key_lower = key.to_ascii_lowercase();
+                let trimmed_val = scalar_val.trim();
+                let extracted = extract_links(trimmed_val);
+                let mut emitted_wikilink = false;
+                for link in extracted {
+                    let target_norm = normalize_node_key(&link.target);
+                    if target_norm.is_empty() {
+                        continue;
+                    }
+                    emitted_wikilink = true;
+                    edge_stmt.execute(params![rel_path, format!("fm:{key_lower}"), target_norm])?;
                 }
-                emitted_wikilink = true;
-                conn.execute(
-                    "INSERT OR IGNORE INTO edges (src_path, src_line, kind, dst, dst_path)
-                     VALUES (?1, 0, ?2, ?3, NULL)",
-                    params![rel_path, format!("fm:{key_lower}"), target_norm],
-                )?;
-            }
-            if key_lower == "tags" {
-                let tag_norm = normalize_node_key(trimmed_val.trim_start_matches('#'));
-                if !tag_norm.is_empty() {
-                    conn.execute(
-                        "INSERT OR IGNORE INTO edges (src_path, src_line, kind, dst, dst_path)
-                         VALUES (?1, 0, 'tag', ?2, NULL)",
-                        params![rel_path, tag_norm],
-                    )?;
-                }
-            } else if !emitted_wikilink
-                && !trimmed_val.is_empty()
-                && ((trimmed_val.ends_with(".md") && !trimmed_val.contains(char::is_whitespace))
-                    || matches!(
-                        key_lower.as_str(),
-                        "supersedes" | "superseded_by" | "parent" | "related"
-                    ))
-            {
-                let dst =
-                    if trimmed_val.ends_with(".md") && !trimmed_val.contains(char::is_whitespace) {
+                if key_lower == "tags" {
+                    let tag_norm = normalize_node_key(trimmed_val.trim_start_matches('#'));
+                    if !tag_norm.is_empty() {
+                        edge_stmt.execute(params![rel_path, "tag", tag_norm])?;
+                    }
+                } else if !emitted_wikilink
+                    && !trimmed_val.is_empty()
+                    && ((trimmed_val.ends_with(".md")
+                        && !trimmed_val.contains(char::is_whitespace))
+                        || matches!(
+                            key_lower.as_str(),
+                            "supersedes" | "superseded_by" | "parent" | "related"
+                        ))
+                {
+                    let dst = if trimmed_val.ends_with(".md")
+                        && !trimmed_val.contains(char::is_whitespace)
+                    {
                         trimmed_val.to_string()
                     } else {
                         normalize_node_key(unwrap_node_target(trimmed_val))
                     };
-                if !dst.is_empty() {
-                    conn.execute(
-                        "INSERT OR IGNORE INTO edges (src_path, src_line, kind, dst, dst_path)
-                         VALUES (?1, 0, ?2, ?3, NULL)",
-                        params![rel_path, format!("fm:{key_lower}"), dst],
-                    )?;
+                    if !dst.is_empty() {
+                        edge_stmt.execute(params![rel_path, format!("fm:{key_lower}"), dst])?;
+                    }
                 }
             }
         }
     }
 
     if is_zettel {
-        let title = fm.title.unwrap_or_else(|| {
+        let title = parsed_fm.title().unwrap_or_else(|| {
             content
                 .lines()
+                .skip(parsed_fm.body_start_line)
                 .find_map(|l| l.trim().strip_prefix("# ").map(|t| t.trim().to_string()))
                 .unwrap_or_else(|| note_stem_title(path))
         });
         let norm_key = normalize_node_key(&title);
-        let aliases_joined = fm.aliases.join("\n");
-        conn.execute(
+        let aliases_joined = parsed_fm.aliases().join("\n");
+        conn.prepare_cached(
             "INSERT OR REPLACE INTO nodes (norm_key, zettel_id, title, kind, path, aliases)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                norm_key,
-                fm.id,
-                title,
-                NodeKind::Zettel.as_str(),
-                path_str,
-                aliases_joined
-            ],
-        )?;
+        )?
+        .execute(params![
+            norm_key,
+            stable_id,
+            title,
+            NodeKind::Zettel.as_str(),
+            path_str,
+            aliases_joined
+        ])?;
 
-        if !fm.tags.is_empty() {
+        let fm_tags = parsed_fm.tags();
+        if !fm_tags.is_empty() {
             let source_docid = entries.first().map(|e| e.docid.as_str()).unwrap_or("");
-            for raw_tag in &fm.tags {
+            let mut virt_stmt = conn.prepare_cached(
+                "INSERT OR IGNORE INTO nodes (norm_key, zettel_id, title, kind, path, aliases)
+                 VALUES (?1, NULL, ?2, ?3, NULL, '')",
+            )?;
+            let mut tag_link_stmt = conn.prepare_cached(
+                "INSERT INTO links (source_docid, source_path, source_line, source_text, parent_text, target_norm, target_raw, kind)
+                 VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, 'tag')",
+            )?;
+            for raw_tag in &fm_tags {
                 let tag_title = raw_tag.trim().trim_start_matches('#').trim();
                 let tag_norm = normalize_node_key(tag_title);
                 if tag_norm.is_empty() {
                     continue;
                 }
-                conn.execute(
-                    "INSERT OR IGNORE INTO nodes (norm_key, zettel_id, title, kind, path, aliases)
-                     VALUES (?1, NULL, ?2, ?3, NULL, '')",
-                    params![tag_norm, tag_title, NodeKind::Virtual.as_str()],
-                )?;
-                conn.execute(
-                    "INSERT INTO links (source_docid, source_path, source_line, source_text, parent_text, target_norm, target_raw, kind)
-                     VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, 'tag')",
-                    params![
-                        source_docid,
-                        path_str,
-                        1u32,
-                        title,
-                        tag_norm,
-                        tag_title,
-                    ],
-                )?;
+                virt_stmt.execute(params![tag_norm, tag_title, NodeKind::Virtual.as_str()])?;
+                tag_link_stmt.execute(params![
+                    source_docid,
+                    path_str,
+                    1u32,
+                    title,
+                    tag_norm,
+                    tag_title,
+                ])?;
             }
         }
     } else if let Some(date) = file_date(path) {
         let title = date.format("%Y-%m-%d").to_string();
         let norm_key = normalize_node_key(&title);
-        conn.execute(
+        conn.prepare_cached(
             "INSERT OR REPLACE INTO nodes (norm_key, zettel_id, title, kind, path, aliases)
              VALUES (?1, NULL, ?2, ?3, ?4, '')",
-            params![norm_key, title, NodeKind::Daily.as_str(), path_str],
-        )?;
+        )?
+        .execute(params![norm_key, title, NodeKind::Daily.as_str(), path_str])?;
     }
 
     let lines: Vec<&str> = content.lines().collect();
@@ -1371,30 +1535,40 @@ fn index_file_graph_conn(
         line_map.insert(block.line, &block.text);
     }
 
-    for block in &blocks {
-        let parent_text = block
-            .parent_line
-            .and_then(|pl| line_map.get(&pl).copied())
-            .unwrap_or("");
-        let links = extract_links(&block.text);
-        if links.is_empty() {
-            continue;
-        }
-        let child_text = collect_immediate_children_str(&lines, block.line).join("\n");
-        for link in links {
-            let target_norm = normalize_node_key(&link.target);
-            if target_norm.is_empty() {
+    {
+        let mut link_stmt = conn.prepare_cached(
+            "INSERT INTO links (source_docid, source_path, source_line, source_text, parent_text, child_text, target_norm, target_raw, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        let mut edge_stmt = conn.prepare_cached(
+            "INSERT OR IGNORE INTO edges (src_path, src_line, kind, dst, dst_path)
+             VALUES (?1, ?2, ?3, ?4, NULL)",
+        )?;
+        let mut virt_stmt = conn.prepare_cached(
+            "INSERT OR IGNORE INTO nodes (norm_key, zettel_id, title, kind, path, aliases)
+             VALUES (?1, NULL, ?2, ?3, NULL, '')",
+        )?;
+        for block in &blocks {
+            let parent_text = block
+                .parent_line
+                .and_then(|pl| line_map.get(&pl).copied())
+                .unwrap_or("");
+            let links = extract_links(&block.text);
+            if links.is_empty() {
                 continue;
             }
-            let kind_str = match link.kind {
-                LinkKind::Wikilink => "wikilink",
-                LinkKind::Tag => "tag",
-                LinkKind::Mention => "mention",
-            };
-            conn.execute(
-                "INSERT INTO links (source_docid, source_path, source_line, source_text, parent_text, child_text, target_norm, target_raw, kind)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
+            let child_text = collect_immediate_children_str(&lines, block.line).join("\n");
+            for link in links {
+                let target_norm = normalize_node_key(&link.target);
+                if target_norm.is_empty() {
+                    continue;
+                }
+                let kind_str = match link.kind {
+                    LinkKind::Wikilink => "wikilink",
+                    LinkKind::Tag => "tag",
+                    LinkKind::Mention => "mention",
+                };
+                link_stmt.execute(params![
                     block.docid,
                     path_str,
                     block.line,
@@ -1404,32 +1578,26 @@ fn index_file_graph_conn(
                     target_norm,
                     link.target,
                     kind_str,
-                ],
-            )?;
-
-            conn.execute(
-                "INSERT OR IGNORE INTO edges (src_path, src_line, kind, dst, dst_path)
-                 VALUES (?1, ?2, ?3, ?4, NULL)",
-                params![rel_path, block.line, kind_str, target_norm],
-            )?;
-
-            conn.execute(
-                "INSERT OR IGNORE INTO nodes (norm_key, zettel_id, title, kind, path, aliases)
-                 VALUES (?1, NULL, ?2, ?3, NULL, '')",
-                params![target_norm, link.target, NodeKind::Virtual.as_str()],
-            )?;
+                ])?;
+                edge_stmt.execute(params![rel_path, block.line, kind_str, target_norm])?;
+                virt_stmt.execute(params![
+                    target_norm,
+                    link.target,
+                    NodeKind::Virtual.as_str()
+                ])?;
+            }
         }
     }
 
     let fenced_lines = collect_fenced_lines(&lines, fm_body_start);
 
     index_file_tasks_conn(conn, path, path_str, &lines, fm_body_start, &fenced_lines)?;
-    index_file_meetings_conn(conn, path, path_str, &lines, &entries)?;
+    index_file_meetings_conn(conn, path, path_str, &lines, entries)?;
     index_file_urls_conn(
         conn,
         path,
         path_str,
-        &entries,
+        entries,
         &blocks,
         &line_map,
         &fenced_lines,
@@ -1458,6 +1626,55 @@ mod tests {
             sanitize_fts_query("standup OR kubernetes"),
             "(\"standup\" OR \"standup\"*) OR (\"kubernetes\" OR \"kubernetes\"*)"
         );
+        assert_eq!(sanitize_fts_query("OR OR OR"), "\"\"");
+        assert_eq!(sanitize_fts_query("-neg"), "\"\"");
+        assert_eq!(
+            sanitize_fts_query("-neg alpha"),
+            "(\"alpha\" OR \"alpha\"*) NOT \"neg\""
+        );
+        assert_eq!(
+            sanitize_fts_query("alpha OR beta -gamma -delta"),
+            "((\"alpha\" OR \"alpha\"*) OR (\"beta\" OR \"beta\"*)) NOT \"gamma\" NOT \"delta\""
+        );
+    }
+
+    #[test]
+    fn whole_word_and_heading_edge_cases() {
+        assert_eq!(find_whole_word_case_insensitive("hello", ""), None);
+        assert_eq!(find_whole_word_case_insensitive("hello", "   "), None);
+        assert_eq!(
+            find_whole_word_case_insensitive("café 🚀 rust", "rust"),
+            Some((11, 15))
+        );
+        assert_eq!(find_whole_word_case_insensitive("éRust", "rust"), None);
+        assert_eq!(
+            find_whole_word_case_insensitive("café 🚀", "café"),
+            Some((0, 5))
+        );
+        assert!(!line_contains_unlinked_term(
+            "# Rust heading",
+            "Rust",
+            "Rust",
+            &[]
+        ));
+        assert!(line_contains_unlinked_term(
+            "#Rust tag line",
+            "Rust",
+            "Other",
+            &[]
+        ));
+        assert!(line_contains_unlinked_term(
+            "Using AI tools",
+            "AI",
+            "AI",
+            &[]
+        ));
+        assert!(!line_contains_unlinked_term(
+            "Lowercase it word",
+            "IT",
+            "IT",
+            &[]
+        ));
     }
 
     #[test]

@@ -1,10 +1,10 @@
 # Install a Blink release binary from github.com/noodlemind/blink.
 # Override the destination with BLINK_INSTALL_DIR (default: %LOCALAPPDATA%\blink).
-# Pin a release with BLINK_VERSION (default: latest), for example v0.8.0.
+# Pin a release with BLINK_VERSION (default: latest), for example v0.13.0.
 # Set BLINK_SKIP_CHECKSUM=1 only if you explicitly wish to bypass SHA-256 verification.
 $ErrorActionPreference = 'Stop'
 try {
-  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {
 }
 
@@ -19,11 +19,15 @@ $baseUrl = if ($version -eq 'latest') {
 $url = "$baseUrl/$asset"
 $sumsUrl = "$baseUrl/SHA256SUMS.txt"
 
+if (-not $env:BLINK_INSTALL_DIR -and -not $env:LOCALAPPDATA) {
+  throw 'LOCALAPPDATA is unset; set BLINK_INSTALL_DIR'
+}
 $destDir = if ($env:BLINK_INSTALL_DIR) { $env:BLINK_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'blink' }
 New-Item -ItemType Directory -Force -Path $destDir | Out-Null
 $dest = Join-Path $destDir 'blink.exe'
-$tmp = "$dest.download"
-$sumsTmp = "$dest.SHA256SUMS.txt"
+$runId = [guid]::NewGuid().ToString('N')
+$tmp = "$dest.$runId.download"
+$sumsTmp = "$dest.$runId.SHA256SUMS.txt"
 
 try {
   Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
@@ -56,4 +60,8 @@ try {
 }
 
 Write-Host "installed $dest"
-Write-Host "blink: add $destDir to PATH if blink is not found"
+$pathEntries = ($env:PATH -split ';') | ForEach-Object { $_.Trim().TrimEnd('\') } | Where-Object { $_ }
+$normalizedDest = $destDir.TrimEnd('\')
+if ($pathEntries -notcontains $normalizedDest) {
+  Write-Host "blink: add $destDir to PATH if blink is not found"
+}

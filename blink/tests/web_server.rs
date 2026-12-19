@@ -94,6 +94,8 @@ fn build_test_state() -> (TempDir, WebState) {
         "active".to_string(),
         None,
         "test-session-token-0123456789abcdef".to_string(),
+        "test-bootstrap-token-fedcba9876543210".to_string(),
+        "test-cookie-token-aabbccddeeff001122".to_string(),
         4173,
     );
     (tmp, state)
@@ -112,17 +114,31 @@ fn web_server_binds_loopback_and_stops_cleanly() {
     assert!(server.addr.ip().is_loopback());
     assert!(server.addr.port() > 0);
     assert!(server.url().starts_with(&server.base_url()));
-    assert!(server.url().contains("?token="));
+    assert!(server
+        .url()
+        .contains(&format!("?token={}", server.bootstrap_token)));
+    assert_ne!(server.token, server.bootstrap_token);
     server.stop();
 }
 
 #[test]
 fn web_security_headers_auth_and_csrf_guards() {
     let (_tmp, state) = build_test_state();
+    let origin = format!("http://127.0.0.1:{}", state.port);
+    let bootstrap_tok = state
+        .bootstrap_token
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("bootstrap token present");
 
     // 1. Bad Host header is rejected with 403.
     let bad_host = send_raw(&state, "GET", "/", &[("Host", "evil.example:4173")], None);
     assert_eq!(bad_host.status, 403);
+    assert_eq!(
+        bad_host.header("Content-Security-Policy"),
+        Some("default-src 'none'; frame-ancestors 'none'")
+    );
 
     // 2. Cross-site Fetch Metadata on /api/* is rejected with 403 BEFORE auth.
     let cross_site = send_raw(
@@ -134,26 +150,125 @@ fn web_security_headers_auth_and_csrf_guards() {
     );
     assert_eq!(cross_site.status, 403);
 
-    // 3. Unauthenticated /api/meta returns 401.
+    // 3. Foreign Origin on GET /api/* is rejected with 403.
+    let bad_get_origin = send_raw(
+        &state,
+        "GET",
+        "/api/meta",
+        &[
+            ("Authorization", &format!("Bearer {}", state.token)),
+            ("Origin", "https://evil.example"),
+        ],
+        None,
+    );
+    assert_eq!(bad_get_origin.status, 403);
+
+    // 4. Unauthenticated /api/meta returns 401.
     let unauth = send_raw(&state, "GET", "/api/meta", &[], None);
     assert_eq!(unauth.status, 401);
 
-    // 4. Token exchange via GET /?token=... sets HttpOnly; SameSite=Strict cookie and redirects.
-    let exchange = send_raw(
+    // 5. Long-lived token is NOT accepted via GET /?token=... URL query.
+    let url_long_tok = send_raw(
         &state,
         "GET",
         &format!("/?token={}", state.token),
         &[],
         None,
     );
+    assert_eq!(url_long_tok.status, 200);
+    assert!(url_long_tok.header("Set-Cookie").is_none());
+
+    // 6. HEAD /?token=<bootstrap_token> does not consume bootstrap token or set cookie.
+    let head_tok = send_raw(
+        &state,
+        "HEAD",
+        &format!("/?token={bootstrap_tok}"),
+        &[],
+        None,
+    );
+    assert_eq!(head_tok.status, 200);
+    assert!(head_tok.header("set-cookie").is_none());
+    assert!(head_tok.body.is_empty());
+
+    // 7. One-time bootstrap token via GET /?token=... sets cookie_token and redirects.
+    let exchange = send_raw(
+        &state,
+        "GET",
+        &format!("/?token={bootstrap_tok}"),
+        &[],
+        None,
+    );
     assert_eq!(exchange.status, 302);
     let set_cookie = exchange.header("Set-Cookie").expect("Set-Cookie header");
-    assert!(set_cookie.contains(&format!("blink_session={}", state.token)));
+    assert!(set_cookie.contains(&format!("blink_session={}", state.cookie_token)));
+    assert!(!set_cookie.contains(&state.token));
     assert!(set_cookie.contains("HttpOnly"));
     assert!(set_cookie.contains("SameSite=Strict"));
     assert!(!set_cookie.contains("Secure"));
 
-    // 5. GET / carries strict CSP nonce + Trusted Types + framing protections.
+    // Replaying the bootstrap token a second time must NOT issue a cookie.
+    let replay = send_raw(
+        &state,
+        "GET",
+        &format!("/?token={bootstrap_tok}"),
+        &[],
+        None,
+    );
+    assert_eq!(replay.status, 200);
+    assert!(replay.header("Set-Cookie").is_none());
+
+    // 8. POST /api/auth exchanges long-lived token for cookie_token; bad token/origin rejected.
+    let bad_auth_origin = send_raw(
+        &state,
+        "POST",
+        "/api/auth",
+        &[("Origin", "https://evil.example")],
+        Some(&json!({ "token": state.token }).to_string()),
+    );
+    assert_eq!(bad_auth_origin.status, 403);
+
+    let bad_auth_tok = send_raw(
+        &state,
+        "POST",
+        "/api/auth",
+        &[("Origin", &origin)],
+        Some(r#"{"token":"wrong-token"}"#),
+    );
+    assert_eq!(bad_auth_tok.status, 401);
+
+    let good_auth = send_raw(
+        &state,
+        "POST",
+        "/api/auth",
+        &[("Origin", &origin)],
+        Some(&json!({ "token": state.token }).to_string()),
+    );
+    assert_eq!(good_auth.status, 200);
+    let auth_cookie = good_auth
+        .header("Set-Cookie")
+        .expect("Set-Cookie on /api/auth");
+    assert!(auth_cookie.contains(&format!("blink_session={}", state.cookie_token)));
+
+    // 9. Bearer token and cookie token are strictly separated.
+    let bearer_with_cookie_tok = send_raw(
+        &state,
+        "GET",
+        "/api/meta",
+        &[("Authorization", &format!("Bearer {}", state.cookie_token))],
+        None,
+    );
+    assert_eq!(bearer_with_cookie_tok.status, 401);
+
+    let cookie_with_bearer_tok = send_raw(
+        &state,
+        "GET",
+        "/api/meta",
+        &[("Cookie", &format!("blink_session={}", state.token))],
+        None,
+    );
+    assert_eq!(cookie_with_bearer_tok.status, 401);
+
+    // 10. GET / carries strict CSP nonce; non-/ responses carry default-src 'none'.
     let index = send_raw(&state, "GET", "/", &[], None);
     assert_eq!(index.status, 200);
     let csp = index.header("Content-Security-Policy").expect("CSP header");
@@ -163,8 +278,19 @@ fn web_security_headers_auth_and_csrf_guards() {
     assert_eq!(index.header("X-Content-Type-Options"), Some("nosniff"));
     assert!(!index.body.contains("__BLINK_CSP_NONCE__"));
 
-    // 6. Cross-origin POST with valid cookie is rejected with 403.
-    let cookie_header = format!("blink_session={}", state.token);
+    let css = send_raw(&state, "GET", "/app.css", &[], None);
+    assert_eq!(css.status, 200);
+    assert_eq!(
+        css.header("Content-Security-Policy"),
+        Some("default-src 'none'; frame-ancestors 'none'")
+    );
+
+    let fav = send_raw(&state, "GET", "/favicon.ico", &[], None);
+    assert_eq!(fav.status, 204);
+    assert!(fav.header("Content-Length").is_none());
+
+    // 11. Cross-origin POST with valid cookie is rejected with 403.
+    let cookie_header = format!("blink_session={}", state.cookie_token);
     let cross_origin_post = send_raw(
         &state,
         "POST",
@@ -177,7 +303,7 @@ fn web_security_headers_auth_and_csrf_guards() {
     );
     assert_eq!(cross_origin_post.status, 403);
 
-    // 7. Arbitrary filesystem path notebook switching is rejected with 400.
+    // 12. Arbitrary filesystem path notebook switching is rejected with 400.
     let auth_header = format!("Bearer {}", state.token);
     let path_injection = send_raw(
         &state,
@@ -188,7 +314,7 @@ fn web_security_headers_auth_and_csrf_guards() {
     );
     assert_eq!(path_injection.status, 400);
 
-    // 8. Duplicate single-value security/framing headers return 400, and oversized header line returns 431.
+    // 13. Duplicate single-value security/framing headers return 400, and oversized header line returns 431.
     let host_val = format!("127.0.0.1:{}", state.port);
     let dup_host = send_raw(
         &state,
@@ -232,7 +358,7 @@ fn web_security_headers_auth_and_csrf_guards() {
         huge_resp.lines().next().unwrap_or("")
     );
 
-    // 9. Unauthenticated POST with disallowed Origin must fail with 403 before auth (401).
+    // 14. Unauthenticated POST with disallowed Origin fails with 403 before auth (401).
     let unauth_bad_origin = send_raw(
         &state,
         "POST",
@@ -242,7 +368,7 @@ fn web_security_headers_auth_and_csrf_guards() {
     );
     assert_eq!(unauth_bad_origin.status, 403);
 
-    // 10. HEAD / returns 200 with Content-Length > 0 and empty body; HEAD /?token=... does not set cookie.
+    // 15. HEAD / returns 200 with Content-Length > 0 and empty body.
     let head_root = send_raw(&state, "HEAD", "/", &[], None);
     assert_eq!(head_root.status, 200);
     assert!(head_root.body.is_empty());
@@ -252,17 +378,6 @@ fn web_security_headers_auth_and_csrf_guards() {
         .parse()
         .expect("numeric Content-Length");
     assert!(cl > 0);
-
-    let head_tok = send_raw(
-        &state,
-        "HEAD",
-        &format!("/?token={}", state.token),
-        &[],
-        None,
-    );
-    assert_eq!(head_tok.status, 200);
-    assert!(head_tok.header("set-cookie").is_none());
-    assert!(head_tok.body.is_empty());
 }
 
 #[test]
@@ -535,6 +650,7 @@ fn web_workflows_capture_tasks_search_nodes_cas_and_sync() {
         Some(r#"{"text":"[ ] Parent [[Alpha Protocol]] work"}"#),
     );
     assert_eq!(ref_task.status, 200);
+    let ref_note = ref_task.json();
     let child_task = send_raw(
         &state,
         "POST",
@@ -543,8 +659,8 @@ fn web_workflows_capture_tasks_search_nodes_cas_and_sync() {
         Some(
             &json!({
                 "text": "[ ] Child [[Alpha Protocol]] subtask",
-                "parent_rel_path": ref_task.json()["data"]["rel_path"],
-                "parent_line": ref_task.json()["data"]["line"],
+                "parent_rel_path": ref_note["data"]["note"]["rel_path"],
+                "parent_line": ref_note["data"]["note"]["line_start"],
             })
             .to_string(),
         ),
@@ -564,15 +680,24 @@ fn web_workflows_capture_tasks_search_nodes_cas_and_sync() {
         .unwrap()
         .clone();
     assert!(!backlinks.is_empty());
+    let mut saw_child = false;
     for bl in &backlinks {
         assert!(!bl["line_text"].as_str().unwrap().contains(" ^"));
         if let Some(parent) = bl["parent_text"].as_str() {
             assert!(!parent.contains(" ^"));
         }
-        for child in bl["child_lines"].as_array().unwrap() {
+        let children = bl["child_lines"].as_array().unwrap();
+        if !children.is_empty() {
+            saw_child = true;
+        }
+        for child in children {
             assert!(!child.as_str().unwrap().contains(" ^"));
         }
     }
+    assert!(
+        saw_child,
+        "child_lines must be populated and stripped of refs"
+    );
 
     let switch_nb = send_raw(
         &state,
@@ -669,7 +794,7 @@ fn web_day_cleanup_literal_dates_nesting_inline_edit_and_parse_date() {
     );
     assert_eq!(nested.status, 200);
 
-    // 5. Inline edit of a line (`↑` Slack-style edit)
+    // 5. Inline edit of a line
     let today_day = send_raw(&state, "GET", "/api/day", &[("Authorization", &auth)], None);
     let raw_content = today_day.json()["data"]["file"]["raw_content"]
         .as_str()
@@ -784,6 +909,243 @@ fn web_day_cleanup_literal_dates_nesting_inline_edit_and_parse_date() {
         pdata["data"]["date"]["end_utf16"].as_u64(),
         Some(expected_end)
     );
+}
+
+#[test]
+fn web_http_hardening_new_file_save_partial_nesting_and_cross_tab_isolation() {
+    let (tmp, state) = build_test_state();
+    let auth = format!("Bearer {}", state.token);
+    let origin = format!("http://127.0.0.1:{}", state.port);
+
+    // 1. New daily file save via PUT /api/doc with create_only: true succeeds once and 409s on overwrite.
+    let create_new = send_raw(
+        &state,
+        "PUT",
+        "/api/doc",
+        &[("Authorization", &auth), ("Origin", &origin)],
+        Some(
+            &json!({
+                "rel_path": "2026-03-01.md",
+                "content": "- 09:00 Fresh daily note\n",
+                "create_only": true,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(create_new.status, 200);
+    assert!(create_new.json()["data"]["rev"].is_string());
+
+    let dup_create = send_raw(
+        &state,
+        "PUT",
+        "/api/doc",
+        &[("Authorization", &auth), ("Origin", &origin)],
+        Some(
+            &json!({
+                "rel_path": "2026-03-01.md",
+                "content": "- 09:01 Clobber attempt\n",
+                "create_only": true,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(dup_create.status, 409);
+
+    // 2. Partial nesting payload is rejected with 400 E_INVALID_INPUT.
+    for bad_nest in [
+        json!({ "text": "orphan child", "parent_rel_path": "2026-03-01.md" }),
+        json!({ "text": "orphan child", "parent_line": 1 }),
+        json!({ "text": "zero line", "parent_rel_path": "2026-03-01.md", "parent_line": 0 }),
+    ] {
+        let res = send_raw(
+            &state,
+            "POST",
+            "/api/capture",
+            &[("Authorization", &auth), ("Origin", &origin)],
+            Some(&bad_nest.to_string()),
+        );
+        assert_eq!(res.status, 400);
+        assert_eq!(res.json()["error"]["code"], "E_INVALID_INPUT");
+    }
+
+    // 3. Cross-tab notebook isolation via X-Blink-Notebook header.
+    let switch_work = send_raw(
+        &state,
+        "POST",
+        "/api/notebook",
+        &[("Authorization", &auth), ("Origin", &origin)],
+        Some(r#"{"name":"work","create":true}"#),
+    );
+    assert_eq!(switch_work.status, 200);
+
+    let cap_active = send_raw(
+        &state,
+        "POST",
+        "/api/capture",
+        &[
+            ("Authorization", &auth),
+            ("Origin", &origin),
+            ("X-Blink-Notebook", "active"),
+        ],
+        Some(r#"{"text":"Tab A isolated note"}"#),
+    );
+    assert_eq!(cap_active.status, 200);
+
+    let work_search = send_raw(
+        &state,
+        "GET",
+        "/api/search?q=isolated",
+        &[("Authorization", &auth)],
+        None,
+    );
+    assert_eq!(work_search.status, 200);
+    assert!(work_search.json()["data"]["results"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let active_search = send_raw(
+        &state,
+        "GET",
+        "/api/search?q=isolated",
+        &[("Authorization", &auth), ("X-Blink-Notebook", "active")],
+        None,
+    );
+    assert_eq!(active_search.status, 200);
+    assert_eq!(
+        active_search.json()["data"]["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 4. Same-length edit to today's file updates /api/state fingerprint.
+    let engine = Blink::with_home(tmp.path().to_path_buf());
+    engine.capture("[ ] Toggle parity task").unwrap();
+    let fp_before = send_raw(
+        &state,
+        "GET",
+        "/api/state",
+        &[("Authorization", &auth), ("X-Blink-Notebook", "active")],
+        None,
+    )
+    .json()["data"]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let today_path = engine
+        .substrate()
+        .paths()
+        .daily_file_for(chrono::Local::now().date_naive());
+    let before_txt = std::fs::read_to_string(&today_path).unwrap();
+    let after_txt = before_txt.replacen("[ ]", "[x]", 1);
+    assert_eq!(before_txt.len(), after_txt.len());
+    blink_core::fs_safe::write_file_atomic_contained(
+        &engine.substrate().paths().notebook_dir,
+        &today_path,
+        after_txt.as_bytes(),
+        false,
+    )
+    .unwrap();
+
+    let fp_after = send_raw(
+        &state,
+        "GET",
+        "/api/state",
+        &[("Authorization", &auth), ("X-Blink-Notebook", "active")],
+        None,
+    )
+    .json()["data"]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(fp_before, fp_after);
+
+    // 5. HTTP parser hardening checks.
+    let run_wire = |wire: &[u8]| -> String {
+        let mut out = Vec::new();
+        process_http_exchange(wire, &mut out, &|req| handle_request(&state, req));
+        String::from_utf8_lossy(&out).to_string()
+    };
+
+    // Invalid UTF-8 in headers -> 400 (never silent 0-byte close)
+    let mut bad_utf8 = b"GET / HTTP/1.1\r\nHost: 127.0.0.1:4173\r\nX-Bad: ".to_vec();
+    bad_utf8.extend_from_slice(&[0xff, 0xfe]);
+    bad_utf8.extend_from_slice(b"\r\n\r\n");
+    assert!(run_wire(&bad_utf8).starts_with("HTTP/1.1 400 "));
+
+    // Oversized non-UTF-8 header -> 431
+    let mut huge_bad_utf8 = b"GET / HTTP/1.1\r\nHost: 127.0.0.1:4173\r\nX-Huge: ".to_vec();
+    huge_bad_utf8.extend(std::iter::repeat_n(0xff, 20 * 1024));
+    assert!(run_wire(&huge_bad_utf8).starts_with("HTTP/1.1 431 "));
+
+    // Transfer-Encoding rejected (single and duplicate)
+    let te_req =
+        b"POST /api/capture HTTP/1.1\r\nHost: 127.0.0.1:4173\r\nTransfer-Encoding: chunked\r\n\r\n";
+    assert!(run_wire(te_req).starts_with("HTTP/1.1 400 "));
+
+    // Whitespace before `:` in header name rejected
+    let ws_hdr = b"GET / HTTP/1.1\r\nHost : 127.0.0.1:4173\r\n\r\n";
+    assert!(run_wire(ws_hdr).starts_with("HTTP/1.1 400 "));
+
+    // Unsupported HTTP version rejected
+    let bad_ver = b"GET / HTTP/1.9\r\nHost: 127.0.0.1:4173\r\n\r\n";
+    assert!(run_wire(bad_ver).starts_with("HTTP/1.1 400 "));
+
+    // Content-Length with leading `+` rejected
+    let plus_cl =
+        b"POST /api/capture HTTP/1.1\r\nHost: 127.0.0.1:4173\r\nContent-Length: +2\r\n\r\n{}";
+    assert!(run_wire(plus_cl).starts_with("HTTP/1.1 400 "));
+
+    // Malformed query percent-encoding returns 400
+    let bad_query = b"GET /?q=%ZZ HTTP/1.1\r\nHost: 127.0.0.1:4173\r\n\r\n";
+    assert!(run_wire(bad_query).starts_with("HTTP/1.1 400 "));
+
+    // 6. Unicode notebook name via percent-encoded X-Blink-Notebook header + FIFO-safe /api/state
+    let create_uni = send_raw(
+        &state,
+        "POST",
+        "/api/notebook",
+        &[("Authorization", &auth), ("Origin", &origin)],
+        Some(r#"{"name":"日本語","create":true}"#),
+    );
+    assert_eq!(create_uni.status, 200);
+    let uni_meta = send_raw(
+        &state,
+        "GET",
+        "/api/meta",
+        &[
+            ("Authorization", &auth),
+            ("X-Blink-Notebook", "%E6%97%A5%E6%9C%AC%E8%AA%9E"),
+        ],
+        None,
+    );
+    assert_eq!(uni_meta.status, 200);
+    assert_eq!(uni_meta.json()["data"]["active_notebook"], "日本語");
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let uni_dir = tmp.path().join("notebooks").join("日本語");
+        let today_fifo = uni_dir.join(format!("{}.md", chrono::Local::now().format("%Y-%m-%d")));
+        let c_path = CString::new(today_fifo.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+        let state_res = send_raw(
+            &state,
+            "GET",
+            "/api/state",
+            &[
+                ("Authorization", &auth),
+                ("X-Blink-Notebook", "%E6%97%A5%E6%9C%AC%E8%AA%9E"),
+            ],
+            None,
+        );
+        assert_eq!(state_res.status, 200);
+    }
 }
 
 #[ignore]

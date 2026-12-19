@@ -1,11 +1,11 @@
-use std::fs::{self, OpenOptions};
-use std::io::Read as _;
-use std::path::Path;
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::path::{Component, Path};
 
 use chrono::{Duration, Local, NaiveDate};
 use sha2::{Digest, Sha256};
 
-use crate::fs_safe::MAX_NOTE_BYTES;
+use crate::fs_safe::{open_readonly_nofollow, MAX_NOTE_BYTES};
 use crate::paths::sidecar_path;
 use crate::types::{BlockNode, Entry, ExtractedLink, LinkKind, NoteFrontmatter};
 
@@ -33,7 +33,11 @@ pub fn unwrap_node_target(raw: &str) -> &str {
     if let Some(rest) = s.strip_prefix('@').or_else(|| s.strip_prefix('#')) {
         if let Some(inner) = rest.strip_prefix("[[").and_then(|r| r.strip_suffix("]]")) {
             let trimmed = inner.trim();
-            if !trimmed.is_empty() && !trimmed.contains("]]") && !trimmed.contains('\n') {
+            if !trimmed.is_empty()
+                && !trimmed.contains("[[")
+                && !trimmed.contains("]]")
+                && !trimmed.contains('\n')
+            {
                 return trimmed;
             }
         }
@@ -51,7 +55,11 @@ pub fn unwrap_node_target(raw: &str) -> &str {
     }
     if let Some(inner) = s.strip_prefix("[[").and_then(|r| r.strip_suffix("]]")) {
         let trimmed = inner.trim();
-        if !trimmed.is_empty() && !trimmed.contains("]]") && !trimmed.contains('\n') {
+        if !trimmed.is_empty()
+            && !trimmed.contains("[[")
+            && !trimmed.contains("]]")
+            && !trimmed.contains('\n')
+        {
             return trimmed;
         }
     }
@@ -82,11 +90,15 @@ pub fn slugify(title: &str) -> String {
     }
 }
 
-/// Strip leading bullet marker, `#` heading markers, and `HH:MM ` prefix to produce a concise title.
+/// Strip leading bullet marker, ATX heading markers, and `HH:MM ` prefix to produce a concise title.
 pub fn extract_title(body: &str) -> String {
     let first = body.lines().next().unwrap_or("");
     let no_bullet = strip_bullet_prefix(first.trim()).unwrap_or(first.trim());
-    let no_heading = no_bullet.trim_start_matches('#').trim();
+    let no_heading = if is_atx_heading(no_bullet) {
+        no_bullet.trim_start_matches('#').trim()
+    } else {
+        no_bullet
+    };
     let stripped = strip_hhmm_prefix(no_heading).trim();
     stripped.chars().take(200).collect()
 }
@@ -124,8 +136,31 @@ fn is_html_comment_line(trimmed: &str) -> bool {
     trimmed.starts_with("<!--") && trimmed.ends_with("-->")
 }
 
+/// Return `true` if `trimmed` is a Markdown ATX heading (`#`..`######` followed by whitespace or EOL).
+pub fn is_atx_heading(trimmed: &str) -> bool {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return false;
+    }
+    matches!(trimmed.as_bytes().get(hashes), None | Some(b' ' | b'\t'))
+}
+
+pub(crate) fn is_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+}
+
 pub fn leading_spaces(line: &str) -> usize {
     line.bytes().take_while(|b| *b == b' ').count()
+}
+
+/// Count leading indentation width (spaces count as 1, tabs count as 4).
+pub fn leading_indent(line: &str) -> usize {
+    line.bytes()
+        .take_while(|b| matches!(*b, b' ' | b'\t'))
+        .map(|b| if b == b'\t' { 4 } else { 1 })
+        .sum()
 }
 
 /// Parse leading YAML frontmatter (`---` ... `---`). Returns `(frontmatter, body_start_line_idx)`.
@@ -141,14 +176,58 @@ pub fn parse_frontmatter(content: &str) -> (NoteFrontmatter, usize) {
     (fm, parsed.body_start_line)
 }
 
+fn is_notes_component(name: &std::ffi::OsStr) -> bool {
+    let s = name.to_string_lossy();
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        s.eq_ignore_ascii_case("notes")
+    } else {
+        s == "notes"
+    }
+}
+
 /// Detect whether a Markdown file should be parsed as a permanent Zettel note rather than a daily outliner.
 pub fn is_zettel_content(content: &str, path: &Path) -> bool {
-    let in_notes_dir = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        == Some("notes");
-    in_notes_dir || content.lines().next().map(|l| l.trim()) == Some("---")
+    if crate::frontmatter::split_frontmatter_span(content).is_some() {
+        return true;
+    }
+    let in_notes_dir = if path.is_relative() {
+        let mut comps = path.components().filter_map(|comp| match comp {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        });
+        let first = comps.next();
+        let has_leaf = comps.next().is_some();
+        first.is_some_and(is_notes_component) && has_leaf
+    } else {
+        let comps: Vec<&std::ffi::OsStr> = path
+            .components()
+            .filter_map(|comp| match comp {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .collect();
+        if let Some(nb_idx) = comps.iter().rposition(|name| {
+            let s = name.to_string_lossy();
+            if cfg!(any(target_os = "macos", target_os = "windows")) {
+                s.eq_ignore_ascii_case("notebooks")
+            } else {
+                s == "notebooks"
+            }
+        }) {
+            // Expect `<...>/notebooks/<notebook...>/notes/.../<file>` (not daily YYYY-MM-DD.md files)
+            comps.len() >= nb_idx + 4
+                && file_date(path).is_none()
+                && comps[nb_idx + 2..comps.len() - 1]
+                    .iter()
+                    .any(|comp| is_notes_component(comp))
+        } else {
+            file_date(path).is_none()
+                && comps[..comps.len().saturating_sub(1)]
+                    .iter()
+                    .any(|comp| is_notes_component(comp))
+        }
+    };
+    in_notes_dir
 }
 
 /// Parse entries from a daily outliner `.md` file or a permanent Zettel note `.md` file.
@@ -211,14 +290,14 @@ fn parse_daily_outliner_entries(content: &str, path: &Path) -> Vec<Entry> {
         let trimmed = line.trim();
         if trimmed.is_empty()
             || is_html_comment_line(trimmed)
-            || (leading_spaces(line) == 0 && trimmed.starts_with('#'))
+            || (leading_indent(line) == 0 && is_atx_heading(trimmed))
         {
             i += 1;
             continue;
         }
 
         let start_idx = i;
-        if leading_spaces(line) == 0 && is_bullet_line(line) {
+        if leading_indent(line) == 0 && is_bullet_line(line) {
             let mut end_idx = i;
             i += 1;
             while i < lines.len() {
@@ -226,7 +305,7 @@ fn parse_daily_outliner_entries(content: &str, path: &Path) -> Vec<Entry> {
                 if next.trim().is_empty() {
                     break;
                 }
-                if leading_spaces(next) > 0 {
+                if leading_indent(next) > 0 {
                     end_idx = i;
                     i += 1;
                 } else {
@@ -254,8 +333,8 @@ fn parse_daily_outliner_entries(content: &str, path: &Path) -> Vec<Entry> {
                 let next_trimmed = next.trim();
                 if next_trimmed.is_empty()
                     || is_html_comment_line(next_trimmed)
-                    || (leading_spaces(next) == 0
-                        && (is_bullet_line(next) || next_trimmed.starts_with('#')))
+                    || (leading_indent(next) == 0
+                        && (is_bullet_line(next) || is_atx_heading(next_trimmed)))
                 {
                     break;
                 }
@@ -291,7 +370,8 @@ pub fn parse_blocks(content: &str, path: &Path) -> Vec<BlockNode> {
 
     let entries = parse_entries(content, path);
     let mut blocks = Vec::new();
-    let mut indent_stack: Vec<(usize, u32)> = Vec::new(); // (indent_spaces, 1-based line)
+    let mut indent_stack: Vec<(usize, u32)> = Vec::new(); // (indent_width, 1-based line)
+    let mut entry_idx = 0usize;
 
     for (idx, line) in lines.iter().enumerate().skip(start_idx) {
         let trimmed = line.trim();
@@ -300,18 +380,20 @@ pub fn parse_blocks(content: &str, path: &Path) -> Vec<BlockNode> {
             continue;
         }
         let line_no = (idx + 1) as u32;
-        if is_html_comment_line(trimmed) || (leading_spaces(line) == 0 && trimmed.starts_with('#'))
-        {
+        if is_html_comment_line(trimmed) || (leading_indent(line) == 0 && is_atx_heading(trimmed)) {
             continue;
         }
 
+        while entry_idx < entries.len() && entries[entry_idx].line_end < line_no {
+            entry_idx += 1;
+        }
         let parent_docid = entries
-            .iter()
-            .find(|e| line_no >= e.line_start && line_no <= e.line_end)
+            .get(entry_idx)
+            .filter(|e| line_no >= e.line_start && line_no <= e.line_end)
             .map(|e| e.docid.clone())
             .unwrap_or_else(|| compute_docid(path, line_no, trimmed));
 
-        let indent = leading_spaces(line);
+        let indent = leading_indent(line);
         if is_bullet_line(line) {
             while let Some(&(top_indent, _)) = indent_stack.last() {
                 if top_indent >= indent {
@@ -349,19 +431,29 @@ pub fn parse_blocks(content: &str, path: &Path) -> Vec<BlockNode> {
     blocks
 }
 
-/// Extract `[[wikilinks]]` (`[[Target]]` / `[[Target|Display]]`) and `#tags` while skipping code spans.
+/// Extract `[[wikilinks]]`, `#tags`, and `@mentions` while skipping code spans and fenced blocks.
 pub fn extract_links(text: &str) -> Vec<ExtractedLink> {
     let mut links = Vec::new();
-    let mut in_fence = false;
+    let mut fence: Option<(u8, usize)> = None;
 
     for raw_line in text.lines() {
         let trimmed = raw_line.trim_start();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
+        if let Some((fence_ch, open_len)) = fence {
+            let count = trimmed.bytes().take_while(|&b| b == fence_ch).count();
+            if count >= open_len && trimmed[count..].trim().is_empty() {
+                fence = None;
+            }
             continue;
         }
-        if in_fence {
-            continue;
+
+        if let Some(first) = trimmed.bytes().next() {
+            if first == b'`' || first == b'~' {
+                let count = trimmed.bytes().take_while(|&b| b == first).count();
+                if count >= 3 && (first == b'~' || !trimmed[count..].contains('`')) {
+                    fence = Some((first, count));
+                    continue;
+                }
+            }
         }
 
         let stripped = strip_inline_code(raw_line);
@@ -373,18 +465,44 @@ pub fn extract_links(text: &str) -> Vec<ExtractedLink> {
     links
 }
 
-/// Replace inline backtick code spans with spaces to preserve byte/word boundaries.
+/// Replace inline backtick code spans with spaces while preserving unmatched backtick runs.
 pub fn strip_inline_code(line: &str) -> String {
+    let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
-    let mut in_code = false;
-    for ch in line.chars() {
-        if ch == '`' {
-            in_code = !in_code;
-            out.push(' ');
-        } else if in_code {
-            out.push(' ');
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run_len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let mut search = i + run_len;
+            let mut close_end = None;
+            while search < bytes.len() {
+                if bytes[search] == b'`' {
+                    let close_len = bytes[search..].iter().take_while(|&&b| b == b'`').count();
+                    if close_len == run_len {
+                        close_end = Some(search + close_len);
+                        break;
+                    }
+                    search += close_len;
+                } else {
+                    search += 1;
+                }
+            }
+            if let Some(end) = close_end {
+                for _ in line[i..end].chars() {
+                    out.push(' ');
+                }
+                i = end;
+            } else {
+                for _ in 0..run_len {
+                    out.push('`');
+                }
+                i += run_len;
+            }
         } else {
+            let ch = line[i..].chars().next().unwrap_or('\0');
             out.push(ch);
+            i += ch.len_utf8();
         }
     }
     out
@@ -399,6 +517,10 @@ fn extract_wikilinks_from_line(line: &str, out: &mut Vec<ExtractedLink>) {
         let Some(close) = after_open.find("]]") else {
             break;
         };
+        if let Some(inner_open) = after_open[..close].find("[[") {
+            pos = open + 2 + inner_open;
+            continue;
+        }
         let preceded_by_sigil = open > 0 && matches!(bytes[open - 1], b'@' | b'#');
         if !preceded_by_sigil {
             let inside = after_open[..close].trim();
@@ -494,7 +616,7 @@ fn parse_bracketed_sigil(after_sigil: &str) -> Option<(&str, usize)> {
     if let Some(rest) = after_sigil.strip_prefix("[[") {
         let close = rest.find("]]")?;
         let inner = rest[..close].trim();
-        if inner.is_empty() || inner.contains('\n') {
+        if inner.is_empty() || inner.contains('\n') || inner.contains("[[") {
             return None;
         }
         return Some((inner, 2 + close + 2));
@@ -513,7 +635,7 @@ fn parse_bracketed_sigil(after_sigil: &str) -> Option<(&str, usize)> {
     None
 }
 
-/// Extract a human-readable title fallback from a `notes/YYYYMMDDHHMM-slug.md` stem.
+/// Extract a human-readable title fallback from a note filename stem (e.g. `notes/YYYYMMDDHHMM-slug.md`).
 pub fn note_stem_title(path: &Path) -> String {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("note");
     let without_id = if let Some((prefix, rest)) = stem.split_once('-') {
@@ -531,8 +653,10 @@ pub fn note_stem_title(path: &Path) -> String {
 /// Extract `YYYY-MM-DD` date from a daily Markdown filename.
 pub fn file_date(path: &Path) -> Option<NaiveDate> {
     let name = path.file_name()?.to_str()?;
-    let date_str = name.strip_suffix(".md")?;
-    NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()
+    if name.len() != 13 || !name[10..].eq_ignore_ascii_case(".md") {
+        return None;
+    }
+    NaiveDate::parse_from_str(&name[..10], "%Y-%m-%d").ok()
 }
 
 /// Return ISO-8601 timestamp string for a daily Markdown file (or current local time for non-dated files).
@@ -556,6 +680,23 @@ pub fn file_within_days(path: &Path, days: u32) -> bool {
         Some(cutoff) => date >= cutoff,
         None => true,
     }
+}
+
+/// Parse a `.offset` sidecar payload (`<byte_len>:<line_count>` or `<byte_len>:<line_count>:<0|1>`).
+pub(crate) fn parse_sidecar_payload(raw: &str) -> Option<(u64, u32, Option<bool>)> {
+    let mut parts = raw.trim().split(':');
+    let len = parts.next()?.parse::<u64>().ok()?;
+    let lines = parts.next()?.parse::<u32>().ok()?;
+    let ends_with_nl = match parts.next() {
+        None => None,
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        Some(_) => return None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((len, lines, ends_with_nl))
 }
 
 /// Read line count and current byte length for `filepath`, validating an explicit `.offset` sidecar
@@ -588,25 +729,17 @@ pub fn read_line_count_and_len_with_sidecar(
     }
 
     if let Ok(raw) = fs::read_to_string(sidecar) {
-        if let Some((len_str, count_str)) = raw.trim().split_once(':') {
-            if let (Ok(saved_len), Ok(saved_lines)) =
-                (len_str.parse::<u64>(), count_str.parse::<u32>())
-            {
-                if saved_len == byte_len {
-                    return Ok((saved_lines, byte_len, true));
-                }
+        if let Some((saved_len, saved_lines, _)) = parse_sidecar_payload(&raw) {
+            if saved_len == byte_len {
+                return Ok((saved_lines, byte_len, true));
             }
         }
     }
 
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(filepath)?;
+    let file = open_readonly_nofollow(filepath).map_err(|err| match err {
+        crate::error::CoreError::Io(io_err) => io_err,
+        other => std::io::Error::new(std::io::ErrorKind::InvalidInput, other.to_string()),
+    })?;
     let fmeta = file.metadata()?;
     if !fmeta.file_type().is_file() {
         return Err(std::io::Error::new(
@@ -622,6 +755,22 @@ pub fn read_line_count_and_len_with_sidecar(
                 std::io::ErrorKind::InvalidInput,
                 format!(
                     "file changed during open (possible symlink race): {}",
+                    filepath.display()
+                ),
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let info = crate::fs_safe::win_fs::file_info(&file)?;
+        if meta.file_attributes() & crate::fs_safe::win_fs::FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || info.dw_file_attributes & crate::fs_safe::win_fs::FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to read symlink or reparse point: {}",
                     filepath.display()
                 ),
             ));
@@ -650,25 +799,40 @@ pub fn read_line_count_and_len_with_sidecar(
     Ok((lines, content.len() as u64, false))
 }
 
+fn write_sidecar_payload(sidecar: &Path, payload: &str) -> std::io::Result<()> {
+    let parent = sidecar
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".blink-offset-")
+        .tempfile_in(parent)?;
+    tmp.write_all(payload.as_bytes())?;
+    tmp.persist(sidecar).map_err(|e| e.error)?;
+    Ok(())
+}
+
 /// Persist the `(byte_len, line_count)` sidecar to an explicit `sidecar` path,
 /// creating parent directories if needed.
-#[allow(clippy::disallowed_methods)] // Fast-path cache sidecar (.offset) outside the Markdown notebook.
 pub fn write_line_count_and_len_to_sidecar(
     sidecar: &Path,
     byte_len: u64,
     line_count: u32,
 ) -> std::io::Result<()> {
-    let payload = format!("{byte_len}:{line_count}");
-    match fs::write(sidecar, &payload) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = sidecar.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(sidecar, &payload)
-        }
-        Err(err) => Err(err),
-    }
+    write_sidecar_payload(sidecar, &format!("{byte_len}:{line_count}"))
+}
+
+pub(crate) fn write_line_count_and_len_and_nl_to_sidecar(
+    sidecar: &Path,
+    byte_len: u64,
+    line_count: u32,
+    ends_with_newline: bool,
+) -> std::io::Result<()> {
+    write_sidecar_payload(
+        sidecar,
+        &format!("{byte_len}:{line_count}:{}", u8::from(ends_with_newline)),
+    )
 }
 
 /// Read line count and current byte length for `filepath`, validating the `.offset` sidecar
@@ -688,4 +852,24 @@ pub fn write_line_count_and_len(
 ) -> std::io::Result<()> {
     let sidecar = sidecar_path(filepath);
     write_line_count_and_len_to_sidecar(&sidecar, byte_len, line_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_zettel_content_scopes_notes_dir_to_notebook_tree() {
+        let daily_under_notes_home = Path::new("/tmp/notes/blink/notebooks/active/2026-12-19.md");
+        assert!(!is_zettel_content(
+            "# 2026-12-19\n\n- 10:00 hello\n",
+            daily_under_notes_home
+        ));
+
+        let zettel_active = Path::new("/tmp/notes/blink/notebooks/active/notes/sub/spec.md");
+        assert!(is_zettel_content("Plain body", zettel_active));
+
+        let zettel_hier = Path::new("/tmp/notes/blink/notebooks/project/sub/notes/spec.md");
+        assert!(is_zettel_content("Plain body", zettel_hier));
+    }
 }

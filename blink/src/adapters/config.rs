@@ -77,7 +77,6 @@ pub fn load_registry(path: &Path) -> std::io::Result<NotebookRegistry> {
     Ok(parsed)
 }
 
-#[allow(dead_code)]
 pub fn save_registry(path: &Path, registry: &NotebookRegistry) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -103,9 +102,6 @@ pub fn load_config(config_path: &Path) -> UserConfig {
     cfg
 }
 
-/// Write-side counterpart to [`load_config`], retained as public API for
-/// callers that persist configuration changes.
-#[allow(dead_code)]
 pub fn save_config(config_path: &Path, config: &UserConfig) -> std::io::Result<()> {
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent)?;

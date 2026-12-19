@@ -125,6 +125,22 @@ test('listPeImports: reads only import-descriptor DLL names', () => {
   );
 });
 
+test('listPeImports: rejects RVAs in virtualSize tail beyond section rawSize', () => {
+  const image = peFixture(['KERNEL32.dll']);
+  const peOffset = image.readUInt32LE(0x3c);
+  const optionalOffset = peOffset + 24;
+  const optionalSize = image.readUInt16LE(peOffset + 20);
+  const sectionOffset = optionalOffset + optionalSize;
+  const sectionRva = image.readUInt32LE(sectionOffset + 12);
+
+  // Expand virtualSize beyond rawSize and point import RVA into the unbacked tail.
+  image.writeUInt32LE(0x2000, sectionOffset + 8);
+  image.writeUInt32LE(0x100, sectionOffset + 16);
+  image.writeUInt32LE(sectionRva + 0x200, optionalOffset + 120);
+
+  assert.throws(() => listPeImports(image), /unmapped RVA/);
+});
+
 test('validateBinaries: rejects incomplete packages', () => {
   const root = fixtureRoot();
   fs.unlinkSync(path.join(root, 'binaries', 'darwin-arm64', 'blink'));

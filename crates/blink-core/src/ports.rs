@@ -12,7 +12,7 @@ pub trait CapturePort {
     fn capture(&self, req: &CaptureRequest) -> Result<CaptureRecord, CoreError>;
 }
 
-/// Kernel Primitive 2: Symlink-safe Markdown reads by docid, line range, or path, plus file listing.
+/// Kernel Primitive 2: Symlink-safe Markdown reads by docid, stable id, line range, or path, plus file listing.
 pub trait ReadPort {
     fn read(&self, req: &ReadRequest) -> Result<ReadResult, CoreError>;
     fn list_files(&self, days: Option<u32>) -> Result<Vec<PathBuf>, CoreError>;

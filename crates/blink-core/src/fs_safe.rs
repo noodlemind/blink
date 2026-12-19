@@ -54,7 +54,7 @@ fn extract_relative_components(
         for comp in stripped.components() {
             match comp {
                 Component::Normal(part) => {
-                    if rel_parts.is_empty() && part == std::ffi::OsStr::new("~") {
+                    if rel_parts.is_empty() && part.to_string_lossy().starts_with('~') {
                         return Err(CoreError::InvalidInput(format!(
                             "tilde path is not allowed inside notebook: {}",
                             target.display()
@@ -76,7 +76,7 @@ fn extract_relative_components(
         for comp in target.components() {
             match comp {
                 Component::Normal(part) => {
-                    if rel_parts.is_empty() && part == std::ffi::OsStr::new("~") {
+                    if rel_parts.is_empty() && part.to_string_lossy().starts_with('~') {
                         return Err(CoreError::InvalidInput(format!(
                             "tilde path is not allowed inside notebook: {}",
                             target.display()
@@ -200,6 +200,23 @@ pub fn read_file_contained(notebook_dir: &Path, path: &Path) -> Result<Vec<u8>, 
             )));
         }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if lstat_meta.file_attributes() & win_fs::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(CoreError::InvalidInput(format!(
+                "symlink/reparse point inside notebook is not allowed: {}",
+                resolved.display()
+            )));
+        }
+        let info = win_fs::file_info(&file)?;
+        if info.dw_file_attributes & win_fs::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(CoreError::InvalidInput(format!(
+                "file changed to reparse point during open: {}",
+                resolved.display()
+            )));
+        }
+    }
     if fstat_meta.len() > MAX_NOTE_BYTES {
         return Err(CoreError::InvalidInput(format!(
             "file exceeds maximum size ({} bytes): {}",
@@ -258,6 +275,11 @@ pub fn open_append_contained_capped(
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(win_fs::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts.open(&resolved)?;
     let fstat_meta = file.metadata()?;
     if !fstat_meta.file_type().is_file() {
@@ -292,7 +314,20 @@ pub fn open_append_contained_capped(
     }
     #[cfg(windows)]
     {
+        use std::os::windows::fs::MetadataExt;
+        if lstat_meta.file_attributes() & win_fs::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(CoreError::InvalidInput(format!(
+                "symlink/reparse point inside notebook is not allowed: {}",
+                resolved.display()
+            )));
+        }
         let info = win_fs::file_info(&file)?;
+        if info.dw_file_attributes & win_fs::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(CoreError::InvalidInput(format!(
+                "file changed to reparse point during open: {}",
+                resolved.display()
+            )));
+        }
         if info.n_number_of_links > 1 {
             return Err(CoreError::InvalidInput(format!(
                 "refusing to append to hard-linked file: {}",
@@ -320,7 +355,7 @@ pub fn write_file_atomic_contained(
         )));
     }
     let (rel_parts, resolved) = extract_relative_components(notebook_dir, path)?;
-    let _ = validate_and_resolve_contained(notebook_dir, &resolved)?;
+    validate_and_resolve_contained(notebook_dir, &resolved)?;
 
     // Ensure notebook root exists, then step-by-step create parent dirs while checking no symlinks.
     fs::create_dir_all(notebook_dir)?;
@@ -337,9 +372,23 @@ pub fn write_file_atomic_contained(
                         )));
                     }
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    fs::create_dir(&cur)?;
-                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+                    Ok(()) => {
+                        if let Some(gp) = cur.parent() {
+                            sync_dir(gp)?;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&cur)?;
+                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                            return Err(CoreError::InvalidInput(format!(
+                                "unsafe parent directory inside notebook: {}",
+                                cur.display()
+                            )));
+                        }
+                    }
+                    Err(e) => return Err(CoreError::Io(e)),
+                },
                 Err(err) => return Err(CoreError::Io(err)),
             }
         }
@@ -377,7 +426,7 @@ pub fn write_file_atomic_contained(
         tmp.as_file().set_permissions(perms)?;
     }
     tmp.as_file_mut().sync_all()?;
-    let _ = validate_and_resolve_contained(notebook_dir, &resolved)?;
+    validate_and_resolve_contained(notebook_dir, &resolved)?;
 
     if create_only {
         tmp.persist_noclobber(&resolved).map_err(|e| {
@@ -406,13 +455,18 @@ pub fn rel_path_for(notebook_dir: &Path, path: &Path) -> Result<String, CoreErro
     Ok(joined.join("/"))
 }
 
-fn open_readonly_nofollow(path: &Path) -> Result<File, CoreError> {
+pub(crate) fn open_readonly_nofollow(path: &Path) -> Result<File, CoreError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(win_fs::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     match opts.open(path) {
         Ok(f) => Ok(f),
@@ -438,19 +492,23 @@ fn reject_unsafe_path_component(part: &std::ffi::OsStr, target: &Path) -> Result
             target.display()
         )));
     }
-    let stem = s
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches([' ', '.'])
-        .to_ascii_uppercase();
-    if is_windows_reserved_device_name(&stem) {
+    if has_windows_reserved_device_name(&s) {
         return Err(CoreError::InvalidInput(format!(
             "reserved device name in notebook path: {}",
             target.display()
         )));
     }
     Ok(())
+}
+
+pub(crate) fn has_windows_reserved_device_name(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    is_windows_reserved_device_name(&stem)
 }
 
 pub(crate) fn is_windows_reserved_device_name(upper_stem: &str) -> bool {
@@ -488,6 +546,9 @@ pub(crate) mod win_fs {
     use std::fs::File;
     use std::io;
     use std::os::windows::io::AsRawHandle;
+
+    pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    pub(crate) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
     #[repr(C)]
     #[derive(Clone, Copy)]

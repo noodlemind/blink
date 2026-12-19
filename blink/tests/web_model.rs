@@ -6,6 +6,10 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use blink::engine::Blink;
 use blink::web::api::{handle_request, WebState};
 use blink::web::http::HttpRequest;
+use blink::web::security::{
+    authenticate, has_disallowed_origin, validate_fetch_metadata, validate_host,
+    validate_origin_for_mutation,
+};
 use chrono::Local;
 use serde_json::{json, Value};
 
@@ -16,6 +20,12 @@ enum RefTag {
     R3,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Nb {
+    Active,
+    Work,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum LineItem {
     Note(u8),
@@ -24,6 +34,7 @@ enum LineItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct UndoEntry {
+    notebook: Nb,
     expect_rev: u8,
     prev_lines: Vec<LineItem>,
 }
@@ -37,6 +48,9 @@ struct WebModelState {
     undo: Option<UndoEntry>,
     next_fresh_ref: u8,
     next_note_id: u8,
+    tab_notebook: Nb,
+    server_default_notebook: Nb,
+    work_rev: u8,
 }
 
 impl WebModelState {
@@ -55,6 +69,9 @@ impl WebModelState {
             undo: None,
             next_fresh_ref: 0,
             next_note_id: 2,
+            tab_notebook: Nb::Active,
+            server_default_notebook: Nb::Active,
+            work_rev: 1,
         }
     }
 
@@ -67,8 +84,8 @@ impl WebModelState {
 }
 
 fn check_invariants(s: &WebModelState) {
-    // Invariant 1 & 2: Whenever synced (after WebListDay), ref_hints contains ONLY unique refs
-    // pointing to the exact Task line with matching RefTag.
+    // Invariant 1 & 2: Whenever synced, ref_hints contains ONLY globally unique refs
+    // (across both open and done tasks) pointing to the exact Task line with matching RefTag.
     if s.synced_rev == s.rev {
         for (&r, &idx) in &s.ref_hints {
             assert_eq!(
@@ -85,22 +102,100 @@ fn check_invariants(s: &WebModelState) {
     // Invariant 3: Store rev is strictly monotonic >= 1 and bounded in finite model.
     assert!(s.rev >= 1);
     assert!(s.synced_rev <= s.rev);
+    // Invariant 4: Tab undo entry always belongs to the tab's currently bound notebook.
+    if let Some(undo) = &s.undo {
+        assert_eq!(
+            undo.notebook, s.tab_notebook,
+            "undo entry leaked across notebook switch: {s:?}"
+        );
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecCase {
     Valid,
     BadHost,
     CrossSiteFetch,
     BadOrigin,
+    BadOriginGet,
     Unauthenticated,
+    BearerCookieConfusion,
 }
 
 fn security_allows(case: SecCase) -> bool {
-    matches!(case, SecCase::Valid)
+    const PORT: u16 = 4173;
+    const BEARER_TOKEN: &str = "model-bearer-token";
+    const COOKIE_TOKEN: &str = "model-cookie-token";
+
+    let mut headers = vec![
+        ("host".to_string(), format!("127.0.0.1:{PORT}")),
+        ("origin".to_string(), format!("http://127.0.0.1:{PORT}")),
+        ("sec-fetch-site".to_string(), "same-origin".to_string()),
+        (
+            "cookie".to_string(),
+            format!("blink_session={COOKIE_TOKEN}"),
+        ),
+    ];
+    let method = match case {
+        SecCase::BadOriginGet => "GET",
+        _ => "POST",
+    };
+    let path = match case {
+        SecCase::BadOriginGet => "/api/state",
+        _ => "/api/doc",
+    };
+
+    match case {
+        SecCase::Valid => {}
+        SecCase::BadHost => {
+            headers[0].1 = format!("evil.example:{PORT}");
+        }
+        SecCase::CrossSiteFetch => {
+            headers[2].1 = "cross-site".to_string();
+        }
+        SecCase::BadOrigin | SecCase::BadOriginGet => {
+            headers[1].1 = "https://evil.example".to_string();
+        }
+        SecCase::Unauthenticated => {
+            headers.pop();
+        }
+        SecCase::BearerCookieConfusion => {
+            headers.pop();
+            headers.push((
+                "authorization".to_string(),
+                format!("Bearer {COOKIE_TOKEN}"),
+            ));
+        }
+    }
+
+    let req = HttpRequest {
+        method: method.to_string(),
+        path: path.to_string(),
+        raw_query: String::new(),
+        query: Vec::new(),
+        headers: headers.into_iter().collect(),
+        body: Vec::new(),
+    };
+
+    if !validate_host(req.header("host"), PORT) {
+        return false;
+    }
+    if !validate_fetch_metadata(&req, true) {
+        return false;
+    }
+    if has_disallowed_origin(&req, PORT) {
+        return false;
+    }
+    let (authed, via_bearer) = authenticate(&req, BEARER_TOKEN, COOKIE_TOKEN);
+    if !authed {
+        return false;
+    }
+    validate_origin_for_mutation(&req, PORT, via_bearer)
 }
 
-fn step_list_day(mut s: WebModelState) -> WebModelState {
+fn sync_ref_hints_all(s: &mut WebModelState) {
+    // Models both GET /api/day and GET /api/tasks?include_done=0 scanning ALL tasks
+    // (open and done) so duplicate refs across done/open tasks never poison ref_hints.
     let mut counts: BTreeMap<RefTag, usize> = BTreeMap::new();
     for line in &s.lines {
         if let LineItem::Task { id, .. } = line {
@@ -117,6 +212,15 @@ fn step_list_day(mut s: WebModelState) -> WebModelState {
         }
     }
     s.synced_rev = s.rev;
+}
+
+fn step_list_day(mut s: WebModelState) -> WebModelState {
+    sync_ref_hints_all(&mut s);
+    s
+}
+
+fn step_list_tasks_open_only(mut s: WebModelState) -> WebModelState {
+    sync_ref_hints_all(&mut s);
     s
 }
 
@@ -126,55 +230,78 @@ fn step_cli_prepend(mut s: WebModelState) -> Option<WebModelState> {
     }
     let note_id = s.next_note_id;
     s.next_note_id += 1;
-    // External CLI prepend shifts every task index WITHOUT updating Web ref_hints or synced_rev!
     s.lines.insert(0, LineItem::Note(note_id));
     s.rev += 1;
     Some(s)
 }
 
-fn step_external_duplicate(mut s: WebModelState, target: RefTag) -> Option<WebModelState> {
+fn step_external_duplicate(
+    mut s: WebModelState,
+    target: RefTag,
+    done: bool,
+) -> Option<WebModelState> {
     if s.lines.len() >= 4 || s.rev >= 7 || s.ref_count(target) >= 2 {
         return None;
     }
-    s.lines.push(LineItem::Task {
-        id: target,
-        done: false,
-    });
+    s.lines.push(LineItem::Task { id: target, done });
     s.rev += 1;
     Some(s)
 }
 
 fn step_web_capture(mut s: WebModelState) -> Option<WebModelState> {
-    if s.lines.len() >= 4 || s.rev >= 7 {
+    if s.tab_notebook != Nb::Active || s.lines.len() >= 4 || s.rev >= 7 {
         return None;
     }
-    s.undo = Some(UndoEntry {
-        expect_rev: s.rev,
-        prev_lines: s.lines.clone(),
-    });
+    let prev_lines = s.lines.clone();
     let note_id = s.next_note_id;
     s.next_note_id += 1;
     s.lines.push(LineItem::Note(note_id));
     s.rev += 1;
-    // Capture calls invalidate_sync(), not refreshing SQLite synchronously.
+    // Post-capture revision is recorded as expect_rev while pre-capture snapshot supplies prev_lines.
+    s.undo = Some(UndoEntry {
+        notebook: s.tab_notebook,
+        expect_rev: s.rev,
+        prev_lines,
+    });
+    Some(s)
+}
+
+fn step_other_tab_switches_default(mut s: WebModelState) -> Option<WebModelState> {
+    if s.server_default_notebook == Nb::Work {
+        return None;
+    }
+    s.server_default_notebook = Nb::Work;
+    // Tab bound to Nb::Active via X-Blink-Notebook keeps its own state untouched.
+    Some(s)
+}
+
+fn step_tab_switches_notebook(mut s: WebModelState) -> Option<WebModelState> {
+    let next_nb = match s.tab_notebook {
+        Nb::Active => Nb::Work,
+        Nb::Work => Nb::Active,
+    };
+    s.tab_notebook = next_nb;
+    s.server_default_notebook = next_nb;
+    s.undo = None;
+    if next_nb == Nb::Work && s.work_rev < 2 {
+        s.work_rev = 2;
+    }
     Some(s)
 }
 
 fn step_web_toggle(mut s: WebModelState, target: RefTag) -> Option<WebModelState> {
-    if s.rev >= 7 {
+    if s.tab_notebook != Nb::Active || s.rev >= 7 {
         return None;
     }
     let before = s.clone();
     let mut mutated_idx = None;
 
-    // 1. Exact ref hint check (`mutate_checkbox_at_hint`)
     if let Some(&hint_idx) = s.ref_hints.get(&target) {
         if let Some(LineItem::Task { id, done }) = s.lines.get_mut(hint_idx) {
             if *id == target {
                 *done = !*done;
                 mutated_idx = Some(hint_idx);
             } else {
-                // Stale hint mismatch! Invalidate hint and fall back to scan.
                 s.ref_hints.remove(&target);
             }
         } else {
@@ -182,7 +309,6 @@ fn step_web_toggle(mut s: WebModelState, target: RefTag) -> Option<WebModelState
         }
     }
 
-    // 2. Fallback scan (`mutate_checkbox_by_ref`)
     if mutated_idx.is_none() {
         let matches: Vec<usize> = s
             .lines
@@ -201,7 +327,6 @@ fn step_web_toggle(mut s: WebModelState, target: RefTag) -> Option<WebModelState
                 s.ref_hints.insert(target, idx);
             }
         } else if matches.len() > 1 {
-            // Migrate duplicates on demand (`migrate_refs`)
             if s.next_fresh_ref >= 2 {
                 return None;
             }
@@ -227,8 +352,6 @@ fn step_web_toggle(mut s: WebModelState, target: RefTag) -> Option<WebModelState
     }
 
     let idx = mutated_idx?;
-    // Invariant: ONLY the targeted task changed its `done` bit (or duplicate migration happened);
-    // never a note or unrelated line (`Inv_NoWrongLineMutation`).
     assert_eq!(s.lines.len(), before.lines.len());
     for (i, (lhs, rhs)) in before.lines.iter().zip(s.lines.iter()).enumerate() {
         if i != idx {
@@ -258,15 +381,20 @@ fn step_web_toggle(mut s: WebModelState, target: RefTag) -> Option<WebModelState
     Some(s)
 }
 
-fn step_web_cas_undo(mut s: WebModelState, sec: SecCase) -> Option<WebModelState> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UndoOutcome {
+    Succeeded,
+    Conflict,
+    SecurityRejected,
+}
+
+fn step_web_cas_undo(mut s: WebModelState, sec: SecCase) -> Option<(WebModelState, UndoOutcome)> {
     let undo = s.undo.clone()?;
     if !security_allows(sec) {
-        // Security boundary fails closed: no disk mutation
-        return Some(s);
+        return Some((s, UndoOutcome::SecurityRejected));
     }
-    if s.rev != undo.expect_rev {
-        // 409 Conflict: CAS refuses stale undo, disk untouched (`Inv_NoSilentCasClobber`)
-        return Some(s);
+    if undo.notebook != s.tab_notebook || s.rev != undo.expect_rev {
+        return Some((s, UndoOutcome::Conflict));
     }
     if s.rev >= 7 {
         return None;
@@ -275,11 +403,26 @@ fn step_web_cas_undo(mut s: WebModelState, sec: SecCase) -> Option<WebModelState
     s.rev += 1;
     s.undo = None;
     s.ref_hints.clear();
-    Some(s)
+    Some((s, UndoOutcome::Succeeded))
 }
 
 #[test]
 fn exhaustive_web_bfs_model_check_proves_all_invariants() {
+    assert!(security_allows(SecCase::Valid));
+    for rejected in [
+        SecCase::BadHost,
+        SecCase::CrossSiteFetch,
+        SecCase::BadOrigin,
+        SecCase::BadOriginGet,
+        SecCase::Unauthenticated,
+        SecCase::BearerCookieConfusion,
+    ] {
+        assert!(
+            !security_allows(rejected),
+            "security validator unexpectedly allowed {rejected:?}"
+        );
+    }
+
     let init = WebModelState::initial();
     check_invariants(&init);
 
@@ -289,19 +432,31 @@ fn exhaustive_web_bfs_model_check_proves_all_invariants() {
     queue.push_back(init);
 
     let mut transitions = 0usize;
-    let max_states = 60_000usize;
+    let mut undo_succeeded_count = 0usize;
+    let mut undo_conflict_count = 0usize;
+    let mut security_rejected_count = 0usize;
+    let max_states = 80_000usize;
 
     while let Some(cur) = queue.pop_front() {
         check_invariants(&cur);
 
         let mut next_states = Vec::new();
         next_states.push(step_list_day(cur.clone()));
+        next_states.push(step_list_tasks_open_only(cur.clone()));
         if let Some(s) = step_cli_prepend(cur.clone()) {
             next_states.push(s);
         }
+        if let Some(s) = step_other_tab_switches_default(cur.clone()) {
+            next_states.push(s);
+        }
+        if let Some(s) = step_tab_switches_notebook(cur.clone()) {
+            next_states.push(s);
+        }
         for r in [RefTag::R1, RefTag::R2] {
-            if let Some(s) = step_external_duplicate(cur.clone(), r) {
-                next_states.push(s);
+            for done in [false, true] {
+                if let Some(s) = step_external_duplicate(cur.clone(), r, done) {
+                    next_states.push(s);
+                }
             }
             if let Some(s) = step_web_toggle(cur.clone(), r) {
                 next_states.push(s);
@@ -315,9 +470,16 @@ fn exhaustive_web_bfs_model_check_proves_all_invariants() {
             SecCase::BadHost,
             SecCase::CrossSiteFetch,
             SecCase::BadOrigin,
+            SecCase::BadOriginGet,
             SecCase::Unauthenticated,
+            SecCase::BearerCookieConfusion,
         ] {
-            if let Some(s) = step_web_cas_undo(cur.clone(), sec) {
+            if let Some((s, outcome)) = step_web_cas_undo(cur.clone(), sec) {
+                match outcome {
+                    UndoOutcome::Succeeded => undo_succeeded_count += 1,
+                    UndoOutcome::Conflict => undo_conflict_count += 1,
+                    UndoOutcome::SecurityRejected => security_rejected_count += 1,
+                }
                 next_states.push(s);
             }
         }
@@ -336,11 +498,23 @@ fn exhaustive_web_bfs_model_check_proves_all_invariants() {
     }
 
     println!(
-        "web_model BFS passed: explored {} reachable states and {} transitions with 0 invariant violations",
+        "web_model BFS passed: {} states, {} transitions, {} undo successes, {} undo conflicts, {} security rejections",
         visited.len(),
-        transitions
+        transitions,
+        undo_succeeded_count,
+        undo_conflict_count,
+        security_rejected_count,
     );
     assert!(visited.len() > 200);
+    assert!(undo_succeeded_count > 0, "BFS must exercise valid CAS undo");
+    assert!(
+        undo_conflict_count > 0,
+        "BFS must exercise CAS undo 409 conflicts"
+    );
+    assert!(
+        security_rejected_count > 0,
+        "BFS must exercise security rejections"
+    );
 }
 
 #[test]
@@ -353,6 +527,8 @@ fn model_guided_real_engine_ref_hints_shift_duplicates_and_cas_undo() {
         "active".to_string(),
         None,
         "secret-token-value".to_string(),
+        "bootstrap-token-value".to_string(),
+        "cookie-token-value".to_string(),
         4173,
     );
 
@@ -382,7 +558,7 @@ fn model_guided_real_engine_ref_hints_shift_duplicates_and_cas_undo() {
         handle_request(&state, &req)
     };
 
-    // 1. Capture note Z -> immediate valid CAS undo using `expect_rev` succeeds and restores `""`
+    // 1. Capture note Z -> immediate valid CAS undo using `expect_rev` succeeds and restores `""`.
     let cap_z = send(
         "POST",
         "/api/capture",
@@ -406,7 +582,7 @@ fn model_guided_real_engine_ref_hints_shift_duplicates_and_cas_undo() {
     );
     assert_eq!(valid_undo.status, 200);
 
-    // 2. Capture task A via Web
+    // 2. Capture task A via Web.
     let cap_a = send(
         "POST",
         "/api/capture",
@@ -417,7 +593,6 @@ fn model_guided_real_engine_ref_hints_shift_duplicates_and_cas_undo() {
     let undo_json: Value = serde_json::from_slice(&cap_a.body).unwrap();
     let undo = undo_json["data"]["undo"].clone();
 
-    // Populate ref_hints via GET /api/day
     let day1 = send("GET", "/api/day", None, &[]);
     assert_eq!(day1.status, 200);
     let d1_json: Value = serde_json::from_slice(&day1.body).unwrap();
@@ -426,7 +601,7 @@ fn model_guided_real_engine_ref_hints_shift_duplicates_and_cas_undo() {
         .unwrap()
         .to_string();
 
-    // 3. External CLI prepends a line to the same daily file BEFORE the task, shifting line numbers!
+    // 3. External CLI prepends a line to the same daily file BEFORE the task, shifting line numbers.
     let daily_path = engine.substrate().paths().daily_file_for(today);
     let existing = std::fs::read_to_string(&daily_path).unwrap();
     let shifted = format!("- 00:00 Prepended externally\n{existing}");
@@ -438,8 +613,7 @@ fn model_guided_real_engine_ref_hints_shift_duplicates_and_cas_undo() {
     )
     .unwrap();
 
-    // Web ref_hints now points to the stale line (before the prepend)!
-    // Toggling MUST reject the stale hint and fall back to scan without touching the prepended line.
+    // Web ref_hints points to the stale line before the prepend; toggle must fall back to scan.
     let tog = send(
         "POST",
         "/api/tasks/toggle",
@@ -454,7 +628,7 @@ fn model_guided_real_engine_ref_hints_shift_duplicates_and_cas_undo() {
     assert!(after_toggle.contains("- 00:00 Prepended externally"));
     assert!(after_toggle.contains("[x] Alpha task"));
 
-    // 4. Stale Web undo CAS MUST fail with 409 rather than clobbering the external prepend + toggle!
+    // 4. Stale Web undo CAS fails with 409 rather than clobbering external prepend + toggle.
     let undo_put = send(
         "PUT",
         "/api/doc",
@@ -467,7 +641,7 @@ fn model_guided_real_engine_ref_hints_shift_duplicates_and_cas_undo() {
     );
     assert_eq!(undo_put.status, 409);
 
-    // Null/omitted expect_rev on existing file MUST also fail with 409 (no silent clobber)
+    // Null/omitted expect_rev on an existing file also fails with 409.
     let unguarded_put = send(
         "PUT",
         "/api/doc",
@@ -483,8 +657,8 @@ fn model_guided_real_engine_ref_hints_shift_duplicates_and_cas_undo() {
     let after_rejected_undo = std::fs::read_to_string(&daily_path).unwrap();
     assert!(after_rejected_undo.contains("[x] Alpha task"));
 
-    // 4. Duplicate embedded ref on disk: GET /api/day must stay read-only & exclude duplicate from ref_hints,
-    //    and toggle must migrate the duplicate cleanly.
+    // 5. Duplicate embedded ref across a done task and an open task:
+    //    GET /api/tasks?include_done=0 must not poison ref_hints, and toggling migrates the duplicate.
     let with_dup = format!("{after_rejected_undo}- [ ] Cloned task ^{ref_a}\n");
     blink_core::fs_safe::write_file_atomic_contained(
         &engine.substrate().paths().notebook_dir,
@@ -493,6 +667,11 @@ fn model_guided_real_engine_ref_hints_shift_duplicates_and_cas_undo() {
         false,
     )
     .unwrap();
+
+    let open_tasks = send("GET", "/api/tasks", None, &[]);
+    assert_eq!(open_tasks.status, 200);
+    let open_json: Value = serde_json::from_slice(&open_tasks.body).unwrap();
+    assert_eq!(open_json["data"]["tasks"].as_array().unwrap().len(), 1);
 
     let day_dup = send("GET", "/api/day", None, &[]);
     assert_eq!(day_dup.status, 200);
@@ -504,8 +683,6 @@ fn model_guided_real_engine_ref_hints_shift_duplicates_and_cas_undo() {
         .to_string();
     assert_ne!(cloned_ref, ref_a);
 
-    // Toggling the disambiguated copy (`cloned_ref`) must reject any non-matching hint
-    // and migrate the duplicated `^ref_a` line to a fresh unique ref!
     let tog_dup = send(
         "POST",
         "/api/tasks/toggle",
@@ -520,7 +697,23 @@ fn model_guided_real_engine_ref_hints_shift_duplicates_and_cas_undo() {
         "duplicate ref must migrate to unique IDs on toggle"
     );
 
-    // 5. Security fail-closed before auth
+    // 6. Cross-tab notebook isolation: another tab switches default to `work`,
+    //    while `X-Blink-Notebook: active` keeps reading/writing `active`.
+    let sw = send(
+        "POST",
+        "/api/notebook",
+        Some(json!({"name": "work", "create": true})),
+        &[],
+    );
+    assert_eq!(sw.status, 200);
+    let tab_active_meta = send("GET", "/api/meta", None, &[("X-Blink-Notebook", "active")]);
+    assert_eq!(tab_active_meta.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&tab_active_meta.body).unwrap()["data"]["active_notebook"],
+        "active"
+    );
+
+    // 7. Security fail-closed before auth.
     let bad_sec = send(
         "POST",
         "/api/capture",

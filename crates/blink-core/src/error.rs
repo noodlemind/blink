@@ -4,8 +4,8 @@ use std::io;
 /// Errors returned by the core Markdown substrate ports.
 #[derive(Debug)]
 pub enum CoreError {
-    /// Caller supplied invalid input (e.g. empty capture, delimiter in body, invalid line number,
-    /// or path escaping the notebook directory).
+    /// Caller supplied invalid input (e.g. empty capture, invalid line number,
+    /// malformed YAML frontmatter, or path escaping the notebook directory).
     InvalidInput(String),
     /// Requested entry, file, or target does not exist.
     NotFound(String),

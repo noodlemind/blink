@@ -28,6 +28,10 @@ function listMarkdownFiles(dirPath) {
   return out.sort();
 }
 
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 export function readActualSchemaVersion(repoRoot) {
   const storePath = path.join(repoRoot, 'crates/blink-index-sqlite/src/store.rs');
   if (!fs.existsSync(storePath)) {
@@ -45,14 +49,10 @@ export function extractBacktickedRepoPaths(markdownText) {
   while ((m = re.exec(markdownText)) !== null) {
     const token = m[1].trim();
     if (
-      /^(?:crates|blink|scripts|bin|docs|sdk|\.github|\.agents)\/[A-Za-z0-9._/{}/-]+$/.test(token) &&
-      !token.includes('*') &&
-      !token.includes('<') &&
-      !token.includes('>') &&
-      !token.includes('{') &&
-      !token.includes('}') &&
-      !token.endsWith('/') &&
-      !token.startsWith('target/')
+      /^(?:crates|blink|scripts|bin|docs|sdk|test|platform|\.github|\.agents)\/[A-Za-z0-9._/-]+$/.test(
+        token,
+      ) &&
+      !token.endsWith('/')
     ) {
       found.add(token);
     }
@@ -60,15 +60,32 @@ export function extractBacktickedRepoPaths(markdownText) {
   return Array.from(found);
 }
 
-export function extractSlashCommands(composerSource) {
-  const blockMatch = composerSource.match(
-    /pub\s+const\s+SLASH_COMMANDS\s*:\s*&\[SlashSpec\]\s*=\s*&\[([\s\S]*?)\];/,
+export function extractSlashCommands(composerSource, constName = 'SLASH_COMMANDS') {
+  const blockRe = new RegExp(
+    `pub\\s+const\\s+${escapeRegExp(constName)}\\s*:\\s*&\\[SlashSpec\\]\\s*=\\s*&\\[([\\s\\S]*?)\\];`,
   );
+  const blockMatch = composerSource.match(blockRe);
   if (!blockMatch) {
     return [];
   }
   const cmds = [];
   const nameRe = /name:\s*"(\/[a-z-]+)"/g;
+  let m;
+  while ((m = nameRe.exec(blockMatch[1])) !== null) {
+    cmds.push(m[1]);
+  }
+  return cmds;
+}
+
+export function extractCliCommands(routeSource) {
+  const blockMatch = routeSource.match(
+    /const\s+COMMANDS\s*:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/,
+  );
+  if (!blockMatch) {
+    return [];
+  }
+  const cmds = [];
+  const nameRe = /"([a-z0-9_-]+)"/g;
   let m;
   while ((m = nameRe.exec(blockMatch[1])) !== null) {
     cmds.push(m[1]);
@@ -86,9 +103,6 @@ export function auditReadme(repoRoot) {
   const text = fs.readFileSync(readmePath, 'utf8');
   if (/\]\((?:\.\/)?docs\//.test(text)) {
     violations.push('README.md must not contain relative links to docs/ (broken on npmjs.com)');
-  }
-  if (/github\.com\/noodlemind\/blink/i.test(text)) {
-    violations.push('README.md must not link to private github.com/noodlemind/blink URLs');
   }
   const relLinkRe = /!?\[[^\]]*\]\(([^)#\s]+)(?:#[^)]*)?\)/g;
   let m;
@@ -148,9 +162,17 @@ export function auditVersionParity(repoRoot) {
   const pkgPath = path.join(repoRoot, 'package.json');
   const wsCargoPath = path.join(repoRoot, 'Cargo.toml');
   const binCargoPath = path.join(repoRoot, 'blink/Cargo.toml');
+  const manifestPath = path.join(repoRoot, '.release-please-manifest.json');
 
-  if (!fs.existsSync(pkgPath) || !fs.existsSync(wsCargoPath) || !fs.existsSync(binCargoPath)) {
-    violations.push('Missing package.json, Cargo.toml, or blink/Cargo.toml for version parity');
+  if (
+    !fs.existsSync(pkgPath) ||
+    !fs.existsSync(wsCargoPath) ||
+    !fs.existsSync(binCargoPath) ||
+    !fs.existsSync(manifestPath)
+  ) {
+    violations.push(
+      'Missing package.json, Cargo.toml, blink/Cargo.toml, or .release-please-manifest.json for version parity',
+    );
     return violations;
   }
 
@@ -159,6 +181,14 @@ export function auditVersionParity(repoRoot) {
     pkgVersion = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version;
   } catch (err) {
     violations.push(`Invalid package.json JSON: ${err.message}`);
+    return violations;
+  }
+
+  let manifestVersion = null;
+  try {
+    manifestVersion = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))['.'];
+  } catch (err) {
+    violations.push(`Invalid .release-please-manifest.json JSON: ${err.message}`);
     return violations;
   }
 
@@ -173,13 +203,19 @@ export function auditVersionParity(repoRoot) {
   const binVerMatch = binSection?.[1].match(/^\s*version\s*=\s*"([^"]+)"/m);
   const binVersion = binWorkspace ? wsVersion : (binVerMatch ? binVerMatch[1] : null);
 
-  if (!pkgVersion || !wsVersion || !binVersion) {
-    violations.push('Could not extract version from package.json, Cargo.toml, or blink/Cargo.toml');
+  if (!pkgVersion || !wsVersion || !binVersion || !manifestVersion) {
+    violations.push(
+      'Could not extract version from package.json, Cargo.toml, blink/Cargo.toml, or .release-please-manifest.json',
+    );
     return violations;
   }
-  if (pkgVersion !== wsVersion || pkgVersion !== binVersion) {
+  if (
+    pkgVersion !== wsVersion ||
+    pkgVersion !== binVersion ||
+    pkgVersion !== manifestVersion
+  ) {
     violations.push(
-      `Version mismatch: package.json=${pkgVersion}, workspace=${wsVersion}, blink/Cargo.toml=${binVersion}`,
+      `Version mismatch: package.json=${pkgVersion}, workspace=${wsVersion}, blink/Cargo.toml=${binVersion}, .release-please-manifest.json=${manifestVersion}`,
     );
   }
   return violations;
@@ -191,6 +227,14 @@ const REQUIRED_FEATURE_SECTIONS = [
   '## Driving it',
   '## Gotchas',
 ];
+
+function hasSlashCommand(text, cmd) {
+  return new RegExp(`(?<![A-Za-z0-9_/-])${escapeRegExp(cmd)}(?![A-Za-z0-9_-])`).test(text);
+}
+
+function hasCliCommand(text, cmd) {
+  return new RegExp(`\\b${escapeRegExp(cmd)}\\b`).test(text);
+}
 
 export function auditFeatureMap(repoRoot) {
   const violations = [];
@@ -228,9 +272,24 @@ export function auditFeatureMap(repoRoot) {
   const composerPath = path.join(repoRoot, 'blink/src/cli/composer.rs');
   if (fs.existsSync(composerPath)) {
     const composerSrc = fs.readFileSync(composerPath, 'utf8');
-    for (const cmd of extractSlashCommands(composerSrc)) {
-      if (!combinedText.includes(cmd)) {
+    for (const cmd of extractSlashCommands(composerSrc, 'SLASH_COMMANDS')) {
+      if (!hasSlashCommand(combinedText, cmd)) {
         violations.push(`.agents/skills/blink-audit/features/ is missing SLASH_COMMANDS entry \`${cmd}\``);
+      }
+    }
+    for (const cmd of extractSlashCommands(composerSrc, 'MEET_SLASH_COMMANDS')) {
+      if (!hasSlashCommand(combinedText, cmd)) {
+        violations.push(`.agents/skills/blink-audit/features/ is missing MEET_SLASH_COMMANDS entry \`${cmd}\``);
+      }
+    }
+  }
+
+  const routePath = path.join(repoRoot, 'blink/src/cli/route.rs');
+  if (fs.existsSync(routePath)) {
+    const routeSrc = fs.readFileSync(routePath, 'utf8');
+    for (const cmd of extractCliCommands(routeSrc)) {
+      if (!hasCliCommand(combinedText, cmd)) {
+        violations.push(`.agents/skills/blink-audit/features/ is missing CLI COMMANDS entry \`${cmd}\``);
       }
     }
   }

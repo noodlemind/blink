@@ -74,9 +74,9 @@ export function listPeImports(binary) {
 
   function rvaToOffset(rva) {
     for (const section of sections) {
-      const size = Math.max(section.virtualSize, section.rawSize);
-      if (rva >= section.virtualAddress && rva < section.virtualAddress + size) {
-        const offset = section.rawOffset + (rva - section.virtualAddress);
+      const delta = rva - section.virtualAddress;
+      if (delta >= 0 && delta < section.rawSize) {
+        const offset = section.rawOffset + delta;
         assertRange(image, offset, 1, `RVA 0x${rva.toString(16)}`);
         return offset;
       }

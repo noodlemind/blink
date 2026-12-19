@@ -154,8 +154,7 @@ pub fn filter_edges_bfs(
                 .dst_path
                 .as_deref()
                 .is_some_and(|dp| frontier_set.contains(dp))
-                || (edge.dst_path.is_none() && frontier_set.contains(edge.dst.as_str()))
-                || frontier_set.contains(edge.dst.as_str());
+                || (edge.dst_path.is_none() && frontier_set.contains(edge.dst.as_str()));
 
             let hits = match direction {
                 GraphDirection::Out => matches_src,
@@ -580,9 +579,9 @@ pub fn render_dot(graph: &DocGraphResult) -> String {
     for (idx, node) in graph.nodes.iter().enumerate() {
         let syn = format!("n{idx}");
         id_map.insert(node.id.as_str(), syn.clone());
-        let raw_label = if let Some(ref rel) = node.rel_path {
+        let label = if let Some(ref rel) = node.rel_path {
             if node.title.eq_ignore_ascii_case(rel) {
-                rel.clone()
+                sanitize_dot_label(rel)
             } else {
                 format!(
                     "{}\\n{}",
@@ -592,15 +591,6 @@ pub fn render_dot(graph: &DocGraphResult) -> String {
             }
         } else {
             sanitize_dot_label(&node.title)
-        };
-        let label = if node.rel_path.is_some()
-            && !node
-                .title
-                .eq_ignore_ascii_case(node.rel_path.as_deref().unwrap_or(""))
-        {
-            raw_label
-        } else {
-            sanitize_dot_label(&raw_label)
         };
         if node.resolved {
             out.push_str(&format!("  {syn} [label=\"{label}\"];\n"));
@@ -830,6 +820,12 @@ fn find_cycles(
         let mut sorted_scc = scc;
         sorted_scc.sort_unstable();
 
+        let ctx = CycleDfsCtx {
+            adj: &adj,
+            scc_set: &scc_set,
+            nodes: &nodes,
+            max_cycles,
+        };
         for &start in &sorted_scc {
             if out_set.len() >= max_cycles {
                 break;
@@ -837,54 +833,45 @@ fn find_cycles(
             let mut path = vec![start];
             let mut on_path = HashSet::new();
             on_path.insert(start);
-            dfs_elementary_cycles(
-                start,
-                start,
-                &adj,
-                &scc_set,
-                &mut on_path,
-                &mut path,
-                &nodes,
-                max_cycles,
-                &mut out_set,
-            );
+            dfs_elementary_cycles(&ctx, start, start, &mut on_path, &mut path, &mut out_set);
         }
     }
 
     out_set.into_iter().collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+struct CycleDfsCtx<'a> {
+    adj: &'a [Vec<usize>],
+    scc_set: &'a HashSet<usize>,
+    nodes: &'a [String],
+    max_cycles: usize,
+}
+
 fn dfs_elementary_cycles(
+    ctx: &CycleDfsCtx<'_>,
     start: usize,
     curr: usize,
-    adj: &[Vec<usize>],
-    scc_set: &HashSet<usize>,
     on_path: &mut HashSet<usize>,
     path: &mut Vec<usize>,
-    nodes: &[String],
-    max_cycles: usize,
     out_set: &mut BTreeSet<Vec<String>>,
 ) {
-    if out_set.len() >= max_cycles || path.len() > 20 {
+    if out_set.len() >= ctx.max_cycles || path.len() > 20 {
         return;
     }
-    for &next in &adj[curr] {
-        if !scc_set.contains(&next) {
+    for &next in &ctx.adj[curr] {
+        if !ctx.scc_set.contains(&next) {
             continue;
         }
         if next == start && path.len() >= 2 {
-            let cycle: Vec<String> = path.iter().map(|&i| nodes[i].clone()).collect();
+            let cycle: Vec<String> = path.iter().map(|&i| ctx.nodes[i].clone()).collect();
             out_set.insert(canonicalize_cycle(cycle));
-            if out_set.len() >= max_cycles {
+            if out_set.len() >= ctx.max_cycles {
                 return;
             }
         } else if next > start && !on_path.contains(&next) && path.len() < 20 {
             on_path.insert(next);
             path.push(next);
-            dfs_elementary_cycles(
-                start, next, adj, scc_set, on_path, path, nodes, max_cycles, out_set,
-            );
+            dfs_elementary_cycles(ctx, start, next, on_path, path, out_set);
             path.pop();
             on_path.remove(&next);
         }

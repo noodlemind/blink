@@ -32,7 +32,7 @@ pub enum LinkKind {
     Mention,
 }
 
-/// A `[[wikilink]]` or `#tag` reference extracted from Markdown text.
+/// A `[[wikilink]]`, `#tag`, or `@mention` reference extracted from Markdown text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedLink {
     pub target: String,
@@ -40,7 +40,7 @@ pub struct ExtractedLink {
     pub kind: LinkKind,
 }
 
-/// Parsed YAML frontmatter metadata from a permanent Zettel note (`notes/*.md`).
+/// Parsed YAML frontmatter metadata from a Markdown note.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NoteFrontmatter {
     pub id: Option<String>,

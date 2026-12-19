@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use blink_core::markdown::parse_entries;
+use blink_core::markdown::{is_zettel_content, parse_entries};
 use blink_core::{Entry, FindPort, FindQuery};
 
 use crate::adapters::checkbox::hide_checkbox_ref;
@@ -24,8 +24,13 @@ pub fn search(
         .arg("--line-number")
         .arg("--no-heading")
         .arg("--null")
+        .arg("--no-ignore")
         .arg("--glob")
         .arg("*.md")
+        .arg("--glob")
+        .arg("!trails/**")
+        .arg("--glob")
+        .arg("!archive/**")
         .arg("--max-count")
         .arg(limit.to_string())
         .arg("--")
@@ -37,7 +42,7 @@ pub fn search(
         Ok(out) if out.status.success() || !out.stdout.is_empty() => {
             let text = String::from_utf8_lossy(&out.stdout);
             let mut results = Vec::new();
-            let mut entry_cache: HashMap<String, Vec<Entry>> = HashMap::new();
+            let mut entry_cache: HashMap<String, (bool, Vec<Entry>)> = HashMap::new();
             for line in text.lines().take(limit as usize) {
                 if let Some(mut result) = parse_rg_line(line) {
                     enrich_rg_result(&mut result, &mut entry_cache);
@@ -68,18 +73,26 @@ pub fn search(
     }
 }
 
-fn enrich_rg_result(result: &mut SearchResult, cache: &mut HashMap<String, Vec<Entry>>) {
+fn enrich_rg_result(result: &mut SearchResult, cache: &mut HashMap<String, (bool, Vec<Entry>)>) {
     if !cache.contains_key(&result.path) {
-        let entries = fs::read_to_string(&result.path)
-            .map(|content| parse_entries(&content, Path::new(&result.path)))
+        let p = Path::new(&result.path);
+        let parsed = fs::read_to_string(&result.path)
+            .map(|content| (is_zettel_content(&content, p), parse_entries(&content, p)))
             .unwrap_or_default();
-        cache.insert(result.path.clone(), entries);
+        cache.insert(result.path.clone(), parsed);
     }
-    if let Some(entries) = cache.get(&result.path) {
-        if let Some(entry) = entries
+    if let Some((is_zettel, entries)) = cache.get(&result.path) {
+        let matched = entries
             .iter()
             .find(|e| result.line_start >= e.line_start && result.line_start <= e.line_end)
-        {
+            .or_else(|| {
+                if *is_zettel {
+                    entries.first().filter(|e| result.line_start < e.line_start)
+                } else {
+                    None
+                }
+            });
+        if let Some(entry) = matched {
             result.docid = entry.docid.clone();
             result.body = entry.body.clone();
             result.line_end = entry.line_end;

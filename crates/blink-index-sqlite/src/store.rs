@@ -264,7 +264,14 @@ pub(crate) struct Store {
 impl Store {
     pub(crate) fn open(db_path: &Path) -> rusqlite::Result<Self> {
         if let Some(parent) = db_path.parent() {
-            fs::create_dir_all(parent).ok();
+            let creating = !parent.exists();
+            if fs::create_dir_all(parent).is_ok() && creating {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
+            }
         }
         let conn = Connection::open(db_path)?;
         let store = Self { conn };
@@ -391,28 +398,6 @@ impl Store {
             map.insert(path, (mtime, ctime, size));
         }
         Ok(map)
-    }
-
-    pub(crate) fn delete_file_meta(&self, path: &str) -> rusqlite::Result<()> {
-        self.conn
-            .execute("DELETE FROM indexed_files WHERE path = ?1", params![path])?;
-        Ok(())
-    }
-
-    pub(crate) fn delete_file_rows(&self, path: &str) -> rusqlite::Result<()> {
-        delete_file_rows_conn(&self.conn, path)
-    }
-
-    pub(crate) fn prune_orphan_virtual_nodes(&self) -> rusqlite::Result<()> {
-        self.conn.execute(
-            "DELETE FROM nodes
-             WHERE kind = 'virtual'
-               AND NOT EXISTS (
-                   SELECT 1 FROM links WHERE links.target_norm = nodes.norm_key
-               )",
-            [],
-        )?;
-        Ok(())
     }
 
     pub(crate) fn list_nodes(&self, query: &str, limit: u32) -> rusqlite::Result<Vec<NodeSummary>> {
@@ -785,10 +770,10 @@ impl Store {
     }
 
     pub(crate) fn get_by_docid(&self, docid: &str) -> rusqlite::Result<Option<FindHit>> {
-        let id = docid.trim_start_matches('#');
+        let id = docid.trim().trim_start_matches('#');
         let mut stmt = self.conn.prepare(
             "SELECT docid, path, title, body, line_start, line_end, created_at
-             FROM documents WHERE docid = ?1 AND active = 1 LIMIT 1",
+             FROM documents WHERE LOWER(docid) = LOWER(?1) AND active = 1 LIMIT 1",
         )?;
         let mut rows = stmt.query([id])?;
         if let Some(row) = rows.next()? {
@@ -807,17 +792,29 @@ impl Store {
         Ok(None)
     }
 
+    pub(crate) fn get_file_meta_by_path(
+        &self,
+        path: &Path,
+    ) -> rusqlite::Result<Option<(String, Option<String>, String)>> {
+        let path_str = path.to_string_lossy();
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT rel_path, stable_id, rev FROM files WHERE path = ?1 LIMIT 1")?;
+        let mut rows = stmt.query(params![path_str.as_ref()])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some((row.get(0)?, row.get(1)?, row.get(2)?)))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub(crate) fn recent(&self, limit: u32, days: u32) -> rusqlite::Result<Vec<FindHit>> {
         let now = chrono::Local::now();
-        let cutoff = now - chrono::Duration::days(days as i64);
-        let cutoff_str = cutoff.to_rfc3339();
         let max_str = format!("{}T23:59:59.999Z", now.format("%Y-%m-%d"));
-        let mut stmt = self.conn.prepare(
-            "SELECT docid, path, title, body, line_start, line_end, created_at
-             FROM documents WHERE active = 1 AND created_at >= ?1 AND created_at <= ?2
-             ORDER BY created_at DESC, line_start DESC LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(params![cutoff_str, max_str, limit], |row| {
+        let cutoff_opt = chrono::TimeDelta::try_days(i64::from(days))
+            .and_then(|delta| now.checked_sub_signed(delta))
+            .map(|dt| dt.to_rfc3339());
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<FindHit> {
             let path: String = row.get(1)?;
             Ok(FindHit {
                 docid: row.get(0)?,
@@ -829,8 +826,24 @@ impl Store {
                 created_at: row.get(6)?,
                 score: 0.0,
             })
-        })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        };
+        if let Some(cutoff_str) = cutoff_opt {
+            let mut stmt = self.conn.prepare(
+                "SELECT docid, path, title, body, line_start, line_end, created_at
+                 FROM documents WHERE active = 1 AND created_at >= ?1 AND created_at <= ?2
+                 ORDER BY created_at DESC, line_start DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![cutoff_str, max_str, limit], map_row)?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT docid, path, title, body, line_start, line_end, created_at
+                 FROM documents WHERE active = 1 AND created_at <= ?1
+                 ORDER BY created_at DESC, line_start DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![max_str, limit], map_row)?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        }
     }
 
     pub(crate) fn count(&self) -> rusqlite::Result<u32> {
@@ -898,42 +911,128 @@ impl Store {
 }
 
 pub(crate) fn insert_entry_conn(conn: &Connection, entry: &Entry) -> rusqlite::Result<i64> {
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO documents (docid, path, title, body, line_start, line_end, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            entry.docid,
-            entry.path.to_string_lossy().to_string(),
-            entry.title,
-            entry.body,
-            entry.line_start,
-            entry.line_end,
-            entry.created_at,
-        ],
     )?;
+    stmt.execute(params![
+        entry.docid,
+        entry.path.to_string_lossy().to_string(),
+        entry.title,
+        entry.body,
+        entry.line_start,
+        entry.line_end,
+        entry.created_at,
+    ])?;
     Ok(conn.last_insert_rowid())
 }
 
 pub(crate) fn delete_file_rows_conn(conn: &Connection, path: &str) -> rusqlite::Result<()> {
     let rel_path: Option<String> = conn
-        .query_row(
-            "SELECT rel_path FROM files WHERE path = ?1 LIMIT 1",
-            params![path],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT rel_path FROM files WHERE path = ?1 LIMIT 1")?
+        .query_row(params![path], |row| row.get(0))
         .ok();
     if let Some(rel) = rel_path {
-        conn.execute("DELETE FROM fm_scalar WHERE path = ?1", params![rel])?;
-        conn.execute("DELETE FROM edges WHERE src_path = ?1", params![rel])?;
-        conn.execute("DELETE FROM files WHERE rel_path = ?1", params![rel])?;
+        conn.prepare_cached("DELETE FROM fm_scalar WHERE path = ?1")?
+            .execute(params![rel])?;
+        conn.prepare_cached("DELETE FROM edges WHERE src_path = ?1")?
+            .execute(params![rel])?;
+        conn.prepare_cached("DELETE FROM files WHERE rel_path = ?1")?
+            .execute(params![rel])?;
     }
-    conn.execute("DELETE FROM documents WHERE path = ?1", params![path])?;
-    conn.execute("DELETE FROM links WHERE source_path = ?1", params![path])?;
-    conn.execute("DELETE FROM nodes WHERE path = ?1", params![path])?;
-    conn.execute("DELETE FROM tasks WHERE path = ?1", params![path])?;
-    conn.execute("DELETE FROM meetings WHERE path = ?1", params![path])?;
-    conn.execute("DELETE FROM urls WHERE path = ?1", params![path])?;
+    conn.prepare_cached("DELETE FROM documents WHERE path = ?1")?
+        .execute(params![path])?;
+    conn.prepare_cached("DELETE FROM links WHERE source_path = ?1")?
+        .execute(params![path])?;
+    conn.prepare_cached("DELETE FROM nodes WHERE path = ?1")?
+        .execute(params![path])?;
+    conn.prepare_cached("DELETE FROM tasks WHERE path = ?1")?
+        .execute(params![path])?;
+    conn.prepare_cached("DELETE FROM meetings WHERE path = ?1")?
+        .execute(params![path])?;
+    conn.prepare_cached("DELETE FROM urls WHERE path = ?1")?
+        .execute(params![path])?;
     Ok(())
+}
+
+pub(crate) fn build_file_resolver_conn(
+    conn: &Connection,
+) -> rusqlite::Result<HashMap<String, String>> {
+    let mut resolver: HashMap<String, String> = HashMap::new();
+    let mut file_rows: Vec<(String, Option<String>, String)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare_cached("SELECT rel_path, stable_id, title FROM files ORDER BY rel_path ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            file_rows.push(row?);
+        }
+    }
+
+    // Pass 1: exact and case-folded rel_path.
+    for (rel_path, _, _) in &file_rows {
+        resolver.insert(rel_path.clone(), rel_path.clone());
+        resolver.insert(rel_path.to_ascii_lowercase(), rel_path.clone());
+    }
+    // Pass 2: stable_id takes strict precedence over titles and aliases.
+    for (rel_path, stable_id, _) in &file_rows {
+        if let Some(ref sid) = stable_id {
+            resolver.insert(sid.clone(), rel_path.clone());
+            let norm_sid = normalize_node_key(sid);
+            if !norm_sid.is_empty() {
+                resolver.entry(norm_sid).or_insert_with(|| rel_path.clone());
+            }
+        }
+    }
+    // Pass 3: document title.
+    for (rel_path, _, title) in &file_rows {
+        let norm_title = normalize_node_key(title);
+        if !norm_title.is_empty() {
+            resolver
+                .entry(norm_title)
+                .or_insert_with(|| rel_path.clone());
+        }
+    }
+    // Pass 4: frontmatter aliases.
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT path, value FROM fm_scalar
+             WHERE LOWER(key) = 'aliases'
+             ORDER BY path ASC, ord ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (rel_path, alias) = row?;
+            let norm_alias = normalize_node_key(&alias);
+            if !norm_alias.is_empty() {
+                resolver
+                    .entry(norm_alias)
+                    .or_insert_with(|| rel_path.clone());
+            }
+        }
+    }
+    Ok(resolver)
+}
+
+fn resolve_from_map(resolver: &HashMap<String, String>, dst: &str) -> Option<String> {
+    if let Some(rel) = resolver.get(dst) {
+        return Some(rel.clone());
+    }
+    let norm = normalize_node_key(unwrap_node_target(dst));
+    if !norm.is_empty() {
+        if let Some(rel) = resolver.get(&norm) {
+            return Some(rel.clone());
+        }
+    }
+    None
 }
 
 pub(crate) fn resolve_file_rel_conn(
@@ -945,6 +1044,10 @@ pub(crate) fn resolve_file_rel_conn(
         params![target],
         |row| row.get::<_, String>(0),
     ) {
+        return Ok(Some(rel));
+    }
+    let resolver = build_file_resolver_conn(conn)?;
+    if let Some(rel) = resolve_from_map(&resolver, target) {
         return Ok(Some(rel));
     }
     let norm = normalize_node_key(unwrap_node_target(target));
@@ -965,21 +1068,37 @@ pub(crate) fn resolve_file_rel_conn(
 }
 
 pub(crate) fn resolve_edge_destinations_conn(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE edges
-         SET dst_path = COALESCE(
-             (SELECT f.rel_path FROM files f WHERE f.rel_path = edges.dst ORDER BY f.rel_path ASC LIMIT 1),
-             (SELECT f.rel_path FROM files f WHERE f.stable_id = edges.dst ORDER BY f.rel_path ASC LIMIT 1),
-             (SELECT f.rel_path FROM files f WHERE LOWER(f.stable_id) = edges.dst ORDER BY f.rel_path ASC LIMIT 1),
-             (SELECT f.rel_path
-              FROM nodes n
-              JOIN files f ON f.path = n.path
-              WHERE n.kind != 'virtual' AND n.norm_key = edges.dst
-              ORDER BY f.rel_path ASC
-              LIMIT 1)
-         )",
-        [],
-    )?;
+    let resolver = build_file_resolver_conn(conn)?;
+    let mut updates: Vec<(String, u32, String, String, Option<String>)> = Vec::new();
+    {
+        let mut stmt =
+            conn.prepare_cached("SELECT src_path, src_line, kind, dst, dst_path FROM edges")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as u32,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (src_path, src_line, kind, dst, cur_dst_path) = row?;
+            let resolved = resolve_from_map(&resolver, &dst);
+            if resolved != cur_dst_path {
+                updates.push((src_path, src_line, kind, dst, resolved));
+            }
+        }
+    }
+    if !updates.is_empty() {
+        let mut upd = conn.prepare_cached(
+            "UPDATE edges SET dst_path = ?1
+             WHERE src_path = ?2 AND src_line = ?3 AND kind = ?4 AND dst = ?5",
+        )?;
+        for (src_path, src_line, kind, dst, dst_path) in updates {
+            upd.execute(params![dst_path, src_path, src_line, kind, dst])?;
+        }
+    }
     Ok(())
 }
 
@@ -1010,31 +1129,61 @@ pub fn sanitize_fts_query(input: &str) -> String {
         return "\"\"".to_string();
     }
 
-    if trimmed.to_uppercase().contains(" OR ") {
-        let parts: Vec<String> = trimmed
-            .split_whitespace()
-            .filter(|p| !p.eq_ignore_ascii_case("OR"))
-            .map(format_fts_term)
-            .collect();
-        return parts.join(" OR ");
-    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let has_or = tokens.contains(&"OR")
+        || (tokens.len() > 1 && tokens.iter().any(|t| t.eq_ignore_ascii_case("OR")));
 
-    if trimmed.contains(" -") {
-        let mut tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        let mut out = Vec::new();
-        while let Some(tok) = tokens.first().copied() {
-            tokens.remove(0);
-            if tok.starts_with('-') && tok.len() > 1 {
-                let neg = tok[1..].replace('"', "\"\"");
-                out.push(format!("NOT \"{neg}\""));
-            } else {
-                out.push(format_fts_term(tok));
-            }
+    let mut pos_tokens: Vec<&str> = Vec::new();
+    let mut neg_terms: Vec<String> = Vec::new();
+    for &tok in &tokens {
+        if has_or && tok.eq_ignore_ascii_case("OR") {
+            continue;
         }
-        return out.join(" AND ");
+        if let Some(neg) = tok
+            .strip_prefix('-')
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        {
+            let escaped = neg.replace('"', "\"\"");
+            neg_terms.push(format!("\"{escaped}\""));
+        } else {
+            pos_tokens.push(tok);
+        }
     }
 
-    format_fts_term(trimmed)
+    if neg_terms.is_empty() {
+        if !has_or {
+            return format_fts_term(trimmed);
+        }
+        if pos_tokens.is_empty() {
+            return "\"\"".to_string();
+        }
+        return pos_tokens
+            .iter()
+            .map(|t| format_fts_term(t))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+    }
+
+    if pos_tokens.is_empty() {
+        return "\"\"".to_string();
+    }
+
+    let joiner = if has_or { " OR " } else { " AND " };
+    let pos_joined = pos_tokens
+        .iter()
+        .map(|t| format_fts_term(t))
+        .collect::<Vec<_>>()
+        .join(joiner);
+    let mut out = if pos_tokens.len() > 1 {
+        format!("({pos_joined})")
+    } else {
+        pos_joined
+    };
+    for neg in &neg_terms {
+        out.push_str(" NOT ");
+        out.push_str(neg);
+    }
+    out
 }
 
 fn format_fts_term(raw: &str) -> String {

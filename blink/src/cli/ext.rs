@@ -67,11 +67,28 @@ pub fn run_external_with_context(
     Ok(())
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn find_external_binary(bin_name: &str) -> Option<PathBuf> {
     if let Ok(current) = env::current_exe() {
         if let Some(dir) = current.parent() {
             let sibling = dir.join(bin_name);
-            if sibling.is_file() {
+            if is_executable_file(&sibling) {
                 return Some(sibling);
             }
         }
@@ -79,7 +96,7 @@ fn find_external_binary(bin_name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(bin_name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }

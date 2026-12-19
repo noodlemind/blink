@@ -3,7 +3,7 @@ use std::fmt;
 use sha2::{Digest, Sha256};
 
 use crate::error::CoreError;
-use crate::fs_safe::is_windows_reserved_device_name;
+use crate::fs_safe::has_windows_reserved_device_name;
 
 /// Canonical SHA-256 content revision digest (64 lowercase hex characters).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -79,6 +79,7 @@ impl NotebookName {
         }
         for seg in &segments {
             if seg.is_empty()
+                || *seg != seg.trim()
                 || *seg == "."
                 || *seg == ".."
                 || seg.starts_with('.')
@@ -87,6 +88,11 @@ impl NotebookName {
             {
                 return Err(CoreError::InvalidInput(format!(
                     "unsafe notebook segment in {raw:?}"
+                )));
+            }
+            if has_windows_reserved_device_name(seg) {
+                return Err(CoreError::InvalidInput(format!(
+                    "reserved device name in notebook name: {raw:?}"
                 )));
             }
         }
@@ -158,13 +164,7 @@ impl NotebookRelPath {
                     "unsafe path component in notebook path: {raw:?}"
                 )));
             }
-            let stem = part
-                .split('.')
-                .next()
-                .unwrap_or("")
-                .trim_end_matches([' ', '.'])
-                .to_ascii_uppercase();
-            if is_windows_reserved_device_name(&stem) {
+            if has_windows_reserved_device_name(part) {
                 return Err(CoreError::InvalidInput(format!(
                     "reserved device name in notebook path: {raw:?}"
                 )));

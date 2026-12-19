@@ -10,39 +10,21 @@ use crate::adapters::dates;
 use crate::adapters::graph::NodeKind;
 use crate::engine::Blink;
 
+use super::super::open::{prepare_blocking_editor_command, resolve_editor_command};
 use super::state::{ReplFocus, ReplState};
 use super::{capture_into_focus, focus_and_render_day, get_or_init, render_node_view};
-
-pub(super) fn resolve_editor_command() -> String {
-    for key in ["EDITOR", "VISUAL"] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    if cfg!(windows) {
-        "notepad".into()
-    } else {
-        "vi".into()
-    }
-}
 
 pub(super) fn spawn_editor_with(
     path: &Path,
     editor_raw: &str,
 ) -> io::Result<std::process::ExitStatus> {
-    if Path::new(editor_raw).exists() {
-        return Command::new(editor_raw).arg(path).status();
-    }
-    let mut parts = editor_raw.split_whitespace();
-    let program = parts.next().unwrap_or("vi");
-    Command::new(program).args(parts).arg(path).status()
+    let (program, args) =
+        prepare_blocking_editor_command(editor_raw, path, 1).map_err(io::Error::other)?;
+    Command::new(&program).args(&args).status()
 }
 
 pub(super) fn spawn_editor(path: &Path) -> io::Result<std::process::ExitStatus> {
-    let editor_raw = resolve_editor_command();
+    let editor_raw = resolve_editor_command("vi");
     spawn_editor_with(path, &editor_raw)
 }
 
@@ -133,7 +115,7 @@ where
     W: Write,
     F: FnOnce() -> Blink,
 {
-    let editor_cmd = resolve_editor_command();
+    let editor_cmd = resolve_editor_command("vi");
     edit_target_in_editor_with(
         writer,
         state,
@@ -233,18 +215,18 @@ where
         return edit_target_in_editor(writer, state, engine, init_opt, None, use_color);
     }
 
-    let dir = tempfile::tempdir()?;
-    let tmp = dir.path().join("blink-note.md");
-    #[allow(clippy::disallowed_methods)]
-    // Scratch draft file in private tempdir for external editor.
-    fs::write(&tmp, draft)?;
+    let mut tmp = tempfile::Builder::new().suffix(".md").tempfile()?;
+    if !draft.is_empty() {
+        tmp.write_all(draft.as_bytes())?;
+        tmp.as_file_mut().flush()?;
+    }
 
-    let status = spawn_editor(&tmp)?;
+    let status = spawn_editor(tmp.path())?;
     if !status.success() {
         return Err("editor exited with error".into());
     }
 
-    let edited = fs::read_to_string(&tmp)?;
+    let edited = fs::read_to_string(tmp.path())?;
     let trimmed = edited.trim();
     if !trimmed.is_empty() {
         capture_into_focus(writer, state, engine, init_opt, trimmed, true, use_color)?;

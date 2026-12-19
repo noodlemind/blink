@@ -114,7 +114,19 @@ impl NotebookPaths {
     }
 
     pub fn is_note_file(&self, path: &Path) -> bool {
-        let norm_path = normalize_lexical(path);
+        let candidate = if path.is_relative() {
+            let norm_rel = normalize_lexical(path);
+            if norm_rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                return false;
+            }
+            self.notebook_dir.join(norm_rel)
+        } else {
+            path.to_path_buf()
+        };
+        let norm_path = normalize_lexical(&candidate);
         let norm_base = normalize_lexical(&self.notebook_dir);
         let Ok(rel) = norm_path.strip_prefix(&norm_base) else {
             return false;
@@ -163,18 +175,30 @@ pub fn sidecar_path(filepath: &Path) -> PathBuf {
     let parent = filepath.parent().filter(|p| !p.as_os_str().is_empty());
     let notebook_dir = match parent {
         Some(p) => {
-            let is_subdir = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| matches!(name, "notes" | "archive"));
-            if is_subdir {
-                p.parent()
-                    .filter(|gp| !gp.as_os_str().is_empty())
-                    .unwrap_or(p)
-                    .to_path_buf()
-            } else {
-                p.to_path_buf()
+            let mut cursor = Some(p);
+            let mut found_root: Option<PathBuf> = None;
+            while let Some(dir) = cursor {
+                if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+                    let is_known_subdir = if cfg!(any(target_os = "macos", target_os = "windows")) {
+                        name.eq_ignore_ascii_case("notes")
+                            || name.eq_ignore_ascii_case("archive")
+                            || name.eq_ignore_ascii_case("trails")
+                    } else {
+                        matches!(name, "notes" | "archive" | "trails")
+                    };
+                    if is_known_subdir {
+                        found_root = Some(
+                            dir.parent()
+                                .filter(|gp| !gp.as_os_str().is_empty())
+                                .map(Path::to_path_buf)
+                                .unwrap_or_else(|| PathBuf::from(".")),
+                        );
+                        break;
+                    }
+                }
+                cursor = dir.parent().filter(|gp| !gp.as_os_str().is_empty());
             }
+            found_root.unwrap_or_else(|| p.to_path_buf())
         }
         None => PathBuf::from("."),
     };
@@ -243,39 +267,58 @@ fn temp_cache_root() -> PathBuf {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        // SAFETY: `geteuid` is always safe to call and has no preconditions.
         let uid = unsafe { libc::geteuid() };
-        let candidate = env::temp_dir().join(format!("blink-cache-{uid}"));
-        match std::fs::symlink_metadata(&candidate) {
-            Ok(meta) => {
-                if !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == uid {
-                    if meta.mode() & 0o077 != 0 {
-                        let _ = std::fs::set_permissions(
-                            &candidate,
-                            std::fs::Permissions::from_mode(0o700),
-                        );
-                    }
-                    return candidate;
+        let check_owned_dir = |p: &Path| -> Option<PathBuf> {
+            let meta = std::fs::symlink_metadata(p).ok()?;
+            if !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == uid {
+                if meta.mode() & 0o077 != 0 {
+                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
                 }
+                Some(p.to_path_buf())
+            } else {
+                None
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                if std::fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&candidate)
-                    .is_ok()
-                {
-                    let _ = std::fs::set_permissions(
-                        &candidate,
-                        std::fs::Permissions::from_mode(0o700),
-                    );
-                    return candidate;
+        };
+
+        let candidate = env::temp_dir().join(format!("blink-cache-{uid}"));
+        if let Some(dir) = check_owned_dir(&candidate) {
+            return dir;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => {
+                let _ =
+                    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700));
+                return candidate;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if let Some(dir) = check_owned_dir(&candidate) {
+                    return dir;
                 }
             }
             Err(_) => {}
         }
         platform_cache_root().unwrap_or_else(|| {
             let pid_dir = env::temp_dir().join(format!("blink-cache-{uid}-{}", std::process::id()));
-            let _ = std::fs::DirBuilder::new().mode(0o700).create(&pid_dir);
-            pid_dir
+            match std::fs::DirBuilder::new().mode(0o700).create(&pid_dir) {
+                Ok(()) => pid_dir,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    if let Some(dir) = check_owned_dir(&pid_dir) {
+                        dir
+                    } else {
+                        tempfile::Builder::new()
+                            .prefix(&format!("blink-cache-{uid}-"))
+                            .tempdir()
+                            .map(tempfile::TempDir::into_path)
+                            .unwrap_or(pid_dir)
+                    }
+                }
+                Err(_) => tempfile::Builder::new()
+                    .prefix(&format!("blink-cache-{uid}-"))
+                    .tempdir()
+                    .map(tempfile::TempDir::into_path)
+                    .unwrap_or(pid_dir),
+            }
         })
     }
     #[cfg(not(unix))]
@@ -411,6 +454,12 @@ pub fn read_configured_home() -> Option<PathBuf> {
 }
 
 pub fn write_configured_home(raw: &str) -> io::Result<PathBuf> {
+    if raw.contains(['\n', '\r', '\0']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "home path cannot contain newline or NUL characters",
+        ));
+    }
     let expanded = expand_tilde(raw);
     if expanded.as_os_str().is_empty() {
         return Err(io::Error::new(
@@ -424,6 +473,12 @@ pub fn write_configured_home(raw: &str) -> io::Result<PathBuf> {
         env::current_dir()?.join(expanded)
     };
     let target = normalize_lexical(&abs);
+    if target.to_string_lossy().contains(['\n', '\r', '\0']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "home path cannot contain newline or NUL characters",
+        ));
+    }
 
     // Create and probe writability before persisting the pointer file.
     std::fs::create_dir_all(&target)?;
@@ -444,6 +499,7 @@ pub fn write_configured_home(raw: &str) -> io::Result<PathBuf> {
     writeln!(tmp, "{}", target.display())?;
     tmp.as_file().sync_all()?;
     tmp.persist(&pointer).map_err(|e| e.error)?;
+    crate::fs_safe::sync_dir(parent)?;
     Ok(target)
 }
 
@@ -502,21 +558,35 @@ fn dirs_home() -> Option<PathBuf> {
     None
 }
 
+fn pop_or_push_parent(out: &mut PathBuf) {
+    match out.components().next_back() {
+        Some(Component::Normal(_)) => {
+            out.pop();
+        }
+        None | Some(Component::ParentDir) => {
+            out.push("..");
+        }
+        Some(Component::RootDir | Component::Prefix(_) | Component::CurDir) => {}
+    }
+}
+
 pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
+            Component::ParentDir => pop_or_push_parent(&mut out),
             Component::Normal(part) => {
-                let trimmed = part.to_string_lossy();
-                let stripped = trimmed.trim_end_matches([' ', '.']);
-                if stripped == ".." {
-                    out.pop();
-                } else if stripped == "." || stripped.is_empty() {
-                    // Win32 strips trailing spaces/dots from '.' aliases
+                let s = part.to_string_lossy();
+                if s == ".." {
+                    pop_or_push_parent(&mut out);
+                } else if s == "." {
+                    // Skip cur-dir alias.
+                } else if s.bytes().all(|b| b == b'.' || b == b' ') {
+                    // Win32 treats dot/space-only components starting with `..` (e.g. `.. `, `...`, `.. .`) as parent aliases.
+                    if s.trim_start_matches(' ').starts_with("..") {
+                        pop_or_push_parent(&mut out);
+                    }
                 } else {
                     out.push(part);
                 }
@@ -696,6 +766,48 @@ mod tests {
         match prev_xdg_cache {
             Some(v) => env::set_var("XDG_CACHE_HOME", v),
             None => env::remove_var("XDG_CACHE_HOME"),
+        }
+    }
+
+    #[test]
+    fn normalize_lexical_handles_win32_parent_aliases_and_preserves_leading_parent_dir() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(normalize_lexical(Path::new("a/.. /b")), PathBuf::from("b"));
+        assert_eq!(normalize_lexical(Path::new("a/.../b")), PathBuf::from("b"));
+        assert_eq!(normalize_lexical(Path::new("a/.. ./b")), PathBuf::from("b"));
+        assert_eq!(normalize_lexical(Path::new("a/. /b")), PathBuf::from("a/b"));
+        assert_eq!(
+            normalize_lexical(Path::new("../notes/foo.md")),
+            PathBuf::from("../notes/foo.md")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("a/../../notes/foo.md")),
+            PathBuf::from("../notes/foo.md")
+        );
+
+        let dot_nb = NotebookPaths::new(PathBuf::from("."));
+        assert!(!dot_nb.is_note_file(Path::new("../notes/foo.md")));
+        assert!(dot_nb.is_note_file(Path::new("notes/foo.md")));
+        assert!(dot_nb.is_note_file(Path::new("notes/sub/foo.md")));
+
+        let abs_nb = NotebookPaths::new(PathBuf::from("/tmp/nb"));
+        assert!(!abs_nb.is_note_file(Path::new("../notes/foo.md")));
+        assert!(abs_nb.is_note_file(Path::new("notes/sub/foo.md")));
+        assert!(!abs_nb.is_note_file(Path::new("/tmp/nb/notes")));
+
+        // Nested subdir sidecar_path aligns with NotebookPaths::sidecar_path.
+        let nested_note = PathBuf::from("/tmp/nb/notes/sub/spec.md");
+        assert_eq!(
+            sidecar_path(&nested_note),
+            abs_nb.sidecar_path(&nested_note)
+        );
+    }
+
+    #[test]
+    fn write_configured_home_rejects_control_newlines_and_nul() {
+        for bad in ["foo\nbar", "foo\rbar", "foo\0bar"] {
+            let err = write_configured_home(bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
     }
 }

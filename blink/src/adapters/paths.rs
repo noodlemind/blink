@@ -136,14 +136,23 @@ impl AppPaths {
     }
 
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
+        let cache_dir = self.cache_dir();
         for dir in [
             self.active_notebook.as_path(),
-            self.cache_dir(),
+            cache_dir,
             &self.state(),
             &self.recovery_dir(),
             &self.templates(),
         ] {
+            let creating = dir == cache_dir && !dir.exists();
             std::fs::create_dir_all(dir)?;
+            if creating {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
         }
         Ok(())
     }

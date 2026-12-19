@@ -614,6 +614,7 @@ impl ComposerState {
         self.wiki_items.clear();
         self.picker_kind = None;
         self.task_date = None;
+        self.task_recurrence = None;
         self.dismissed_date_phrase = None;
         self.draft_undo.clear();
         self.notice = None;
@@ -777,10 +778,6 @@ impl ComposerState {
             && !matches!(self.mode, ComposerMode::Meeting { .. })
             && !self.buffer.contains('\n')
             && self.buffer.starts_with('?')
-    }
-
-    pub fn is_omnibar_lookup_eligible(&self) -> bool {
-        false
     }
 
     pub fn active_wikilink_query(&self) -> Option<(usize, String)> {
@@ -1053,6 +1050,8 @@ impl ComposerState {
                 let draft = std::mem::take(&mut self.buffer);
                 if self.is_inline_editing() {
                     self.exit_inline_edit();
+                } else if self.is_deferring() {
+                    self.exit_scope_defer();
                 } else {
                     self.clear_buffer();
                 }
@@ -1829,6 +1828,8 @@ impl ComposerState {
     fn refresh_popups<C: ComposerCallbacks>(&mut self, cb: &mut C) {
         self.menu_dismissed = false;
         self.selected_idx = 0;
+        self.task_date = None;
+        self.task_recurrence = None;
 
         if self.is_deferring() {
             self.live_matches.clear();
@@ -1837,8 +1838,6 @@ impl ComposerState {
             self.meet_items.clear();
             self.wiki_items.clear();
             self.picker_kind = None;
-            self.task_date = None;
-            self.task_recurrence = None;
             return;
         }
 
@@ -1870,7 +1869,6 @@ impl ComposerState {
             self.meet_items.clear();
             self.wiki_items.clear();
             self.picker_kind = None;
-            self.task_date = None;
             self.done_items = cb.suggest_open_todos(&query);
             return;
         }
@@ -1881,8 +1879,6 @@ impl ComposerState {
             self.selected_match = None;
             self.wiki_items.clear();
             self.picker_kind = None;
-            self.task_date = None;
-            self.task_recurrence = None;
             self.meet_items = cb.meet_suggestions(&query);
             return;
         }
@@ -1891,8 +1887,6 @@ impl ComposerState {
         if let Some(query) = self.active_page_query() {
             self.live_matches.clear();
             self.selected_match = None;
-            self.task_date = None;
-            self.task_recurrence = None;
             self.picker_kind = Some(LinkPickerKind::Page);
             self.wiki_items = build_picker_suggestions(cb.suggest_nodes(&query), &query);
             return;
@@ -2857,7 +2851,6 @@ mod tests {
         for ch in "thin".chars() {
             state.apply_key(KeyEvent::Char(ch), &mut cb);
         }
-        assert!(!state.is_omnibar_lookup_eligible());
         assert!(state.live_matches.is_empty());
         assert_eq!(state.selected_match, None);
         assert_eq!(
@@ -2874,7 +2867,7 @@ mod tests {
             ComposerOutcome::ForceCapture("thin".into())
         );
 
-        // Explicit `?` search (or Ctrl+R) triggers live search and opens the selected hit.
+        // Explicit `?` search triggers live search and opens the selected hit.
         state.apply_key(KeyEvent::CtrlR, &mut cb);
         for ch in "thin".chars() {
             state.apply_key(KeyEvent::Char(ch), &mut cb);
@@ -2980,7 +2973,6 @@ mod tests {
         for ch in "[] Testing".chars() {
             state.apply_key(KeyEvent::Char(ch), &mut cb);
         }
-        assert!(!state.is_omnibar_lookup_eligible());
         assert!(state.live_matches.is_empty());
 
         let mut renderer = FrameRenderer::with_color(false);
@@ -3101,7 +3093,6 @@ mod tests {
         let mut cb = MockCb::default();
         let long_line = format!("LONGTOKEN {}", "B".repeat(1800));
         state.apply_key(KeyEvent::Paste(long_line.clone()), &mut cb);
-        assert!(!state.is_omnibar_lookup_eligible());
         assert!(state.live_matches.is_empty());
         assert_eq!(state.buffer.len(), long_line.len());
         assert_eq!(

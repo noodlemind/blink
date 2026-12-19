@@ -2,12 +2,12 @@
 //!
 //! `blink-core` owns only the four kernel primitives over plain-text Markdown files:
 //! - [`CapturePort`] — append outliner blocks (`Today`, `UnderBlock`) or note prose (`Note`)
-//! - [`ReadPort`] — read entries by `docid`, line range, or full file, and list daily/note files
+//! - [`ReadPort`] — read entries by `docid`, `stable_id`, line range, or full file, and list files
 //! - [`FindPort`] — literal/boolean text search and chronological listing directly over Markdown
-//! - [`MutatePort`] — atomic CAS edits (`ReplaceLine`, `ReplaceEntry`, `DeleteEntry`) & `CreateNote`
+//! - [`MutatePort`] — atomic CAS edits (`ReplaceLine`, `ReplaceLineRange`, `ReplaceEntry`, `DeleteEntry`, `PutFile`, `AmendFile`) & `CreateNote`
 //!
-//! All optional subsystems (SQLite FTS5 + backlink graph, checkboxes, fallback spool, sessions, CLI)
-//! live outside `blink-core` as adapters.
+//! All optional subsystems (SQLite FTS5 + backlink graph, checkboxes, fallback spool, sessions, CLI, MCP)
+//! live outside `blink-core`.
 
 pub mod domain;
 pub mod error;

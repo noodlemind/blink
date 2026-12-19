@@ -18,11 +18,22 @@ export function execName(platform) {
 
 export function candidatePaths(platform, arch, root) {
   const exec = execName(platform);
-  return [
-    path.join(root, 'binaries', `${platform}-${arch}`, exec),
-    path.join(root, 'target', 'release', exec),
-    path.join(root, 'target', 'debug', exec),
-  ];
+  const paths = [path.join(root, 'binaries', `${platform}-${arch}`, exec)];
+  if (platform === process.platform && arch === process.arch) {
+    paths.push(
+      path.join(root, 'target', 'release', exec),
+      path.join(root, 'target', 'debug', exec),
+    );
+  }
+  return paths;
+}
+
+function isFile(filePath) {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
 }
 
 export function resolveBinary(opts = {}) {
@@ -30,7 +41,7 @@ export function resolveBinary(opts = {}) {
   const arch = opts.arch || process.arch;
   const root = opts.root || ROOT;
   for (const candidate of candidatePaths(platform, arch, root)) {
-    if (fs.existsSync(candidate)) {
+    if (isFile(candidate)) {
       return candidate;
     }
   }

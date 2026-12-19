@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use blink_core::frontmatter::parse_yaml_frontmatter;
+#[cfg(not(feature = "sqlite-index"))]
 use blink_core::markdown::parse_entries;
 use blink_core::{ReadPort, ReadRequest};
 
@@ -87,10 +88,10 @@ pub fn doctor_with_options(
     verify: bool,
 ) -> Result<DoctorReport, Box<dyn std::error::Error>> {
     paths.ensure_dirs()?;
-    let doc_count = count_markdown_entries(reader)?;
     let fallback = read_fallback_lines(&paths.fallback_queue())?;
     let recovery = list_recovery_files(paths)?;
     let archived_files = rotate_daily_files(paths, paths.config().archive_after_days)?;
+    let doc_count = count_markdown_entries(reader)?;
     let verification = if verify {
         Some(run_verification(paths, reader)?)
     } else {
@@ -276,7 +277,7 @@ pub fn reindex(reader: &dyn ReadPort) -> Result<u32, Box<dyn std::error::Error>>
     count_markdown_entries(reader)
 }
 
-#[cfg_attr(feature = "sqlite-index", allow(dead_code))]
+#[cfg(not(feature = "sqlite-index"))]
 fn count_markdown_entries(reader: &dyn ReadPort) -> Result<u32, Box<dyn std::error::Error>> {
     let mut total = 0u32;
     for file in reader.list_files(None)? {

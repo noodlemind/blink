@@ -8,12 +8,19 @@ use crate::engine::{Blink, RecallOptions};
 const FIXTURE_CORPUS: &str = include_str!("../../../bench/fixture/corpus.txt");
 
 #[derive(Serialize)]
+pub struct BenchQualityReport {
+    pub matched: usize,
+    pub total: usize,
+}
+
+#[derive(Serialize)]
 pub struct BenchReport {
     pub capture_p50_ms: f64,
     pub capture_p95_ms: f64,
     pub recall_p50_ms: f64,
     pub recall_p95_ms: f64,
     pub startup_ms: f64,
+    pub quality: BenchQualityReport,
 }
 
 pub fn run(engine: &Blink, json: bool) -> Result<BenchReport, Box<dyn std::error::Error>> {
@@ -57,12 +64,15 @@ pub fn run(engine: &Blink, json: bool) -> Result<BenchReport, Box<dyn std::error
     capture_times.sort_by(f64::total_cmp);
     recall_times.sort_by(f64::total_cmp);
 
+    let quality = run_quality(engine, json)?;
+
     let report = BenchReport {
         capture_p50_ms: percentile(&capture_times, 50),
         capture_p95_ms: percentile(&capture_times, 95),
         recall_p50_ms: percentile(&recall_times, 50),
         recall_p95_ms: percentile(&recall_times, 95),
         startup_ms: measure_startup_ms(),
+        quality,
     };
 
     if !json {
@@ -72,6 +82,10 @@ pub fn run(engine: &Blink, json: bool) -> Result<BenchReport, Box<dyn std::error
         println!("  recall P50: {:.2}ms", report.recall_p50_ms);
         println!("  recall P95: {:.2}ms", report.recall_p95_ms);
         println!("  cold start: {:.2}ms", report.startup_ms);
+        println!(
+            "quality fixture: {}/{} queries matched",
+            report.quality.matched, report.quality.total
+        );
     }
 
     Ok(report)
@@ -112,12 +126,15 @@ fn seed_quality_fixture(engine: &Blink) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-pub fn run_quality(engine: &Blink, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_quality(
+    engine: &Blink,
+    _json: bool,
+) -> Result<BenchQualityReport, Box<dyn std::error::Error>> {
     seed_quality_fixture(engine)?;
     let fixture = include_str!("../../../bench/fixture/queries.json");
     let queries: Vec<serde_json::Value> = serde_json::from_str(fixture)?;
-    let mut hits = 0u32;
-    let total = queries.len() as u32;
+    let mut hits = 0usize;
+    let total = queries.len();
 
     for item in queries {
         let query = item["query"].as_str().unwrap_or("");
@@ -144,21 +161,8 @@ pub fn run_quality(engine: &Blink, json: bool) -> Result<(), Box<dyn std::error:
         }
     }
 
-    if json {
-        #[derive(Serialize)]
-        struct Quality {
-            matched: u32,
-            total: u32,
-        }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&Quality {
-                matched: hits,
-                total,
-            })?
-        );
-    } else {
-        println!("quality fixture: {hits}/{total} queries matched");
-    }
-    Ok(())
+    Ok(BenchQualityReport {
+        matched: hits,
+        total,
+    })
 }

@@ -17,16 +17,24 @@ test('scripts/install.sh passes POSIX shell syntax check (sh -n)', { skip: proce
   assert.equal(res.status, 0, res.stderr);
 });
 
-test('installers enforce SHA256SUMS.txt verification', () => {
+test('installers enforce SHA256SUMS.txt verification and safety checks', () => {
   const sh = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'install.sh'), 'utf8');
   assert.match(sh, /SHA256SUMS\.txt/);
   assert.match(sh, /sha256sum|shasum/);
   assert.match(sh, /BLINK_SKIP_CHECKSUM/);
+  assert.match(sh, /trap cleanup EXIT INT TERM HUP/);
+  assert.match(sh, /chmod 0755/);
+  assert.match(sh, /v0\.13\.0/);
 
   const ps1 = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'install.ps1'), 'utf8');
   assert.match(ps1, /SHA256SUMS\.txt/);
   assert.match(ps1, /Get-FileHash/);
   assert.match(ps1, /BLINK_SKIP_CHECKSUM/);
+  assert.match(ps1, /-bor\s+\[Net\.SecurityProtocolType\]::Tls12/);
+  assert.match(ps1, /NewGuid\(\)/);
+  assert.match(ps1, /LOCALAPPDATA/);
+  assert.match(ps1, /\$pathEntries\s+-notcontains/);
+  assert.match(ps1, /v0\.13\.0/);
 });
 
 test('scripts/install.sh installs on valid SHA-256 and fails closed on mismatch', { skip: process.platform === 'win32' }, () => {
@@ -49,7 +57,7 @@ test('scripts/install.sh installs on valid SHA-256 and fails closed on mismatch'
       fs.writeFileSync(path.join(releaseDir, asset), payload);
       sumsLines.push(`${digest}  ${asset}`);
     }
-    fs.writeFileSync(path.join(releaseDir, 'SHA256SUMS.txt'), `${sumsLines.join('\n')}\n`, 'utf8');
+    fs.writeFileSync(path.join(releaseDir, 'SHA256SUMS.txt'), `${sumsLines.join('\r\n')}\r\n`, 'utf8');
 
     // Mock curl that serves files from BLINK_MOCK_RELEASE_DIR
     const curlPath = path.join(mockBin, 'curl');

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_tag:
-        description: 'Existing release tag (e.g. v0.5.0) to publish to npm from GitHub Release assets'
+        description: 'Existing release tag (e.g. v0.13.0) to publish to npm from GitHub Release assets'
         required: false
         type: string
       dist_tag:
@@ -96,7 +96,7 @@ jobs:
 
   publish:
     needs: [release-please, build]
-    if: ${{ always() && (inputs.publish_tag != '' || (needs.release-please.outputs.release_created == 'true' && needs.build.result == 'success')) }}
+    if: ${{ !cancelled() && (inputs.publish_tag != '' || (needs.release-please.outputs.release_created == 'true' && needs.build.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -134,32 +134,36 @@ jobs:
           install -D artifacts/blink-linux-x86_64       binaries/linux-x64/blink
           install -D artifacts/blink-windows-x86_64.exe binaries/win32-x64/blink.exe
           chmod +x binaries/darwin-arm64/blink binaries/darwin-x64/blink binaries/linux-x64/blink
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Verify package.json and Cargo versions match tag
         run: |
           TAG="${RELEASE_TAG#v}"
           PKG=$(node -p "require('./package.json').version")
-          ROOT_CARGO=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
-          CARGO=$(grep -m1 '^version' blink/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          ROOT_CARGO=$(awk '/^\[workspace\.package\]/{s=1;next} /^\[/{s=0} s && /^version[[:space:]]*=/{split($0, a, "\""); print a[2]; exit}' Cargo.toml)
+          if grep -Eq '^[[:space:]]*version\.workspace[[:space:]]*=[[:space:]]*true' blink/Cargo.toml; then
+            CARGO="$ROOT_CARGO"
+          else
+            CARGO=$(awk '/^\[package\]/{s=1;next} /^\[/{s=0} s && /^version[[:space:]]*=/{split($0, a, "\""); print a[2]; exit}' blink/Cargo.toml)
+          fi
           [ "$TAG" = "$PKG" ] || { echo "package.json ($PKG) != tag (v$TAG)"; exit 1; }
           [ "$TAG" = "$ROOT_CARGO" ] || { echo "Cargo.toml ($ROOT_CARGO) != tag (v$TAG)"; exit 1; }
           [ "$TAG" = "$CARGO" ] || { echo "blink/Cargo.toml ($CARGO) != tag (v$TAG)"; exit 1; }
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
       - name: Pre-publish npm pack install & SDK smoke gate
         run: node scripts/smoke-pack.js
       - name: Ensure npm supports trusted publishing
-        run: npm install -g npm@latest
+        run: npm install -g npm@11.21.3
       - name: Publish @clype/blink to npm via OIDC trusted publishing
         env:
           DIST_TAG: ${{ inputs.dist_tag || 'latest' }}
           IS_PUBLIC: ${{ github.event.repository.visibility == 'public' }}
         run: |
-          FLAGS="--access public --tag $DIST_TAG"
+          FLAGS=(--access public --tag "$DIST_TAG")
           if [ "$IS_PUBLIC" = "true" ]; then
-            FLAGS="$FLAGS --provenance"
+            FLAGS+=(--provenance)
           fi
-          npm publish $FLAGS
+          npm publish "${FLAGS[@]}"
       - name: Update Homebrew tap (noodlemind/homebrew-tap)
         if: ${{ (inputs.dist_tag || 'latest') == 'latest' }}
         env:
@@ -176,15 +180,17 @@ jobs:
           TAP_DIR=$(mktemp -d)
           SSH_DIR=$(mktemp -d)
           trap 'rm -rf "$TAP_DIR" "$SSH_DIR"' EXIT
+          BASIC_AUTH=""
           if [ -n "$HOMEBREW_TAP_DEPLOY_KEY" ]; then
             chmod 700 "$SSH_DIR"
             printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" > "$SSH_DIR/id_ed25519"
             chmod 600 "$SSH_DIR/id_ed25519"
             printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$SSH_DIR/known_hosts"
-            export GIT_SSH_COMMAND="ssh -i $SSH_DIR/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$SSH_DIR/known_hosts"
+            export GIT_SSH_COMMAND="ssh -i \"$SSH_DIR/id_ed25519\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=\"$SSH_DIR/known_hosts\""
             git clone "git@github.com:noodlemind/homebrew-tap.git" "$TAP_DIR"
           else
-            git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/noodlemind/homebrew-tap.git" "$TAP_DIR"
+            BASIC_AUTH=$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 | tr -d '\n')
+            git -c "http.https://github.com/.extraHeader=Authorization: basic $BASIC_AUTH" clone "https://github.com/noodlemind/homebrew-tap.git" "$TAP_DIR"
           fi
           node scripts/render-homebrew-formula.js \
             --version "${RELEASE_TAG#v}" \
@@ -196,5 +202,9 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add Formula/blink.rb
             git commit -m "chore(formula): update blink to ${RELEASE_TAG}"
-            git push origin HEAD:main
+            if [ -n "$HOMEBREW_TAP_DEPLOY_KEY" ]; then
+              git push origin HEAD:main
+            else
+              git -c "http.https://github.com/.extraHeader=Authorization: basic $BASIC_AUTH" push origin HEAD:main
+            fi
           fi

@@ -4,7 +4,6 @@ use std::fs;
 use std::io::IsTerminal;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use blink_core::markdown::{
     extract_title, file_date, parse_blocks, parse_entries, strip_bullet_prefix,
@@ -76,13 +75,14 @@ pub fn run_prompt_lazy<F>(init_engine: F) -> Result<(), Box<dyn std::error::Erro
 where
     F: FnOnce() -> Blink,
 {
-    run_prompt_lazy_with_home(None, init_engine)
+    run_prompt_lazy_with_home(None, None, init_engine)
 }
 
-/// Interactive REPL entrypoint with an optional CLI `--home` override, delaying engine/config
-/// initialization until the first engine-requiring command.
+/// Interactive REPL entrypoint with optional CLI `--home` and `--notebook` overrides,
+/// delaying engine/config initialization until the first engine-requiring command.
 pub fn run_prompt_lazy_with_home<F>(
     home_override: Option<PathBuf>,
+    nb_override: Option<String>,
     init_engine: F,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
@@ -90,14 +90,18 @@ where
 {
     #[cfg(any(unix, windows))]
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        return run_interactive_repl(home_override, init_engine);
+        return run_interactive_repl(home_override, nb_override, init_engine);
     }
-    #[cfg(not(any(unix, windows)))]
-    let _ = home_override;
 
     let stdin = io::stdin();
     let stdout = io::stdout();
-    run_repl_with_io(stdin.lock(), stdout.lock(), init_engine)
+    run_repl_with_io_context(
+        stdin.lock(),
+        stdout.lock(),
+        home_override,
+        nb_override,
+        init_engine,
+    )
 }
 
 #[cfg(any(unix, windows))]
@@ -221,6 +225,7 @@ fn filter_cached_meetings(items: &[MeetingSuggestion], query: &str) -> Vec<Meeti
 #[cfg(any(unix, windows))]
 fn run_interactive_repl<F>(
     home_override: Option<PathBuf>,
+    nb_override: Option<String>,
     init_engine: F,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
@@ -238,12 +243,15 @@ where
     let mut init_opt = Some(init_engine);
     let mut engine: Option<Blink> = None;
     let mut state = ReplState::new(today_label);
+    state.home_override = home_override.clone();
+    state.notebook_override = nb_override.clone();
     let use_color = std::env::var_os("NO_COLOR").is_none();
 
-    let probe_paths = home_override
-        .as_deref()
-        .map(|h| AppPaths::from_home(h.to_path_buf()))
-        .unwrap_or_default();
+    let resolved_home =
+        home_override.unwrap_or_else(|| blink_core::paths::resolve_blink_home_info(None).0);
+    let probe_paths =
+        AppPaths::from_home_and_notebook(resolved_home.clone(), nb_override.as_deref())
+            .unwrap_or_else(|_| AppPaths::from_home(resolved_home));
     composer.set_active_notebook(probe_paths.notebook_name.clone());
     let today = Local::now().date_naive();
     let today_file = probe_paths.notebook_paths().daily_file_for(today);
@@ -863,12 +871,15 @@ where
                     }
                     ReplCommand::Ext { ref name, ref args } => {
                         raw_tty.suspend();
-                        let res = ext::run_external_with_context(
-                            name,
-                            args,
-                            engine.as_ref().map(|e| e.paths().root.as_path()),
-                            engine.as_ref().map(|e| e.paths().notebook_name.as_str()),
-                        );
+                        let ext_home = engine
+                            .as_ref()
+                            .map(|e| e.paths().root.as_path())
+                            .or(state.home_override.as_deref());
+                        let ext_nb = engine
+                            .as_ref()
+                            .map(|e| e.paths().notebook_name.as_str())
+                            .or(state.notebook_override.as_deref());
+                        let res = ext::run_external_with_context(name, args, ext_home, ext_nb);
                         let _ = raw_tty.resume();
                         if let Err(err) = res {
                             writeln!(stdout, "error: {err}")?;
@@ -1165,7 +1176,7 @@ fn render_composer(
 /// Testable line-oriented REPL loop (used when stdin/stdout are piped or in integration tests).
 pub fn run_repl_with_io<R, W, F>(
     reader: R,
-    mut writer: W,
+    writer: W,
     init_engine: F,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
@@ -1173,13 +1184,30 @@ where
     W: Write,
     F: FnOnce() -> Blink,
 {
-    // Critical path: emit prompt immediately before touching config, Markdown, recovery, or SQLite.
+    run_repl_with_io_context(reader, writer, None, None, init_engine)
+}
+
+fn run_repl_with_io_context<R, W, F>(
+    reader: R,
+    mut writer: W,
+    home_override: Option<PathBuf>,
+    nb_override: Option<String>,
+    init_engine: F,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    R: BufRead,
+    W: Write,
+    F: FnOnce() -> Blink,
+{
+    // Emit prompt immediately before touching config, Markdown, recovery, or SQLite.
     write!(writer, "{PROMPT_STR}")?;
     writer.flush()?;
 
     let mut init_opt = Some(init_engine);
     let mut engine: Option<Blink> = None;
     let mut state = ReplState::new(Local::now().format("%Y-%m-%d").to_string());
+    state.home_override = home_override;
+    state.notebook_override = nb_override;
 
     for line in reader.lines() {
         let line = line?;
@@ -2205,7 +2233,15 @@ where
             Err(err) => writeln!(writer, "error: {err}")?,
         },
         ReplCommand::Ext { name, args } => {
-            if let Err(err) = ext::run_external_with_context(&name, &args, None, None) {
+            let ext_home = engine
+                .as_ref()
+                .map(|e| e.paths().root.as_path())
+                .or(state.home_override.as_deref());
+            let ext_nb = engine
+                .as_ref()
+                .map(|e| e.paths().notebook_name.as_str())
+                .or(state.notebook_override.as_deref());
+            if let Err(err) = ext::run_external_with_context(&name, &args, ext_home, ext_nb) {
                 writeln!(writer, "error: {err}")?;
             }
         }
@@ -2329,6 +2365,7 @@ fn reset_session_view_state(state: &mut ReplState) {
     state.last_docids.clear();
     state.last_todos.clear();
     state.last_unlinked.clear();
+    state.last_urls.clear();
     state.last_captured = None;
     state.last_capture = None;
     state.recent_captures.clear();
@@ -2659,8 +2696,7 @@ where
     F: FnOnce() -> Blink,
 {
     engine.get_or_insert_with(|| {
-        let init = init_opt.take().expect("engine initializer consumed once");
-        let eng = init();
+        let eng = init_opt.take().map_or_else(Blink::new, |init| init());
         if INTERACTIVE_SYNC_TTL.with(|flag| flag.get()) {
             eng.set_sync_ttl(std::time::Duration::from_millis(1500));
         }
@@ -2943,7 +2979,7 @@ fn perform_undo(
     state: &mut ReplState,
     eng: &Blink,
 ) -> Result<Option<UndoResult>, Box<dyn std::error::Error>> {
-    let Some(entry) = state.undo_stack.pop() else {
+    let Some(entry) = state.undo_stack.last().cloned() else {
         return Ok(None);
     };
     match entry {
@@ -2956,6 +2992,7 @@ fn perform_undo(
                 docid: docid.clone(),
                 expected_body: body.clone(),
             })?;
+            state.undo_stack.pop();
             if state.last_docids.last().is_some_and(|id| id == &docid) {
                 state.last_docids.pop();
             }
@@ -2992,6 +3029,7 @@ fn perform_undo(
                 expected: after_line.clone(),
                 replacement: before_line.clone(),
             })?;
+            state.undo_stack.pop();
             state.redo_stack.push(UndoEntry::ReplaceLine {
                 label: label.clone(),
                 path,
@@ -3022,6 +3060,7 @@ fn perform_undo(
                 expected: after_text.clone(),
                 replacement: before_text.clone(),
             })?;
+            state.undo_stack.pop();
             if let Some(lc) = state.last_capture.as_mut() {
                 if lc.path == path && lc.line_start == line_start && !lc.is_daily_entry {
                     lc.line_end = before_line_end;
@@ -3053,6 +3092,7 @@ fn perform_undo(
                 expected_body: current.body.clone(),
                 new_body: before_body,
             })?;
+            state.undo_stack.pop();
             let restored_docid = receipt
                 .new_docid
                 .clone()
@@ -3078,6 +3118,7 @@ fn perform_undo(
             target_date,
         } => {
             let restored = capture_exact_entry(eng, &body, target_date)?;
+            state.undo_stack.pop();
             let new_docid = restored.docid.clone();
             let is_daily_entry = !eng.substrate().paths().is_note_file(&restored.filepath);
             remember_recent(
@@ -3109,7 +3150,7 @@ fn perform_redo(
     state: &mut ReplState,
     eng: &Blink,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    let Some(entry) = state.redo_stack.pop() else {
+    let Some(entry) = state.redo_stack.last().cloned() else {
         return Ok(None);
     };
     match entry {
@@ -3119,6 +3160,7 @@ fn perform_redo(
             target_date,
         } => {
             let note = capture_exact_entry(eng, &body, target_date)?;
+            state.redo_stack.pop();
             let new_id = note.docid.clone();
             let is_daily_entry = !eng.substrate().paths().is_note_file(&note.filepath);
             remember_recent(
@@ -3158,6 +3200,7 @@ fn perform_redo(
                 expected: before_line.clone(),
                 replacement: after_line.clone(),
             })?;
+            state.redo_stack.pop();
             let (new_sid, new_sbody) = if let Some(sbody) = spawned_body {
                 let target_d = dates::extract_first_iso_date(&sbody)
                     .unwrap_or_else(|| Local::now().date_naive());
@@ -3193,6 +3236,7 @@ fn perform_redo(
                 expected: before_text.clone(),
                 replacement: after_text.clone(),
             })?;
+            state.redo_stack.pop();
             if let Some(lc) = state.last_capture.as_mut() {
                 if lc.path == path && lc.line_start == line_start && !lc.is_daily_entry {
                     lc.line_end = after_line_end;
@@ -3221,6 +3265,7 @@ fn perform_redo(
                 expected_body: current.body.clone(),
                 new_body: before_body,
             })?;
+            state.redo_stack.pop();
             let redone_id = receipt
                 .new_docid
                 .clone()
@@ -3246,6 +3291,7 @@ fn perform_redo(
                 docid: docid.clone(),
                 expected_body: body.clone(),
             })?;
+            state.redo_stack.pop();
             forget_capture_docid(state, &docid);
             state.undo_stack.push(UndoEntry::DeleteBlock {
                 docid,
@@ -4387,6 +4433,7 @@ fn focus_and_render_day<W: Write>(
     render_day_view(writer, state, &view, use_color, None)?;
     let mut has_rollover = false;
     if date == today {
+        state.last_todos.clear();
         if let Ok(rollover) = eng.list_rollover_checkboxes(today) {
             if !rollover.is_empty() {
                 has_rollover = true;
@@ -4514,21 +4561,49 @@ fn render_day_view<W: Write>(
 }
 
 fn open_url_in_browser(url: &str) -> io::Result<()> {
+    if !(url.starts_with("http://") || url.starts_with("https://"))
+        || url.chars().any(char::is_control)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to open non-http(s) or control-character URL",
+        ));
+    }
+
     #[cfg(target_os = "macos")]
-    {
-        Command::new("open").arg(url).spawn()?;
-        Ok(())
-    }
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    };
     #[cfg(target_os = "windows")]
-    {
-        Command::new("cmd").args(["/C", "start", "", url]).spawn()?;
-        Ok(())
-    }
+    let mut cmd = {
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    };
     #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn()?;
+    #[cfg(unix)]
     {
-        Command::new("xdg-open").arg(url).spawn()?;
-        Ok(())
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
+    #[cfg(not(unix))]
+    {
+        let _ = &mut child;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4643,6 +4718,7 @@ mod tests {
         let mut engine_opt = Some(eng);
         let mut init_opt: Option<fn() -> Blink> = None;
 
+        let editor_cmd = format!("sh \"{}\"", script.display());
         edit_target_in_editor_with(
             &mut out,
             &mut state,
@@ -4650,7 +4726,7 @@ mod tests {
             &mut init_opt,
             None,
             false,
-            script.to_str().unwrap(),
+            &editor_cmd,
         )
         .unwrap();
 
@@ -5255,5 +5331,74 @@ mod tests {
         let today_disk = fs::read_to_string(&meeting_rec.filepath).unwrap();
         assert!(today_disk.contains("- \u{1f4dd} [[Design Sync]] (10:00)\n  - Notes\n"));
         assert!(today_disk.contains(&format!("    - [ ] Synced design review ^{nested_ref}")));
+    }
+
+    #[test]
+    fn open_url_in_browser_rejects_unsafe_schemes_and_control_chars() {
+        assert!(open_url_in_browser("file:///etc/passwd").is_err());
+        assert!(open_url_in_browser("javascript:alert(1)").is_err());
+        assert!(open_url_in_browser("https://example.com/a\ncalc").is_err());
+        assert!(open_url_in_browser("http://example.com/\x00").is_err());
+    }
+
+    #[test]
+    fn perform_undo_keeps_entry_on_mutation_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = Blink::with_home(dir.path().to_path_buf());
+        let mut state = ReplState::new("2026-12-10".into());
+
+        let note = eng.capture("original note").unwrap();
+        record_daily_capture(&mut state, &note);
+        assert_eq!(state.undo_stack.len(), 1);
+
+        // Externally modify the note so CAS DeleteEntry fails.
+        eng.mutate(&Mutation::ReplaceEntry {
+            docid: note.docid.clone(),
+            expected_body: note.note_text.clone(),
+            new_body: "externally changed".into(),
+        })
+        .unwrap();
+
+        assert!(perform_undo(&mut state, &eng).is_err());
+        assert_eq!(
+            state.undo_stack.len(),
+            1,
+            "undo_stack must not drop entry when mutation fails"
+        );
+    }
+
+    #[test]
+    fn scope_move_task_handles_duplicate_refs_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = Blink::with_home(dir.path().to_path_buf());
+        eng.capture_raw("- [ ] First copy ^a1b2c3d4e5f60718\n- [ ] Second copy ^a1b2c3d4e5f60718")
+            .unwrap();
+
+        let mut state = ReplState::new("2026-12-10".into());
+        let mut composer = ComposerState::new("Dec 10".into());
+        let mut engine = Some(eng);
+        let mut init_opt: Option<fn() -> Blink> = None;
+        let mut suggestions = SuggestionCache::new();
+        let mut history = HistoryLog::new();
+        let mut cb = InteractiveCallbacks {
+            engine: &mut engine,
+            init_opt: &mut init_opt,
+            suggestions: &mut suggestions,
+            history: &mut history,
+        };
+
+        scope::enter(&mut composer, &mut cb, ScopeKind::Tasks, String::new());
+        if let Some(scope) = composer.scope.as_mut() {
+            if let crate::cli::composer::ScopeRows::Tasks(rows) = &mut scope.rows {
+                for row in rows.iter_mut() {
+                    row.item.ref_id = "a1b2c3d4e5f60718".into();
+                }
+            }
+        }
+        scope::move_task(&mut state, &mut composer, &mut cb, "a1b2c3d4e5f60718", 1).unwrap();
+        assert_eq!(
+            composer.notice.as_deref(),
+            Some("duplicate task ref; cannot reorder")
+        );
     }
 }

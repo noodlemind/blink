@@ -1,77 +1,87 @@
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use sha2::{Digest, Sha256};
+use std::io;
 
 use super::http::{HttpRequest, HttpResponse};
 
 pub const SESSION_COOKIE_NAME: &str = "blink_session";
 
-static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-pub fn generate_random_hex(byte_len: usize) -> String {
+pub fn generate_random_hex(byte_len: usize) -> io::Result<String> {
     let mut buf = vec![0u8; byte_len];
-    if !fill_os_random(&mut buf) {
-        fill_fallback_random(&mut buf);
-    }
+    fill_os_random(&mut buf)?;
     let mut out = String::with_capacity(byte_len * 2);
     for byte in buf {
         use std::fmt::Write;
         let _ = write!(out, "{byte:02x}");
     }
-    out
+    Ok(out)
 }
 
 #[cfg(unix)]
-fn fill_os_random(buf: &mut [u8]) -> bool {
+fn fill_os_random(buf: &mut [u8]) -> io::Result<()> {
     use std::fs::File;
     use std::io::Read;
-    let Ok(mut file) = File::open("/dev/urandom") else {
-        return false;
-    };
-    file.read_exact(buf).is_ok()
+    let mut file = File::open("/dev/urandom")?;
+    file.read_exact(buf)
 }
 
-#[cfg(not(unix))]
-fn fill_os_random(_buf: &mut [u8]) -> bool {
-    false
-}
-
-fn fill_fallback_random(buf: &mut [u8]) {
-    let mut offset = 0usize;
-    while offset < buf.len() {
-        let mut hasher = Sha256::new();
-        let state = RandomState::new();
-        let mut h1 = state.build_hasher();
-        h1.write_u64(ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed));
-        hasher.update(h1.finish().to_le_bytes());
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        hasher.update(now.to_le_bytes());
-        hasher.update(std::process::id().to_le_bytes());
-        hasher.update(offset.to_le_bytes());
-
-        let digest = hasher.finalize();
-        let take = (buf.len() - offset).min(digest.len());
-        buf[offset..offset + take].copy_from_slice(&digest[..take]);
-        offset += take;
+#[cfg(windows)]
+fn fill_os_random(buf: &mut [u8]) -> io::Result<()> {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
     }
+
+    let len = u32::try_from(buf.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "random byte length exceeds u32::MAX",
+        )
+    })?;
+    if len == 0 {
+        return Ok(());
+    }
+    // SAFETY: `h_algorithm` is null because `BCRYPT_USE_SYSTEM_PREFERRED_RNG` is set,
+    // and `buf` is a valid mutable buffer of `len` bytes for the duration of the call.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            len,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
+            status as u32
+        )))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn fill_os_random(_buf: &mut [u8]) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "OS CSPRNG is unsupported on this platform",
+    ))
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut diff = 0u8;
+    let mut diff = std::hint::black_box(0u8);
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff = std::hint::black_box(diff | (std::hint::black_box(x) ^ std::hint::black_box(y)));
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 pub fn validate_host(host: Option<&str>, port: u16) -> bool {
@@ -108,15 +118,19 @@ pub fn validate_fetch_metadata(req: &HttpRequest, is_api: bool) -> bool {
     req.method == "GET" && mode == "navigate" && dest == "document"
 }
 
+fn is_allowed_origin(origin: &str, port: u16) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    let expected_ip = format!("http://127.0.0.1:{port}");
+    let expected_lh = format!("http://localhost:{port}");
+    lower == expected_ip || lower == expected_lh
+}
+
 pub fn validate_origin_for_mutation(req: &HttpRequest, port: u16, via_bearer: bool) -> bool {
     if matches!(req.method.as_str(), "GET" | "HEAD") {
         return true;
     }
     if let Some(origin) = req.header("origin") {
-        let lower = origin.trim().to_ascii_lowercase();
-        let expected_ip = format!("http://127.0.0.1:{port}");
-        let expected_lh = format!("http://localhost:{port}");
-        return lower == expected_ip || lower == expected_lh;
+        return is_allowed_origin(origin, port);
     }
     if via_bearer {
         return true;
@@ -126,31 +140,23 @@ pub fn validate_origin_for_mutation(req: &HttpRequest, port: u16, via_bearer: bo
 }
 
 pub fn has_disallowed_origin(req: &HttpRequest, port: u16) -> bool {
-    if matches!(req.method.as_str(), "GET" | "HEAD") {
-        return false;
-    }
-    let Some(origin) = req.header("origin") else {
-        return false;
-    };
-    let lower = origin.trim().to_ascii_lowercase();
-    let expected_ip = format!("http://127.0.0.1:{port}");
-    let expected_lh = format!("http://localhost:{port}");
-    lower != expected_ip && lower != expected_lh
+    req.header("origin")
+        .is_some_and(|origin| !is_allowed_origin(origin, port))
 }
 
-pub fn authenticate(req: &HttpRequest, expected_token: &str) -> (bool, bool) {
+pub fn authenticate(req: &HttpRequest, bearer_token: &str, cookie_token: &str) -> (bool, bool) {
     if let Some(auth) = req.header("authorization") {
         if let Some(bearer) = auth
             .strip_prefix("Bearer ")
             .or_else(|| auth.strip_prefix("bearer "))
         {
-            if constant_time_eq(bearer.trim().as_bytes(), expected_token.as_bytes()) {
+            if constant_time_eq(bearer.trim().as_bytes(), bearer_token.as_bytes()) {
                 return (true, true);
             }
         }
     }
     if let Some(cookie_val) = req.cookie(SESSION_COOKIE_NAME) {
-        if constant_time_eq(cookie_val.as_bytes(), expected_token.as_bytes()) {
+        if constant_time_eq(cookie_val.as_bytes(), cookie_token.as_bytes()) {
             return (true, false);
         }
     }
@@ -169,10 +175,11 @@ pub fn apply_security_headers(resp: &mut HttpResponse, csp_nonce: Option<&str>) 
         "camera=(), geolocation=(), microphone=()",
     );
 
-    if let Some(nonce) = csp_nonce {
-        let csp = format!(
+    let csp = match csp_nonce {
+        Some(nonce) => format!(
             "default-src 'self'; script-src 'nonce-{nonce}' 'strict-dynamic'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; require-trusted-types-for 'script'"
-        );
-        resp.set_header("Content-Security-Policy", csp);
-    }
+        ),
+        None => "default-src 'none'; frame-ancestors 'none'".to_string(),
+    };
+    resp.set_header("Content-Security-Policy", csp);
 }

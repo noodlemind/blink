@@ -217,3 +217,77 @@ fn mcp_rejects_filesystem_notebook_from_env_when_omitted_in_args() {
         serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(err_payload["error"]["code"], "E_INVALID_INPUT");
 }
+
+#[test]
+fn mcp_validates_jsonrpc_envelope_and_tool_argument_types() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_blink-mcp");
+
+    let requests = [
+        "{}",
+        "123",
+        "[]",
+        "null",
+        "\"hi\"",
+        r#"{"id":1,"method":"ping"}"#,
+        r#"{"jsonrpc":"1.0","id":2,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"blink_doc_list","arguments":"bad"}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"blink_doc_list","arguments":{"limit":"abc"}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"blink_doc_search","arguments":{"where":[1,2]}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"blink_doc_search","arguments":{"where":{"kind":{"nested":1}}}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"blink_doc_links","arguments":{"target":"x","direction":123}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"blink_doc_graph","arguments":{"format":"text"}}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"blink_doc_graph","arguments":{"format":42}}}"#,
+    ];
+
+    let stdin_payload = format!("{}\n", requests.join("\n"));
+    let mut child = Command::new(bin)
+        .env("BLINK_HOME", home.path())
+        .env_remove("BLINK_NOTEBOOK")
+        .env_remove("BLINK_MCP_ALLOW_PATH_NOTEBOOK")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(stdin_payload.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+
+    let responses: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(responses.len(), requests.len());
+
+    // Non-object / empty-object JSON -> -32600 with id: null
+    for resp in &responses[..5] {
+        assert_eq!(resp["id"], Value::Null);
+        assert_eq!(resp["error"]["code"], -32600);
+    }
+    // Missing/wrong jsonrpc version and invalid id -> -32600
+    assert_eq!(responses[5]["id"], 1);
+    assert_eq!(responses[5]["error"]["code"], -32600);
+    assert_eq!(responses[6]["id"], 2);
+    assert_eq!(responses[6]["error"]["code"], -32600);
+    assert_eq!(responses[7]["id"], Value::Null);
+    assert_eq!(responses[7]["error"]["code"], -32600);
+
+    // Non-object arguments -> -32602
+    assert_eq!(responses[8]["id"], 3);
+    assert_eq!(responses[8]["error"]["code"], -32602);
+
+    // Invalid tool argument types -> isError: true with E_INVALID_INPUT
+    for resp in &responses[9..15] {
+        assert_eq!(resp["result"]["isError"], true);
+        let err_payload: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(err_payload["error"]["code"], "E_INVALID_INPUT");
+    }
+}

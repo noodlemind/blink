@@ -202,19 +202,32 @@ pub(super) mod tty_vt {
     where
         FT: FnMut(i32) -> io::Result<Option<u8>>,
     {
+        const MAX_PASTE_BYTES: usize = 1024 * 1024;
         let mut bytes = Vec::new();
         let end_marker = b"\x1b[201~";
+        let mut tail = [0u8; 6];
+        let mut tail_len = 0usize;
+        let mut overflow = 0usize;
         let mut idle_retries = 0u8;
         loop {
             match read_timeout(250)? {
                 Some(b) => {
                     idle_retries = 0;
-                    bytes.push(b);
-                    if bytes.ends_with(end_marker) {
-                        bytes.truncate(bytes.len() - end_marker.len());
-                        break;
+                    if bytes.len() < MAX_PASTE_BYTES {
+                        bytes.push(b);
+                    } else {
+                        overflow += 1;
                     }
-                    if bytes.len() > 1024 * 1024 {
+                    if tail_len < end_marker.len() {
+                        tail[tail_len] = b;
+                        tail_len += 1;
+                    } else {
+                        tail.copy_within(1.., 0);
+                        tail[end_marker.len() - 1] = b;
+                    }
+                    if tail_len == end_marker.len() && &tail == end_marker {
+                        let trim_marker = end_marker.len().saturating_sub(overflow);
+                        bytes.truncate(bytes.len().saturating_sub(trim_marker));
                         break;
                     }
                 }
@@ -262,6 +275,7 @@ pub(super) mod tty_vt {
 
 #[cfg(unix)]
 pub mod unix_tty {
+    use std::cell::UnsafeCell;
     use std::io::{self, Write};
     use std::mem::MaybeUninit;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -269,23 +283,81 @@ pub mod unix_tty {
     use super::tty_vt::{self, ReadByte, STDIN_BUF};
     use super::KeyEvent;
 
+    struct SavedTermios(UnsafeCell<MaybeUninit<libc::termios>>);
+
+    // SAFETY: Writes occur only in `RawTerminal::enter` while `ORIG_TERMIOS_READY` and
+    // `RAW_ACTIVE` are false; signal handler reads only when both are true.
+    unsafe impl Sync for SavedTermios {}
+
     static RESIZED: AtomicBool = AtomicBool::new(false);
     static SIGWINCH_INSTALLED: AtomicBool = AtomicBool::new(false);
+    static TERM_SIGNALS_INSTALLED: AtomicBool = AtomicBool::new(false);
+    static RAW_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static ORIG_TERMIOS_READY: AtomicBool = AtomicBool::new(false);
+    static ORIG_TERMIOS: SavedTermios = SavedTermios(UnsafeCell::new(MaybeUninit::uninit()));
 
     extern "C" fn handle_sigwinch(_sig: libc::c_int) {
         RESIZED.store(true, Ordering::Release);
+    }
+
+    extern "C" fn handle_termination_signal(sig: libc::c_int) {
+        if RAW_ACTIVE.swap(false, Ordering::AcqRel) {
+            let seq = b"\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[?25h";
+            // SAFETY: `libc::write` is async-signal-safe and `seq` is a static byte slice.
+            unsafe {
+                let _ = libc::write(libc::STDOUT_FILENO, seq.as_ptr().cast(), seq.len());
+            }
+            if ORIG_TERMIOS_READY.load(Ordering::Acquire) {
+                // SAFETY: `ORIG_TERMIOS` was initialized before `ORIG_TERMIOS_READY` became true
+                // and is not mutated while `RAW_ACTIVE` is true; `tcsetattr` is async-signal-safe.
+                unsafe {
+                    let orig_ptr = (*ORIG_TERMIOS.0.get()).as_ptr();
+                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, orig_ptr);
+                }
+            }
+        }
+        // SAFETY: Resetting the signal disposition to `SIG_DFL` and re-raising via
+        // `sigaction` + `raise` are async-signal-safe.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+            libc::raise(sig);
+        }
     }
 
     fn install_sigwinch_handler() {
         if SIGWINCH_INSTALLED.swap(true, Ordering::AcqRel) {
             return;
         }
+        // SAFETY: `sa` is zero-initialized and populated with a valid C signal handler for `SIGWINCH`.
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = handle_sigwinch as *const () as usize;
             sa.sa_flags = 0;
             libc::sigemptyset(&mut sa.sa_mask);
             libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
+        }
+    }
+
+    fn install_termination_handlers() {
+        if TERM_SIGNALS_INSTALLED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // SAFETY: `sa` is zero-initialized, masks the three termination signals during execution,
+        // and registers an async-signal-safe handler on `SIGTERM`, `SIGHUP`, and `SIGQUIT`.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handle_termination_signal as *const () as usize;
+            sa.sa_flags = 0;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaddset(&mut sa.sa_mask, libc::SIGTERM);
+            libc::sigaddset(&mut sa.sa_mask, libc::SIGHUP);
+            libc::sigaddset(&mut sa.sa_mask, libc::SIGQUIT);
+            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGQUIT, &sa, std::ptr::null_mut());
         }
     }
 
@@ -297,10 +369,18 @@ pub mod unix_tty {
     impl RawTerminal {
         pub fn enter() -> io::Result<Self> {
             let mut orig = MaybeUninit::<libc::termios>::uninit();
+            // SAFETY: `orig.as_mut_ptr()` points to valid uninitialized `termios` storage.
             if unsafe { libc::tcgetattr(libc::STDIN_FILENO, orig.as_mut_ptr()) } != 0 {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: `tcgetattr` succeeded and initialized `orig`.
             let orig = unsafe { orig.assume_init() };
+            ORIG_TERMIOS_READY.store(false, Ordering::Release);
+            // SAFETY: `ORIG_TERMIOS_READY` and `RAW_ACTIVE` are false, so no signal handler reads `ORIG_TERMIOS`.
+            unsafe {
+                *ORIG_TERMIOS.0.get() = MaybeUninit::new(orig);
+            }
+            ORIG_TERMIOS_READY.store(true, Ordering::Release);
             let mut term = Self {
                 orig,
                 active: false,
@@ -310,11 +390,18 @@ pub mod unix_tty {
         }
 
         pub fn suspend(&mut self) {
+            {
+                let mut guard = STDIN_BUF.lock().unwrap_or_else(|e| e.into_inner());
+                guard.pos = 0;
+                guard.len = 0;
+            }
             if !self.active {
                 return;
             }
+            RAW_ACTIVE.store(false, Ordering::Release);
             let _ = io::stdout().write_all(b"\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[?25h");
             let _ = io::stdout().flush();
+            // SAFETY: `self.orig` is a valid `termios` obtained from `tcgetattr`.
             unsafe {
                 libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
             }
@@ -330,15 +417,18 @@ pub mod unix_tty {
 
         fn apply_raw(&mut self) -> io::Result<()> {
             install_sigwinch_handler();
+            install_termination_handlers();
             let mut raw = self.orig;
             raw.c_iflag &= !(libc::IXON | libc::ICRNL | libc::INLCR);
             raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
             raw.c_cc[libc::VMIN] = 1;
             raw.c_cc[libc::VTIME] = 0;
 
+            // SAFETY: `raw` is a valid `termios` struct derived from `self.orig`.
             if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
                 return Err(io::Error::last_os_error());
             }
+            RAW_ACTIVE.store(true, Ordering::Release);
             let _ = io::stdout().write_all(b"\x1b[?2004h\x1b[>4;1m\x1b[>1u");
             let _ = io::stdout().flush();
             self.active = true;
@@ -358,8 +448,10 @@ pub mod unix_tty {
 
     pub fn term_size() -> (usize, usize) {
         let mut ws = MaybeUninit::<libc::winsize>::zeroed();
+        // SAFETY: `ws.as_mut_ptr()` points to valid zero-initialized `winsize` storage for `TIOCGWINSZ`.
         let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, ws.as_mut_ptr()) };
         if rc == 0 {
+            // SAFETY: `ioctl(TIOCGWINSZ)` succeeded and populated `ws`.
             let ws = unsafe { ws.assume_init() };
             if ws.ws_col > 0 && ws.ws_row > 0 {
                 return (ws.ws_col as usize, ws.ws_row as usize);
@@ -381,6 +473,7 @@ pub mod unix_tty {
             return Ok(ReadByte::Byte(b));
         }
         loop {
+            // SAFETY: `guard.buf` is a valid mutable byte buffer of length `guard.buf.len()`.
             let n = unsafe {
                 libc::read(
                     libc::STDIN_FILENO,
@@ -424,6 +517,7 @@ pub mod unix_tty {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `pfd` points to a valid `pollfd` struct of length 1.
         let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
         rc > 0 && (pfd.revents & libc::POLLIN) != 0
     }
@@ -439,6 +533,7 @@ pub mod unix_tty {
             revents: 0,
         };
         loop {
+            // SAFETY: `pfd` points to a valid `pollfd` struct of length 1.
             let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
             if rc < 0 {
                 let err = io::Error::last_os_error();
@@ -450,6 +545,7 @@ pub mod unix_tty {
             if rc == 0 {
                 return Ok(None);
             }
+            // SAFETY: `guard.buf` is a valid mutable byte buffer of length `guard.buf.len()`.
             let n = unsafe {
                 libc::read(
                     libc::STDIN_FILENO,
@@ -483,9 +579,12 @@ pub mod unix_tty {
 pub mod win_tty {
     use std::ffi::c_void;
     use std::io::{self, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::tty_vt::{self, ReadByte, STDIN_BUF};
     use super::KeyEvent;
+
+    static WIN_RESIZED: AtomicBool = AtomicBool::new(false);
 
     type Handle = *mut c_void;
 
@@ -604,11 +703,14 @@ pub mod win_tty {
         active: bool,
     }
 
+    // SAFETY: Windows console `HANDLE`s are thread-safe OS handles when owned exclusively by `RawTerminal`.
     unsafe impl Send for RawTerminal {}
 
     impl RawTerminal {
         pub fn enter() -> io::Result<Self> {
+            // SAFETY: `GetStdHandle` is an FFI query returning the process standard handles.
             let in_handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            // SAFETY: `GetStdHandle` is an FFI query returning the process standard handles.
             let out_handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
             if in_handle.is_null()
                 || in_handle == INVALID_HANDLE_VALUE
@@ -618,10 +720,12 @@ pub mod win_tty {
                 return Err(io::Error::last_os_error());
             }
             let mut orig_in_mode = 0u32;
+            // SAFETY: `in_handle` is a validated console handle and `orig_in_mode` is a valid out-pointer.
             if unsafe { GetConsoleMode(in_handle, &mut orig_in_mode) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             let mut orig_out_mode = 0u32;
+            // SAFETY: `out_handle` is a validated console handle and `orig_out_mode` is a valid out-pointer.
             if unsafe { GetConsoleMode(out_handle, &mut orig_out_mode) } == 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -637,11 +741,17 @@ pub mod win_tty {
         }
 
         pub fn suspend(&mut self) {
+            {
+                let mut guard = STDIN_BUF.lock().unwrap_or_else(|e| e.into_inner());
+                guard.pos = 0;
+                guard.len = 0;
+            }
             if !self.active {
                 return;
             }
             let _ = io::stdout().write_all(b"\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[?25h");
             let _ = io::stdout().flush();
+            // SAFETY: Restoring saved console modes on validated handles.
             unsafe {
                 SetConsoleMode(self.in_handle, self.orig_in_mode);
                 SetConsoleMode(self.out_handle, self.orig_out_mode);
@@ -660,12 +770,15 @@ pub mod win_tty {
             let raw_in = (self.orig_in_mode
                 & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT))
                 | ENABLE_VIRTUAL_TERMINAL_INPUT;
+            // SAFETY: `self.in_handle` is a validated console input handle.
             if unsafe { SetConsoleMode(self.in_handle, raw_in) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             let raw_out = self.orig_out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+            // SAFETY: `self.out_handle` is a validated console output handle.
             if unsafe { SetConsoleMode(self.out_handle, raw_out) } == 0 {
                 let err = io::Error::last_os_error();
+                // SAFETY: Roll back input console mode on output mode setup failure.
                 unsafe {
                     SetConsoleMode(self.in_handle, self.orig_in_mode);
                 }
@@ -689,9 +802,11 @@ pub mod win_tty {
     }
 
     pub fn term_size() -> (usize, usize) {
+        // SAFETY: `GetStdHandle` is an FFI query returning the standard output handle.
         let out_handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
         if !out_handle.is_null() && out_handle != INVALID_HANDLE_VALUE {
             let mut info = ConsoleScreenBufferInfo::default();
+            // SAFETY: `out_handle` is validated and `info` is a valid out-pointer.
             if unsafe { GetConsoleScreenBufferInfo(out_handle, &mut info) } != 0 {
                 let cols = (info.sr_window.right - info.sr_window.left + 1).max(0) as usize;
                 let rows = (info.sr_window.bottom - info.sr_window.top + 1).max(0) as usize;
@@ -713,10 +828,18 @@ pub mod win_tty {
         TimedOut,
     }
 
+    fn is_modifier_vk(vk: u16) -> bool {
+        matches!(
+            vk,
+            0x10 | 0x11 | 0x12 | 0x14 | 0x5B | 0x5C | 0x90 | 0x91 | 0xA0..=0xA5
+        )
+    }
+
     fn drain_non_vt_console_events(in_handle: Handle, allow_resize: bool) -> ConsoleReady {
         let mut rec = InputRecord::default();
         let mut read = 0u32;
         loop {
+            // SAFETY: `in_handle` is a validated handle and `rec` / `read` are valid out-pointers.
             let peek_ok = unsafe { PeekConsoleInputW(in_handle, &mut rec, 1, &mut read) };
             if peek_ok == 0 {
                 // Non-console input handle (e.g. pipe/mintty): defer directly to WaitForSingleObject/ReadFile.
@@ -726,16 +849,23 @@ pub mod win_tty {
                 return ConsoleReady::TimedOut;
             }
             if rec.event_type == KEY_EVENT {
+                // SAFETY: `rec.event_type == KEY_EVENT` selects the `key` union variant.
                 let key = unsafe { rec.event.key };
-                if key.b_key_down != 0 && key.unicode_char != 0 {
+                if key.b_key_down != 0
+                    && (key.unicode_char != 0 || !is_modifier_vk(key.w_virtual_key_code))
+                {
                     return ConsoleReady::VtBytesReady;
                 }
             }
             let mut consumed = InputRecord::default();
             let mut consumed_n = 0u32;
+            // SAFETY: `in_handle` is a validated handle and `consumed` / `consumed_n` are valid out-pointers.
             let _ = unsafe { ReadConsoleInputW(in_handle, &mut consumed, 1, &mut consumed_n) };
-            if allow_resize && rec.event_type == WINDOW_BUFFER_SIZE_EVENT {
-                return ConsoleReady::Resized;
+            if rec.event_type == WINDOW_BUFFER_SIZE_EVENT {
+                if allow_resize {
+                    return ConsoleReady::Resized;
+                }
+                WIN_RESIZED.store(true, Ordering::Release);
             }
         }
     }
@@ -762,6 +892,7 @@ pub mod win_tty {
                     rem.as_millis().min(u32::MAX as u128) as u32
                 }
             };
+            // SAFETY: `in_handle` is a validated waitable console input handle.
             let wait = unsafe { WaitForSingleObject(in_handle, wait_ms) };
             if wait == WAIT_TIMEOUT {
                 return Ok(ConsoleReady::TimedOut);
@@ -779,6 +910,7 @@ pub mod win_tty {
                 return true;
             }
         }
+        // SAFETY: `GetStdHandle` is an FFI query returning the standard input handle.
         let in_handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
         if in_handle.is_null() || in_handle == INVALID_HANDLE_VALUE {
             return false;
@@ -786,14 +918,21 @@ pub mod win_tty {
         matches!(
             drain_non_vt_console_events(in_handle, false),
             ConsoleReady::VtBytesReady
-        ) && unsafe { WaitForSingleObject(in_handle, 0) == WAIT_OBJECT_0 }
+        ) && {
+            // SAFETY: `in_handle` is a validated waitable handle with 0ms poll timeout.
+            unsafe { WaitForSingleObject(in_handle, 0) == WAIT_OBJECT_0 }
+        }
     }
 
     fn read_byte_blocking() -> io::Result<ReadByte> {
+        if WIN_RESIZED.swap(false, Ordering::AcqRel) {
+            return Ok(ReadByte::Resized);
+        }
         let mut guard = STDIN_BUF.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(b) = guard.pop() {
             return Ok(ReadByte::Byte(b));
         }
+        // SAFETY: `GetStdHandle` is an FFI query returning the standard input handle.
         let in_handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
         if in_handle.is_null() || in_handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
@@ -802,9 +941,11 @@ pub mod win_tty {
             wait_for_vt_ready(in_handle, None, true)?,
             ConsoleReady::Resized
         ) {
+            WIN_RESIZED.store(false, Ordering::Release);
             return Ok(ReadByte::Resized);
         }
         let mut read_bytes = 0u32;
+        // SAFETY: `in_handle` is validated and `guard.buf` is a valid mutable byte buffer.
         let ok = unsafe {
             ReadFile(
                 in_handle,
@@ -835,16 +976,18 @@ pub mod win_tty {
         if let Some(b) = guard.pop() {
             return Ok(Some(b));
         }
+        // SAFETY: `GetStdHandle` is an FFI query returning the standard input handle.
         let in_handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
         if in_handle.is_null() || in_handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
         let timeout = std::time::Duration::from_millis(timeout_ms.max(0) as u64);
         match wait_for_vt_ready(in_handle, Some(timeout), false)? {
-            ConsoleReady::TimedOut => return Ok(None),
-            ConsoleReady::VtBytesReady | ConsoleReady::Resized => {}
+            ConsoleReady::TimedOut | ConsoleReady::Resized => return Ok(None),
+            ConsoleReady::VtBytesReady => {}
         }
         let mut read_bytes = 0u32;
+        // SAFETY: `in_handle` is validated and `guard.buf` is a valid mutable byte buffer.
         let ok = unsafe {
             ReadFile(
                 in_handle,

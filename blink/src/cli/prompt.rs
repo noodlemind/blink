@@ -3,13 +3,6 @@ use std::io::{self, BufRead};
 use crate::engine::{apply_session_line, Blink, SessionAction};
 
 use super::output::print_capture;
-use super::repl;
-
-#[allow(dead_code)]
-pub fn run_prompt(engine: &Blink) -> Result<(), Box<dyn std::error::Error>> {
-    let cloned = engine.clone();
-    repl::run_prompt_lazy(move || cloned)
-}
 
 pub fn run_meet(engine: &Blink, title: &str) -> Result<(), Box<dyn std::error::Error>> {
     check_recovery(engine)?;

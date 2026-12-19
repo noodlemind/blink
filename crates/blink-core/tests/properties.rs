@@ -353,7 +353,6 @@ fn prop_frontmatter_handles_apostrophes_zero_indented_lists_floats_and_empty_seq
             ("empty".into(), YamlValue::Seq(vec![])),
             ("k".into(), YamlValue::Int(1)),
         ])]),
-        "\n",
     );
     let doc4 = format!("---\n{}\n---\n", lines4.join("\n"));
     let fm4 = parse_yaml_frontmatter_strict(&doc4).unwrap();
@@ -364,4 +363,105 @@ fn prop_frontmatter_handles_apostrophes_zero_indented_lists_floats_and_empty_seq
             ("k".into(), YamlValue::Int(1)),
         ])]))
     );
+
+    // 5. Block scalars (|, >, |-, |2), flow lists with column-0 URLs, mid-scalar quotes,
+    //    column-0 comments inside blocks, duplicate keys, control chars in keys, and scalar aliases as keys.
+    let doc5 = concat!(
+        "---\n",
+        "title: rock 'n roll and say \"hi\n",
+        "desc: |-\n",
+        "  line with \"unclosed quote\n",
+        "  fake_key: value\n",
+        "\n",
+        "  # indented comment\n",
+        "links: [\n",
+        "  https://example.com,\n",
+        "  \"https://second.example.com\"\n",
+        "]\n",
+        "tags:\n",
+        "  - alpha\n",
+        "# mid-block comment\n",
+        "  - beta\n",
+        "# trailing section comment\n",
+        "dup: first\n",
+        "dup: second\n",
+        "anchor_k: &k status\n",
+        "*k : draft\n",
+        "---\n\nBody\n",
+    );
+    let patched5 = patch_frontmatter(
+        doc5,
+        &[
+            PropOp::Set {
+                key: "desc".into(),
+                value: YamlValue::String("new desc".into()),
+            },
+            PropOp::AddToList {
+                key: "tags".into(),
+                values: vec![YamlValue::String("gamma".into())],
+            },
+            PropOp::Set {
+                key: "dup".into(),
+                value: YamlValue::String("final".into()),
+            },
+            PropOp::Set {
+                key: "status".into(),
+                value: YamlValue::String("published".into()),
+            },
+        ],
+    )
+    .unwrap();
+    let fm5 = parse_yaml_frontmatter_strict(&patched5).unwrap();
+    assert_eq!(fm5.title().as_deref(), Some("rock 'n roll and say \"hi"));
+    assert_eq!(fm5.get("desc"), Some(&YamlValue::String("new desc".into())));
+    assert_eq!(
+        fm5.get("links"),
+        Some(&YamlValue::Seq(vec![
+            YamlValue::String("https://example.com".into()),
+            YamlValue::String("https://second.example.com".into()),
+        ]))
+    );
+    assert_eq!(
+        fm5.get("tags"),
+        Some(&YamlValue::Seq(vec![
+            YamlValue::String("alpha".into()),
+            YamlValue::String("beta".into()),
+            YamlValue::String("gamma".into()),
+        ]))
+    );
+    assert_eq!(fm5.get("dup"), Some(&YamlValue::String("final".into())));
+    assert_eq!(patched5.matches("dup:").count(), 1, "{patched5}");
+    assert!(patched5.contains("# trailing section comment\n"));
+    assert_eq!(
+        fm5.get("status"),
+        Some(&YamlValue::String("published".into()))
+    );
+
+    // Unset removes all duplicate occurrences.
+    let unset5 = patch_frontmatter(&patched5, &[PropOp::Unset { key: "dup".into() }]).unwrap();
+    assert_eq!(unset5.matches("dup:").count(), 0, "{unset5}");
+    assert_eq!(
+        parse_yaml_frontmatter_strict(&unset5).unwrap().get("dup"),
+        None
+    );
+
+    // Control characters in property keys are rejected, and NotebookName rejects reserved names & inner whitespace.
+    assert!(patch_frontmatter(
+        "---\na: 1\n---\n",
+        &[PropOp::Set {
+            key: "bad\x07key".into(),
+            value: YamlValue::Int(1),
+        }],
+    )
+    .is_err());
+    assert!(NotebookName::parse("con").is_err());
+    assert!(NotebookName::parse("work/NUL.md").is_err());
+    assert!(NotebookName::parse("work/ sub").is_err());
+    assert!(NotebookName::parse("work/sub\t/leaf").is_err());
+    assert!(NotebookName::parse("work /sub").is_err());
+    assert!(validate_and_resolve_contained(
+        std::path::Path::new("/tmp"),
+        std::path::Path::new("~alice/secret.md")
+    )
+    .is_err());
 }

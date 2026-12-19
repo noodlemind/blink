@@ -15,13 +15,14 @@ function npmCmd() {
   return process.platform === 'win32' ? 'npm.cmd' : 'npm';
 }
 
-function runOrThrow(cmd, args, { cwd, env, label }) {
+function runOrThrow(cmd, args, { cwd, env, label, shell = false }) {
   const res = spawnSync(cmd, args, {
     cwd,
     env,
     encoding: 'utf8',
     windowsHide: true,
     timeout: 60_000,
+    shell,
   });
   if (res.error) {
     throw new Error(`${label || cmd}: ${res.error.message}`);
@@ -90,7 +91,6 @@ async function main() {
       packDir = path.join(tmpRoot, 'stage');
       fs.mkdirSync(packDir, { recursive: true });
       stageLocalPackage(packDir, localBin);
-      // Local dev staging only includes the host platform binary, so skip prepublishOnly's 4-platform check.
       packArgs.push('--ignore-scripts');
     }
 
@@ -98,6 +98,7 @@ async function main() {
       cwd: packDir,
       env: npmEnv,
       label: 'npm pack',
+      shell: process.platform === 'win32',
     });
     const packMeta = JSON.parse(packRes.stdout.trim());
     assert.ok(Array.isArray(packMeta) && packMeta.length === 1);
@@ -122,6 +123,16 @@ async function main() {
       'scripts/resolve-binary.js',
     ]) {
       assert.ok(packedPaths.has(required), `tarball missing required file: ${required}`);
+    }
+    if (releaseAssembled) {
+      for (const p of PLATFORMS) {
+        const relBin = `binaries/${p.dir}/${p.exec}`;
+        assert.ok(packedPaths.has(relBin), `release tarball missing platform binary: ${relBin}`);
+      }
+    } else {
+      const hostExec = process.platform === 'win32' ? 'blink.exe' : 'blink';
+      const hostBin = `binaries/${process.platform}-${process.arch}/${hostExec}`;
+      assert.ok(packedPaths.has(hostBin), `tarball missing host platform binary: ${hostBin}`);
     }
     assert.ok(
       !packedPaths.has('scripts/link-native.js'),
@@ -153,7 +164,12 @@ async function main() {
         cwd: prefix,
         env: npmEnv,
         label: `npm install (${mode})`,
+        shell: process.platform === 'win32',
       });
+
+      const shimName = process.platform === 'win32' ? 'blink.cmd' : 'blink';
+      const binShim = path.join(prefix, 'node_modules', '.bin', shimName);
+      assert.ok(fs.existsSync(binShim), `npm install (${mode}) missing .bin shim: ${binShim}`);
 
       const binLauncher = path.join(prefix, 'node_modules', '@clype', 'blink', 'bin', 'blink.js');
       const cliEnv = {

@@ -105,3 +105,57 @@ fn prop_cli_parse_and_route_are_panic_free_and_respect_core_invariants() {
         let _ = opts.verify;
     }
 }
+
+#[test]
+fn ext_forwards_flags_verbatim_and_get_context_reset_parse_cleanly() {
+    let (filtered, opts) = parse_args(vec![
+        "--notebook".into(),
+        "work".into(),
+        "ext".into(),
+        "stats".into(),
+        "--json".into(),
+        "--days".into(),
+        "abc".into(),
+        "--unknown".into(),
+    ]);
+    assert_eq!(opts.notebook.as_deref(), Some("work"));
+    assert!(!opts.json);
+    assert!(opts.unknown_flags.is_empty());
+    assert!(opts.invalid_flags.is_empty());
+    assert_eq!(
+        resolve_route(&filtered, true),
+        RouteAction::Ext {
+            name: "stats".into(),
+            args: vec![
+                "--json".into(),
+                "--days".into(),
+                "abc".into(),
+                "--unknown".into()
+            ],
+        }
+    );
+
+    let (get_filtered, get_opts) = parse_args(vec![
+        "get".into(),
+        "--context".into(),
+        "2".into(),
+        "#abc123".into(),
+        "--json".into(),
+    ]);
+    assert_eq!(get_opts.context, Some(2));
+    assert!(get_opts.json);
+    assert_eq!(
+        resolve_route(&get_filtered, true),
+        RouteAction::Get {
+            docid: "#abc123".into(),
+            context: 0,
+        }
+    );
+
+    let (home_filtered, home_opts) =
+        parse_args(vec!["home".into(), "--reset".into(), "--json".into()]);
+    assert!(home_opts.reset);
+    assert!(home_opts.json);
+    assert!(home_opts.unknown_flags.is_empty());
+    assert_eq!(home_filtered, vec!["home".to_string()]);
+}

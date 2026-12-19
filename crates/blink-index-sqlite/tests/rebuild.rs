@@ -345,7 +345,7 @@ fn indexes_meetings_with_prep_notes_times_and_ended_flags() {
         .unwrap();
     assert_eq!(prd.raw_title, "[[Product Requirements]]");
     assert_eq!(prd.norm_title, "product requirements");
-    assert_eq!(prd.time_label.as_deref(), Some("10:00"));
+    assert_eq!(prd.time_label.as_deref(), Some("10:00-10:30"));
     assert!(prd.ended);
     assert!(prd.prep_line.is_some());
     assert!(prd.notes_line.is_some());
@@ -758,4 +758,104 @@ fn filtered_edge_traversal_and_graph_snapshot_work() {
     let snap = idx.load_graph_snapshot(&sub).unwrap();
     assert_eq!(snap.nodes.len(), 2);
     assert_eq!(snap.edges.len(), 3);
+}
+
+#[test]
+fn incremental_sync_recreates_virtual_nodes_resolves_aliases_and_non_zettels() {
+    let (sub, idx, _guard) = setup();
+
+    // Daily note links to [[Topic]] and [[AliasTopic]] and [[Plain Guide]]
+    sub.capture(&CaptureRequest::raw(
+        "Ref [[Topic]] and [[AliasTopic]] and [[Plain Guide]]",
+    ))
+    .unwrap();
+    // Unlinked mention for an uncreated virtual node
+    sub.capture(&CaptureRequest::raw("Mentioning Uncreated Concept here"))
+        .unwrap();
+
+    // Non-Zettel .md file outside notes/ with no frontmatter
+    let guide = sub.paths().notebook_dir.join("guides/plain.md");
+    fs::create_dir_all(guide.parent().unwrap()).unwrap();
+    fs::write(&guide, "# Plain Guide\n\nPlain body.\n").unwrap();
+
+    // Create two Zettels sharing title "Topic" (plus an alias on the second)
+    let z1 = sub
+        .mutate(&Mutation::PutFile {
+            path: std::path::PathBuf::from("notes/topic-1.md"),
+            content: "---\nid: t/1\ntitle: \"Topic\"\n---\n\nFirst.\n".into(),
+            expect_rev: None,
+            create_only: true,
+        })
+        .unwrap();
+    let z2 = sub
+        .mutate(&Mutation::PutFile {
+            path: std::path::PathBuf::from("notes/topic-2.md"),
+            content: "---\nid: t/2\ntitle: \"Topic\"\naliases: [AliasTopic]\n---\n\nSecond.\n"
+                .into(),
+            expect_rev: None,
+            create_only: true,
+        })
+        .unwrap();
+
+    // Sync resolves alias + non-zettel dst_path and finds unlinked refs on uncreated virtual nodes
+    let snap = idx.load_graph_snapshot(&sub).unwrap();
+    assert!(snap
+        .edges
+        .iter()
+        .any(|e| e.dst == "aliastopic" && e.dst_path.as_deref() == Some("notes/topic-2.md")));
+    assert!(snap
+        .edges
+        .iter()
+        .any(|e| e.dst == "plain guide" && e.dst_path.as_deref() == Some("guides/plain.md")));
+
+    let (virt_node, _, virt_unlinked) = idx.open_node_bundle(&sub, "Uncreated Concept", 5).unwrap();
+    assert!(virt_node.is_none());
+    assert_eq!(virt_unlinked.len(), 1);
+
+    // Delete second Zettel -> title-collision fallback restores first Zettel in `nodes`
+    fs::remove_file(&z2.path).unwrap();
+    let resolved_after_del2 = idx.resolve_node(&sub, "Topic").unwrap().unwrap();
+    assert_eq!(resolved_after_del2.kind, NodeKind::Zettel);
+    assert_eq!(resolved_after_del2.path.as_ref(), Some(&z1.path));
+
+    // Delete first Zettel -> virtual node "topic" is recreated because daily note still links to it
+    fs::remove_file(&z1.path).unwrap();
+    let resolved_virtual = idx.resolve_node(&sub, "Topic").unwrap().unwrap();
+    assert_eq!(resolved_virtual.kind, NodeKind::Virtual);
+    assert_eq!(resolved_virtual.backlink_count, 1);
+
+    // Case-insensitive docid lookup returns full file metadata
+    let hits = idx.search(&sub, "Mentioning", 5).unwrap();
+    let upper = hits[0].docid.to_ascii_uppercase();
+    let (hit, rel, _, rev) = idx.get_by_docid_with_meta(&sub, &upper).unwrap().unwrap();
+    assert_eq!(hit.docid, hits[0].docid);
+    assert!(!rel.is_empty());
+    assert_eq!(rev.len(), 64);
+
+    // stable_id precedence over another doc's title when resolving edges
+    sub.mutate(&Mutation::PutFile {
+        path: std::path::PathBuf::from("docs/a.md"),
+        content: "---\nid: doc/a\ntitle: \"ABC\"\n---\n\nTitle collision.\n".into(),
+        expect_rev: None,
+        create_only: true,
+    })
+    .unwrap();
+    sub.mutate(&Mutation::PutFile {
+        path: std::path::PathBuf::from("docs/b.md"),
+        content: "---\nid: ABC\ntitle: \"Target B\"\n---\n\nReal ABC.\n".into(),
+        expect_rev: None,
+        create_only: true,
+    })
+    .unwrap();
+    sub.mutate(&Mutation::PutFile {
+        path: std::path::PathBuf::from("docs/c.md"),
+        content: "---\nid: doc/c\ntitle: \"Doc C\"\nsupersedes: ABC\n---\n\nBody.\n".into(),
+        expect_rev: None,
+        create_only: true,
+    })
+    .unwrap();
+    let snap2 = idx.load_graph_snapshot(&sub).unwrap();
+    assert!(snap2.edges.iter().any(|e| {
+        e.src_path == "docs/c.md" && e.dst == "abc" && e.dst_path.as_deref() == Some("docs/b.md")
+    }));
 }

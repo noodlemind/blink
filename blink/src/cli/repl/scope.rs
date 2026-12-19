@@ -327,7 +327,9 @@ fn load_rows(
     Ok(match kind {
         ScopeKind::Tasks => {
             let today = Local::now().date_naive();
-            let scope = scope.expect("task scope");
+            let Some(scope) = scope else {
+                return Err(io::Error::other("tasks scope is not open").into());
+            };
             let include_done = scope.show_completed || !scope.session_tasks.is_empty();
             let rows = eng.list_scope_checkboxes(include_done, &scope.task_order)?;
             ScopeRows::Tasks(
@@ -447,7 +449,9 @@ fn refilter<C: ComposerCallbacks>(
     let prior = scope.selected;
     let offset = scope.scroll_offset;
     composer.refresh_scope_filter(cb, false);
-    let scope = composer.scope.as_mut().expect("active scope");
+    let Some(scope) = composer.scope.as_mut() else {
+        return;
+    };
     scope.scroll_offset = offset;
     if !selected.as_ref().is_some_and(|id| scope.select_id(id)) {
         let last = scope.filtered_indices.len().saturating_sub(1);
@@ -506,7 +510,9 @@ pub(super) fn toggle<F: FnOnce() -> Blink>(
     let (done, receipt) = eng.toggle_checkbox_by_ref(ref_id)?;
     cb.suggestions.invalidate();
     record_checkbox_change(state, &receipt);
-    let scope = composer.scope.as_mut().expect("task scope");
+    let Some(scope) = composer.scope.as_mut() else {
+        return Ok(());
+    };
     update_task(scope, ref_id, &receipt);
     if done {
         scope.session_tasks.insert(receipt.item.ref_id.clone());
@@ -532,7 +538,9 @@ pub(super) fn toggle<F: FnOnce() -> Blink>(
 
 #[cfg(any(unix, windows))]
 fn resort<C: ComposerCallbacks>(composer: &mut ComposerState, cb: &mut C, ref_id: String) {
-    let scope = composer.scope.as_mut().expect("task scope");
+    let Some(scope) = composer.scope.as_mut() else {
+        return;
+    };
     if let ScopeRows::Tasks(rows) = &mut scope.rows {
         sort_tasks(rows, &scope.task_order, |row| &row.item);
     }
@@ -551,11 +559,9 @@ pub(super) fn prioritize<F: FnOnce() -> Blink>(
     let receipt = eng.set_checkbox_priority_by_ref(ref_id, priority)?;
     cb.suggestions.invalidate();
     record_checkbox_change(state, &receipt);
-    update_task(
-        composer.scope.as_mut().expect("task scope"),
-        ref_id,
-        &receipt,
-    );
+    if let Some(scope) = composer.scope.as_mut() {
+        update_task(scope, ref_id, &receipt);
+    }
     if receipt.migrated_refs {
         refresh(composer, cb, Some(ScopeItemId::Task(receipt.item.ref_id)));
     } else {
@@ -580,11 +586,9 @@ pub(super) fn defer_task<F: FnOnce() -> Blink>(
     let receipt = eng.defer_checkbox(&format!("#{ref_id}"), date)?;
     cb.suggestions.invalidate();
     record_checkbox_change(state, &receipt);
-    update_task(
-        composer.scope.as_mut().expect("task scope"),
-        ref_id,
-        &receipt,
-    );
+    if let Some(scope) = composer.scope.as_mut() {
+        update_task(scope, ref_id, &receipt);
+    }
     if receipt.migrated_refs {
         refresh(composer, cb, Some(ScopeItemId::Task(receipt.item.ref_id)));
     } else {
@@ -602,22 +606,34 @@ pub(super) fn move_task<F: FnOnce() -> Blink>(
     ref_id: &str,
     delta: isize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let scope = composer.scope.as_ref().expect("task scope");
+    let Some(scope) = composer.scope.as_ref() else {
+        return Ok(());
+    };
     let Some(index) = scope.selected else {
         return Ok(());
     };
-    let Some(neighbor) = index
-        .checked_add_signed(delta)
-        .and_then(|index| scope.task_at(index))
-    else {
+    let Some(current_row_idx) = scope.filtered_indices.get(index).copied() else {
         return Ok(());
     };
-    let old_neighbor_id = &neighbor.item.ref_id;
+    let Some(neighbor_index) = index.checked_add_signed(delta) else {
+        return Ok(());
+    };
+    let Some(neighbor_row_idx) = scope.filtered_indices.get(neighbor_index).copied() else {
+        return Ok(());
+    };
+    let Some(neighbor) = scope.task_at(neighbor_index) else {
+        return Ok(());
+    };
+    let old_neighbor_id = neighbor.item.ref_id.clone();
     let mut neighbor_id = old_neighbor_id.clone();
     let neighbor_priority = neighbor.item.priority;
     let Some(current) = scope.task_at(index) else {
         return Ok(());
     };
+    if current_row_idx == neighbor_row_idx || old_neighbor_id == ref_id {
+        composer.notice = Some("duplicate task ref; cannot reorder".into());
+        return Ok(());
+    }
     let eng = get_or_init(cb.engine, cb.init_opt);
     let receipt = if current.item.priority != neighbor_priority {
         Some(eng.set_checkbox_priority_by_ref(ref_id, neighbor_priority)?)
@@ -644,23 +660,40 @@ pub(super) fn move_task<F: FnOnce() -> Blink>(
         .as_ref()
         .map_or(ref_id, |receipt| receipt.item.ref_id.as_str());
     let ScopeRows::Tasks(rows) = &scope.rows else {
-        unreachable!()
+        return Ok(());
     };
-    let mut order: Vec<_> = rows
-        .iter()
-        .filter(|row| row.item.ref_id != ref_id)
-        .map(|row| {
-            if &row.item.ref_id == old_neighbor_id {
-                neighbor_id.clone()
-            } else {
-                row.item.ref_id.clone()
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(ref_id.to_string());
+    seen.insert(new_ref.to_string());
+    let mut order = Vec::with_capacity(rows.len());
+    for (row_idx, row) in rows.iter().enumerate() {
+        if row_idx == current_row_idx {
+            continue;
+        }
+        let id = if row_idx == neighbor_row_idx {
+            neighbor_id.clone()
+        } else {
+            row.item.ref_id.clone()
+        };
+        if seen.insert(id.clone()) {
+            order.push(id);
+        }
+    }
+    let Some(target) = order.iter().position(|id| id == &neighbor_id) else {
+        if let Some(receipt) = receipt {
+            let _ = eng.mutate(&Mutation::ReplaceLine {
+                path: receipt.item.path.clone(),
+                line: receipt.item.line,
+                expected: receipt.new_line.clone(),
+                replacement: receipt.old_line.clone(),
+            });
+            if receipt.migrated_refs {
+                refresh(composer, cb, Some(ScopeItemId::Task(receipt.item.ref_id)));
             }
-        })
-        .collect();
-    let target = order
-        .iter()
-        .position(|id| id == &neighbor_id)
-        .expect("visible neighbor");
+        }
+        composer.notice = Some("duplicate task ref; cannot reorder".into());
+        return Ok(());
+    };
     order.insert(target + usize::from(delta > 0), new_ref.to_string());
     let in_panel: std::collections::HashSet<_> =
         rows.iter().map(|row| row.item.ref_id.as_str()).collect();
@@ -693,7 +726,9 @@ pub(super) fn move_task<F: FnOnce() -> Blink>(
         }
         return Err(err.into());
     }
-    let scope = composer.scope.as_mut().expect("task scope");
+    let Some(scope) = composer.scope.as_mut() else {
+        return Ok(());
+    };
     scope.task_order = order;
     let new_ref = new_ref.to_string();
     if let Some(receipt) = &receipt {

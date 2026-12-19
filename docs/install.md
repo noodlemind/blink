@@ -53,5 +53,5 @@ Inside a checkout, `bin/blink` and `bin/blink.js` resolve `binaries/<os>-<arch>/
 
 ## Releasing (Maintainers)
 
-1. `release-please` opens a release PR bumping `package.json`, `Cargo.toml`, and `blink/Cargo.toml` cleanly together.
-2. Merging the release PR tags `vX.Y.Z`, triggering `.github/workflows/release.yml`, which builds all 4 platform binaries, verifies `scripts/check-binaries.js`, and publishes `@clype/blink` to npm via OIDC trusted publishing (`package.json` `repository.url` must stay bound to the repo).
+1. `release-please` opens a release PR bumping `package.json`, `Cargo.toml`, `blink/Cargo.toml`, and `.release-please-manifest.json` together.
+2. Merging the release PR tags `vX.Y.Z`, triggering `.github/workflows/release.yml`, which builds all 4 platform binaries, generates `SHA256SUMS.txt`, verifies `scripts/check-binaries.js` and `scripts/smoke-pack.js`, publishes `@clype/blink` to npm via OIDC trusted publishing (`package.json` `repository.url` must stay bound to the repo), and updates the Homebrew formula via `scripts/render-homebrew-formula.js`.

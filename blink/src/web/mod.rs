@@ -31,6 +31,7 @@ pub struct WebConfig {
 pub struct RunningServer {
     pub addr: SocketAddr,
     pub token: String,
+    pub bootstrap_token: String,
     pub initial_notebook: String,
     handle: ServerHandle,
 }
@@ -41,7 +42,7 @@ impl RunningServer {
     }
 
     pub fn url(&self) -> String {
-        format!("{}/?token={}", self.base_url(), self.token)
+        format!("{}/?token={}", self.base_url(), self.bootstrap_token)
     }
 
     pub fn stop(mut self) {
@@ -55,13 +56,17 @@ pub fn start_server(config: WebConfig) -> io::Result<RunningServer> {
 
     let listener = bind_loopback_listener(config.port)?;
     let addr = listener.local_addr()?;
-    let token = generate_random_hex(32);
+    let token = generate_random_hex(32)?;
+    let bootstrap_token = generate_random_hex(32)?;
+    let cookie_token = generate_random_hex(32)?;
 
     let state = Arc::new(WebState::new(
         config.home,
         initial_nb_name.clone(),
         config.notebook,
         token.clone(),
+        bootstrap_token.clone(),
+        cookie_token,
         addr.port(),
     ));
 
@@ -73,6 +78,7 @@ pub fn start_server(config: WebConfig) -> io::Result<RunningServer> {
     Ok(RunningServer {
         addr,
         token,
+        bootstrap_token,
         initial_notebook: initial_nb_name,
         handle,
     })
@@ -97,9 +103,10 @@ pub fn run_web_command(
     let url = server.url();
     let nb_display = server.initial_notebook.as_str();
     println!("blink web running for notebook '{nb_display}'");
-    println!("  url:  {url}");
-    println!("  home: {}", home.display());
-    println!("  stop: press Ctrl+C");
+    println!("  url:   {url} (one-time bootstrap link)");
+    println!("  token: {}", server.token);
+    println!("  home:  {}", home.display());
+    println!("  stop:  press Ctrl+C");
 
     if open_browser {
         if let Err(err) = launch_browser(&url) {
@@ -128,23 +135,28 @@ fn launch_browser(url: &str) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         Command::new("open").arg(url).spawn()?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd").args(["/C", "start", "", url]).spawn()?;
-        return Ok(());
+        Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()?;
+        Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         Command::new("xdg-open").arg(url).spawn()?;
-        return Ok(());
+        Ok(())
     }
-    #[allow(unreachable_code)]
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "browser launch unsupported on this OS",
-    ))
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = url;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "browser launch unsupported on this OS",
+        ))
+    }
 }
 
 #[cfg(unix)]
@@ -166,5 +178,27 @@ fn install_signal_handlers() {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+extern "system" fn handle_console_ctrl(_ctrl_type: u32) -> i32 {
+    SHUTDOWN_SIGNAL.store(true, Ordering::SeqCst);
+    1
+}
+
+#[cfg(windows)]
+fn install_signal_handlers() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler_routine: Option<extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    // SAFETY: `handle_console_ctrl` has the `extern "system"` ABI expected by
+    // `SetConsoleCtrlHandler` and only performs an atomic store.
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(handle_console_ctrl), 1);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn install_signal_handlers() {}

@@ -141,11 +141,13 @@ fn extract_first_due_date(text: &str) -> Option<String> {
         let Some(close_rel) = text[start..].find("]]") else {
             break;
         };
-        let inner = text[start..start + close_rel].trim();
-        if inner.len() == 10 && chrono::NaiveDate::parse_from_str(inner, "%Y-%m-%d").is_ok() {
-            return Some(inner.to_string());
+        let close = start + close_rel;
+        let inner = &text[start..close];
+        let target = inner.split('|').next().unwrap_or("").trim();
+        if target.len() == 10 && chrono::NaiveDate::parse_from_str(target, "%Y-%m-%d").is_ok() {
+            return Some(target.to_string());
         }
-        pos = start;
+        pos = close + 2;
     }
     None
 }
@@ -327,9 +329,9 @@ fn unwrap_meeting_display_title(raw_title: &str) -> String {
 fn parse_time_token(token: &str) -> Option<String> {
     let lower = token.trim().to_ascii_lowercase();
     let (core, am_pm) = if let Some(s) = lower.strip_suffix("am") {
-        (s, Some(false))
+        (s.trim_end(), Some(false))
     } else if let Some(s) = lower.strip_suffix("pm") {
-        (s, Some(true))
+        (s.trim_end(), Some(true))
     } else {
         if !lower.contains(':') {
             return None;
@@ -382,11 +384,13 @@ fn parse_time_token(token: &str) -> Option<String> {
 
 fn parse_header_time_paren(inner: &str) -> Option<(Option<String>, bool)> {
     let trimmed = inner.trim();
-    if let Some((start, end)) = trimmed.split_once('-') {
-        let s = parse_time_token(start.trim())?;
-        let e = parse_time_token(end.trim())?;
-        if !e.is_empty() {
-            return Some((Some(s), true));
+    for sep in ['-', '\u{2013}', '\u{2014}'] {
+        if let Some((start, end)) = trimmed.split_once(sep) {
+            if let (Some(s), Some(e)) =
+                (parse_time_token(start.trim()), parse_time_token(end.trim()))
+            {
+                return Some((Some(format!("{s}-{e}")), true));
+            }
         }
     }
     let s = parse_time_token(trimmed)?;
@@ -642,6 +646,15 @@ pub(crate) fn collect_immediate_children_str(lines: &[&str], source_line: u32) -
     children
 }
 
+pub fn is_markdown_heading(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 {
+        return false;
+    }
+    matches!(trimmed.as_bytes().get(hashes), None | Some(b' ' | b'\t'))
+}
+
 pub fn line_contains_unlinked_term(
     line: &str,
     term: &str,
@@ -663,22 +676,29 @@ pub fn line_contains_unlinked_term(
         }
     }
 
-    // Also skip headings matching the note title itself.
-    if cleaned.trim_start().starts_with('#') {
+    if is_markdown_heading(&cleaned) {
         return false;
     }
 
-    find_whole_word_case_insensitive(&cleaned, term).is_some()
+    let trimmed = term.trim();
+    if trimmed.chars().count() == 2 && trimmed.chars().all(|c| c.is_ascii_uppercase()) {
+        return find_whole_word_exact(&cleaned, trimmed).is_some();
+    }
+
+    find_whole_word_case_insensitive(&cleaned, trimmed).is_some()
 }
 
 pub fn find_whole_word_case_insensitive(haystack: &str, needle: &str) -> Option<(usize, usize)> {
-    let h_lower = haystack.to_ascii_lowercase();
-    let n_lower = needle.trim().to_ascii_lowercase();
-    if n_lower.is_empty() || h_lower.len() != haystack.len() {
-        // Fallback for non-ASCII case changes: scan char indices safely.
-        return find_whole_word_unicode(haystack, needle.trim());
+    let trimmed = needle.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !haystack.is_ascii() || !trimmed.is_ascii() {
+        return find_whole_word_unicode(haystack, trimmed);
     }
 
+    let h_lower = haystack.to_ascii_lowercase();
+    let n_lower = trimmed.to_ascii_lowercase();
     let bytes = h_lower.as_bytes();
     let mut start = 0usize;
     while let Some(rel) = h_lower[start..].find(&n_lower) {
@@ -689,33 +709,71 @@ pub fn find_whole_word_case_insensitive(haystack: &str, needle: &str) -> Option<
         if left_ok && right_ok {
             return Some((abs, end));
         }
-        start = abs + 1;
+        let step = h_lower[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
+    }
+    None
+}
+
+fn find_whole_word_exact(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let abs = start + rel;
+        let end = abs + needle.len();
+        if is_unicode_word_boundary(haystack, abs, end) {
+            return Some((abs, end));
+        }
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
     }
     None
 }
 
 fn find_whole_word_unicode(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return None;
+    }
     let n_lower = needle.to_lowercase();
     for (idx, _) in haystack.char_indices() {
-        let rest = &haystack[idx..];
-        if rest.to_lowercase().starts_with(&n_lower) {
-            let end = idx + needle.len();
-            if haystack.is_char_boundary(end) {
-                let left_ok = haystack[..idx]
-                    .chars()
-                    .next_back()
-                    .is_none_or(|c| !c.is_alphanumeric() && c != '_');
-                let right_ok = haystack[end..]
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !c.is_alphanumeric() && c != '_');
-                if left_ok && right_ok {
-                    return Some((idx, end));
+        let mut matched_lower = String::new();
+        let mut end_rel = None;
+        for (rel, ch) in haystack[idx..].char_indices() {
+            for lc in ch.to_lowercase() {
+                matched_lower.push(lc);
+            }
+            if matched_lower.len() >= n_lower.len() {
+                if matched_lower == n_lower {
+                    end_rel = Some(rel + ch.len_utf8());
                 }
+                break;
+            }
+            if !n_lower.starts_with(&matched_lower) {
+                break;
+            }
+        }
+        if let Some(rel_end) = end_rel {
+            let end = idx + rel_end;
+            if is_unicode_word_boundary(haystack, idx, end) {
+                return Some((idx, end));
             }
         }
     }
     None
+}
+
+fn is_unicode_word_boundary(haystack: &str, start: usize, end: usize) -> bool {
+    let left_ok = haystack[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    let right_ok = haystack[end..]
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    left_ok && right_ok
 }
 
 fn is_word_byte(b: u8) -> bool {

@@ -192,9 +192,17 @@ pub(crate) fn split_editor_command(command: &str) -> Vec<String> {
                 started = true;
             }
             '\\' => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
+                #[cfg(windows)]
+                {
+                    current.push('\\');
                     started = true;
+                }
+                #[cfg(not(windows))]
+                {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                        started = true;
+                    }
                 }
             }
             c if c.is_whitespace() => {

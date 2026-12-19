@@ -382,3 +382,70 @@ fn date_target_mentions_and_multiline_url_nesting() {
     assert_eq!(bracketed[4].kind, LinkKind::Mention);
     assert_eq!(bracketed[4].target, "Michael.Simpson");
 }
+
+#[test]
+fn markdown_edge_cases_and_capture_with_pre_snapshot_contracts() {
+    let (sub, _guard) = temp_substrate();
+
+    // 1. Multi-backtick, single-line triple-backtick, tilde fences, and unclosed `[[a [[b]]`
+    let link_text = concat!(
+        "``a ` [[Skip Multi]] #skip1`` [[KeepOne]]\n",
+        "```[[Skip Inline Triple]] #skip2``` [[KeepTwo]]\n",
+        "~~~rust\n[[Skip Tilde]] #skip3\n```\n[[Still Inside Tilde]]\n~~~\n",
+        "See [[unclosed [[KeepThree]] and #rawtag\n",
+    );
+    let links = extract_links(link_text);
+    let targets: Vec<(&str, LinkKind)> =
+        links.iter().map(|l| (l.target.as_str(), l.kind)).collect();
+    assert_eq!(
+        targets,
+        vec![
+            ("KeepOne", LinkKind::Wikilink),
+            ("KeepTwo", LinkKind::Wikilink),
+            ("KeepThree", LinkKind::Wikilink),
+            ("rawtag", LinkKind::Tag),
+        ]
+    );
+
+    // 2. Raw `#tag` capture is preserved as a bullet and parsed, while `# Heading` stays a heading.
+    let tag_rec = sub.capture(&CaptureRequest::raw("#rust is great")).unwrap();
+    assert_eq!(tag_rec.note_text, "- #rust is great");
+    let loaded_tag = sub.read(&ReadRequest::docid(&tag_rec.docid, 0)).unwrap();
+    assert_eq!(loaded_tag.body, "- #rust is great");
+
+    // 3. Tab indentation works in parse_entries, parse_blocks, and UnderBlock.
+    let tab_file = sub.paths().notebook_dir.join("2025-02-02.md");
+    fs::create_dir_all(&sub.paths().notebook_dir).unwrap();
+    fs::write(&tab_file, "# 2025-02-02\n- parent\n\t- tab child\n").unwrap();
+    let tab_entries = parse_entries(&fs::read_to_string(&tab_file).unwrap(), &tab_file);
+    assert_eq!(tab_entries.len(), 1);
+    assert_eq!(tab_entries[0].body, "- parent\n\t- tab child");
+    let tab_blocks = parse_blocks(&fs::read_to_string(&tab_file).unwrap(), &tab_file);
+    assert_eq!(tab_blocks.len(), 2);
+    assert_eq!(tab_blocks[1].depth, 1);
+
+    // 4. capture_with_pre_snapshot returns None on brand-new daily file and Some(prev) on subsequent append.
+    let future_date = chrono::NaiveDate::from_ymd_opt(2098, 5, 6).unwrap();
+    let (pre1, rec1) = sub
+        .capture_with_pre_snapshot(
+            &CaptureRequest::raw("first entry").with_target(CaptureTarget::Date(future_date)),
+        )
+        .unwrap();
+    assert_eq!(pre1, None);
+    let expected_after_1 = fs::read_to_string(&rec1.filepath).unwrap();
+
+    let (pre2, rec2) = sub
+        .capture_with_pre_snapshot(
+            &CaptureRequest::raw("second entry").with_target(CaptureTarget::Date(future_date)),
+        )
+        .unwrap();
+    assert_eq!(pre2.as_deref(), Some(expected_after_1.as_str()));
+    assert_ne!(rec1.docid, rec2.docid);
+
+    // 5. ReadTarget with context = u32::MAX does not overflow.
+    let max_ctx = sub
+        .read(&ReadRequest::docid(&rec1.docid, u32::MAX))
+        .unwrap();
+    assert!(max_ctx.body.contains("first entry"));
+    assert!(max_ctx.body.contains("second entry"));
+}

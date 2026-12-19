@@ -1264,3 +1264,62 @@ fn doc_graph_filtered_links_exports_hygiene_and_shortest_path() {
     assert_eq!(empty_kind.status.code(), Some(2));
     assert_eq!(parse_stdout_json(&empty_kind)["error"]["code"], "E_USAGE");
 }
+
+#[test]
+fn doc_cli_rejects_extra_args_flag_values_and_invalid_batch_types() {
+    let home = tempfile::tempdir().unwrap();
+
+    // Extra positional args on list, notebooks, trail show, trail append
+    for args in [
+        &["--json", "doc", "list", "extra"][..],
+        &["--json", "doc", "notebooks", "extra"][..],
+        &["--json", "doc", "trail", "show", "g/a", "extra"][..],
+        &["--json", "doc", "trail", "append", "g/a", "extra"][..],
+        &["--json", "doc", "list", "--prefix", "--json"][..],
+        &["--json", "doc", "graph", "--depth", "0"][..],
+        &["--json", "doc", "list", "--limit", "0"][..],
+    ] {
+        let out = run_blink(home.path(), args, None);
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        assert_eq!(
+            parse_stdout_json(&out)["error"]["code"],
+            "E_USAGE",
+            "args={args:?}"
+        );
+    }
+
+    // Non-string expect_rev on stdin JSON
+    let bad_rev = run_blink(
+        home.path(),
+        &["--json", "doc", "put", "a.md", "--stdin"],
+        Some(r#"{"content":"hi","expect_rev":123}"#),
+    );
+    assert_eq!(bad_rev.status.code(), Some(5));
+    assert_eq!(
+        parse_stdout_json(&bad_rev)["error"]["code"],
+        "E_INVALID_INPUT"
+    );
+
+    // Batch rejects empty notebook "", non-string expect_rev, and invalid where/direction/format types
+    let batch_payload = concat!(
+        "{\"id\":\"1\",\"op\":\"list\",\"notebook\":\"\",\"args\":{}}\n",
+        "{\"id\":\"2\",\"op\":\"put\",\"args\":{\"path\":\"a.md\",\"content\":\"hi\",\"expect_rev\":42}}\n",
+        "{\"id\":\"3\",\"op\":\"list\",\"args\":{\"where\":123}}\n",
+        "{\"id\":\"4\",\"op\":\"graph\",\"args\":{\"direction\":true}}\n",
+        "{\"id\":\"5\",\"op\":\"graph\",\"args\":{\"format\":99}}\n",
+    );
+    let batch_out = run_blink_bytes(home.path(), &["--batch"], batch_payload.as_bytes());
+    assert_eq!(batch_out.status.code(), Some(5));
+    let lines: Vec<Value> = String::from_utf8_lossy(&batch_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5);
+    for (idx, line) in lines.iter().enumerate() {
+        assert_eq!(line["ok"], false, "line {idx}: {line}");
+        assert_eq!(
+            line["error"]["code"], "E_INVALID_INPUT",
+            "line {idx}: {line}"
+        );
+    }
+}

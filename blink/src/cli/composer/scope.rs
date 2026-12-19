@@ -444,7 +444,7 @@ impl ComposerState {
             let extra =
                 usize::from(scope.kind() == ScopeKind::Notebooks && scope.dashboard_info.is_some())
                     * 2;
-            let frame_rows = 3 + extra + self.buffer.lines().count().max(1);
+            let frame_rows = 3 + extra + self.buffer.split('\n').count().max(1);
             scope.page_size = scope_page_size(rows)
                 .min(rows.saturating_sub(frame_rows))
                 .max(1);
@@ -565,8 +565,7 @@ impl ComposerState {
                 return Some(ComposerOutcome::ScopeToggleShowCompleted)
             }
             KeyEvent::CtrlX if task.is_some() => return task.map(toggle),
-            KeyEvent::Esc if !popup_open && !has_query => return Some(ComposerOutcome::ExitScope),
-            _ if popup_open => return None,
+            KeyEvent::Esc if !has_query => return Some(ComposerOutcome::ExitScope),
             KeyEvent::Up | KeyEvent::CtrlP => scope.navigate(-1, has_query),
             KeyEvent::Down | KeyEvent::CtrlN => scope.navigate(1, has_query),
             KeyEvent::PageUp => scope.navigate(-(scope.page_size as isize), has_query),
@@ -673,7 +672,9 @@ impl ComposerState {
     }
 
     fn submit_scope_capture(&mut self) -> ComposerOutcome {
-        let kind = self.scope.as_ref().expect("active scope").kind();
+        let Some(kind) = self.scope.as_ref().map(ScopePanelState::kind) else {
+            return ComposerOutcome::Continue;
+        };
         if kind == ScopeKind::Links && !has_url(&self.buffer) {
             self.notice = Some("paste a URL to save it".into());
             return ComposerOutcome::Continue;

@@ -4,7 +4,6 @@
   --bg-paper: light-dark(#fcfbf8, #161514);
   --bg-subtle: light-dark(#f4f2ec, #1e1d1b);
   --bg-hover: light-dark(#ece9e1, #272522);
-  --bg-capsule: light-dark(rgba(255, 254, 251, 0.88), rgba(30, 29, 27, 0.88));
   --bg-dialog: light-dark(#fcfbf8, #1b1a18);
 
   --ink-primary: light-dark(#1c1b19, #eae6de);
@@ -22,10 +21,6 @@
   --composer-task: light-dark(#2f7d57, #5ec492);
   --composer-edit: light-dark(#b8741e, #e2a856);
 
-  --shadow-capsule: light-dark(
-    0 12px 34px rgba(28, 27, 25, 0.08),
-    0 16px 40px rgba(0, 0, 0, 0.45)
-  );
   --shadow-dialog: light-dark(
     0 20px 56px rgba(28, 27, 25, 0.14),
     0 24px 64px rgba(0, 0, 0, 0.55)
@@ -72,6 +67,18 @@ body {
   background: var(--accent-soft);
 }
 
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.line-input:focus-visible,
+.editor-textarea:focus-visible,
+.capture-input:focus-visible,
+.search-dialog-input:focus-visible {
+  outline: none;
+}
+
 .sr-only {
   position: absolute;
   width: 1px;
@@ -116,7 +123,7 @@ body {
   }
 }
 
-/* Whisper-quiet perimeter chrome */
+/* Top perimeter bar */
 .perimeter-bar {
   position: fixed;
   top: 0;
@@ -456,7 +463,7 @@ body {
   gap: 44px;
 }
 
-/* Editorial Header */
+/* Page header */
 .editorial-header {
   position: relative;
   display: flex;
@@ -574,7 +581,7 @@ body {
   color: var(--ink-tertiary);
 }
 
-/* Things 3-style borderless task rows with hanging circular checkbox */
+/* Task rows */
 .task-list {
   display: flex;
   flex-direction: column;
@@ -780,7 +787,7 @@ body {
   user-select: none;
 }
 
-/* Bear-inspired Markdown prose */
+/* Markdown prose */
 .md-prose {
   display: flex;
   flex-direction: column;
@@ -1087,7 +1094,7 @@ body {
   flex-wrap: wrap;
 }
 
-/* Signature Blink Hairline Composer + Omnibar Popover */
+/* Composer and autocomplete popover */
 .bottom-fade {
   position: fixed;
   left: 0;

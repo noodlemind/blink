@@ -41,7 +41,7 @@ function createFakeRepo({
   return root;
 }
 
-test('parseCargoTomlDeps: extracts regular, target, and aliased dependency sections', () => {
+test('parseCargoTomlDeps: extracts regular, target, subtable, dotted, and aliased dependency sections', () => {
   const toml = `
 [package]
 name = "blink-core"
@@ -49,11 +49,35 @@ name = "blink-core"
 [dependencies]
 chrono = "0.4"
 renamed = { package = "yaml-rust2", version = "0.10" } # inline comment
+dotted.version = "1.0"
+dotted.package = "real-dotted"
+
+[dependencies.subdep]
+version = "0.2"
+
+[dependencies.subalias]
+package = "real-subalias"
+version = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = "0.29"
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
 `;
-  assert.deepStrictEqual(parseCargoTomlDeps(toml), ['chrono', 'yaml-rust2', 'libc']);
+  assert.deepStrictEqual(parseCargoTomlDeps(toml), [
+    'chrono',
+    'yaml-rust2',
+    'real-dotted',
+    'subdep',
+    'real-subalias',
+    'libc',
+    'nix',
+    'winres',
+  ]);
 });
 
 test('validateMetadataDependencies: accepts valid workspace graph and rejects violations', () => {

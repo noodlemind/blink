@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Install a Blink release binary from github.com/noodlemind/blink.
 # Override the destination with BLINK_INSTALL_DIR (default: ~/.local/bin).
-# Pin a release with BLINK_VERSION (default: latest), for example v0.8.0.
+# Pin a release with BLINK_VERSION (default: latest), for example v0.13.0.
 # Set BLINK_SKIP_CHECKSUM=1 only if you explicitly wish to bypass SHA-256 verification.
 set -eu
 
@@ -63,12 +63,14 @@ compute_sha256() {
 
 mkdir -p "$dest_dir"
 dest="$dest_dir/blink"
+tmp=""
+sums_tmp=""
+cleanup() {
+  rm -f "${tmp:-}" "${sums_tmp:-}"
+}
+trap cleanup EXIT INT TERM HUP
 tmp=$(mktemp "${dest}.XXXXXX")
 sums_tmp=$(mktemp "${dest}.sums.XXXXXX")
-cleanup() {
-  rm -f "$tmp" "$sums_tmp"
-}
-trap cleanup EXIT
 
 download "$tmp" "$url"
 
@@ -79,6 +81,7 @@ if [ "${BLINK_SKIP_CHECKSUM:-0}" != "1" ]; then
   fi
   expected=$(awk -v asset="$asset" '
     {
+      gsub(/\r/, "")
       name = $2
       sub(/^[*]/, "", name)
       sub(/^\.\//, "", name)
@@ -103,12 +106,14 @@ if [ "${BLINK_SKIP_CHECKSUM:-0}" != "1" ]; then
 fi
 
 rm -f "$sums_tmp"
-chmod +x "$tmp"
+chmod 0755 "$tmp"
 if command -v xattr >/dev/null 2>&1; then
   xattr -d com.apple.quarantine "$tmp" 2>/dev/null || true
 fi
 mv "$tmp" "$dest"
-trap - EXIT
+tmp=""
+sums_tmp=""
+trap - EXIT INT TERM HUP
 
 echo "installed $dest"
 case ":${PATH:-}:" in

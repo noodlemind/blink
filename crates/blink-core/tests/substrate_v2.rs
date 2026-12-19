@@ -576,3 +576,163 @@ fn cross_platform_hard_link_reserved_names_append_caps_and_plain_scalars() {
         );
     }
 }
+
+#[test]
+fn sidecar_trailing_nl_overflow_empty_putfile_md_case_and_nested_notes_contracts() {
+    use blink_core::markdown::{is_zettel_content, parse_entries};
+    use blink_core::{FindPort, FindQuery};
+
+    let (sub, _guard) = temp_substrate();
+    let nb = &sub.paths().notebook_dir;
+    fs::create_dir_all(nb).unwrap();
+
+    // 1. Empty PutFile records line_count = 0 (not 1) and line_start = 0, line_end = 0.
+    let empty_put = sub
+        .mutate(&Mutation::PutFile {
+            path: PathBuf::from("notes/empty.md"),
+            content: String::new(),
+            expect_rev: None,
+            create_only: true,
+        })
+        .unwrap();
+    assert_eq!((empty_put.line_start, empty_put.line_end), (0, 0));
+    let empty_sidecar = fs::read_to_string(sub.paths().sidecar_path(&empty_put.path)).unwrap();
+    assert_eq!(empty_sidecar.trim(), "0:0:1");
+
+    // 2. sha256: prefix accepted on PutFile and AmendFile expect_rev.
+    let put_pref = sub
+        .mutate(&Mutation::PutFile {
+            path: PathBuf::from("notes/sub/spec.MD"),
+            content: "---\nid: spec/nested\ntitle: Nested Spec\n---\n\nAlpha\n".into(),
+            expect_rev: None,
+            create_only: true,
+        })
+        .unwrap();
+    let rev_prefixed = format!("sha256:{}", put_pref.new_rev.unwrap());
+    let amended_pref = sub
+        .mutate(&Mutation::AmendFile {
+            path: PathBuf::from("notes/sub/spec.MD"),
+            expect_rev: rev_prefixed,
+            prop_ops: vec![PropOp::Set {
+                key: "status".into(),
+                value: YamlValue::String("ready".into()),
+            }],
+            replace_body: None,
+        })
+        .unwrap();
+    assert!(amended_pref.new_rev.is_some());
+
+    // 3. Uppercase .MD & nested notes/sub/ files are visible to list_files, FindPort, ReadPort, and uniqueness scan.
+    let listed = sub.list_files(None).unwrap();
+    assert!(listed.iter().any(|p| p.ends_with("notes/sub/spec.MD")));
+    let found_id = sub.read(&ReadRequest::stable_id("spec/nested")).unwrap();
+    assert_eq!(found_id.rel_path, "notes/sub/spec.MD");
+    let find_hits = sub.find(&FindQuery::text("Alpha", 10)).unwrap();
+    assert_eq!(find_hits.len(), 1);
+    let dup_err = sub
+        .mutate(&Mutation::PutFile {
+            path: PathBuf::from("other.md"),
+            content: "---\nid: spec/nested\n---\n\nhi\n".into(),
+            expect_rev: None,
+            create_only: true,
+        })
+        .unwrap_err();
+    assert!(matches!(dup_err, CoreError::Conflict(_)));
+
+    // 4. ReadTarget::DocId and StableId skip unrelated non-UTF-8 files.
+    fs::write(nb.join("corrupt.md"), [0xff, 0xfe, 0xfd]).unwrap();
+    assert!(sub.read(&ReadRequest::stable_id("spec/nested")).is_ok());
+    assert!(sub
+        .read(&ReadRequest::docid(amended_pref.new_docid.unwrap(), 0))
+        .is_ok());
+    fs::remove_file(nb.join("corrupt.md")).unwrap();
+
+    // 5. Legacy <len>:<lines> or :0 sidecar with missing trailing newline falls back safely and adds newline.
+    let today = Local::now().date_naive();
+    let daily = sub.paths().daily_file_for(today);
+    let body_no_nl = "# 2026-12-19\n- no trailing newline";
+    fs::write(&daily, body_no_nl).unwrap();
+    let sidecar = sub.paths().sidecar_path(&daily);
+    fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+    fs::write(&sidecar, format!("{}:2:0", body_no_nl.len())).unwrap();
+    let rec_after_0 = sub.capture(&CaptureRequest::raw("next line")).unwrap();
+    let daily_text = fs::read_to_string(&daily).unwrap();
+    assert!(daily_text.contains("- no trailing newline\n- next line\n"));
+    let parsed_daily = parse_entries(&daily_text, &daily);
+    assert_eq!(parsed_daily[1].docid, rec_after_0.docid);
+
+    // 6. Crafted u32::MAX sidecar fails cleanly with InvalidInput instead of overflowing.
+    let len_now = fs::metadata(&daily).unwrap().len();
+    fs::write(&sidecar, format!("{len_now}:{}:1", u32::MAX)).unwrap();
+    let overflow_err = sub.capture(&CaptureRequest::raw("overflow")).unwrap_err();
+    assert!(matches!(overflow_err, CoreError::InvalidInput(_)));
+    let _ = fs::remove_file(&sidecar);
+
+    // 7. is_zettel_content handles BOM, requires closing fence, and ReplaceEntry preserves non-notes Zettel prose.
+    assert!(is_zettel_content(
+        "\u{FEFF}---\nid: x\n---\n\nhi\n",
+        &nb.join("2026-01-01.md")
+    ));
+    assert!(!is_zettel_content(
+        "---\n- lone hr bullet\n",
+        &nb.join("2026-01-01.md")
+    ));
+    assert!(!is_zettel_content(
+        "   ---\nid: x\n---\n",
+        &nb.join("2026-01-01.md")
+    ));
+    assert!(is_zettel_content("plain", &nb.join("notes/sub/spec.MD")));
+
+    let non_notes_zettel = sub
+        .mutate(&Mutation::PutFile {
+            path: PathBuf::from("learnings/z.md"),
+            content: "---\nid: learn/1\ntitle: Z\n---\n\nOriginal prose.\n".into(),
+            expect_rev: None,
+            create_only: true,
+        })
+        .unwrap();
+    let replaced_z = sub
+        .mutate(&Mutation::ReplaceEntry {
+            docid: non_notes_zettel.new_docid.unwrap(),
+            expected_body: "Original prose.".into(),
+            new_body: "Updated prose.".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        sub.read(&ReadRequest::docid(replaced_z.new_docid.unwrap(), 0))
+            .unwrap()
+            .body,
+        "Updated prose."
+    );
+
+    // 8. ReplaceLine validates YAML and stable_id uniqueness and returns updated stable_id.
+    let bad_yaml_edit = sub
+        .mutate(&Mutation::ReplaceLine {
+            path: PathBuf::from("learnings/z.md"),
+            line: 2,
+            expected: "id: learn/1".into(),
+            replacement: "id: [unclosed".into(),
+        })
+        .unwrap_err();
+    assert!(matches!(bad_yaml_edit, CoreError::InvalidInput(_)));
+
+    let dup_id_edit = sub
+        .mutate(&Mutation::ReplaceLine {
+            path: PathBuf::from("learnings/z.md"),
+            line: 2,
+            expected: "id: learn/1".into(),
+            replacement: "id: spec/nested".into(),
+        })
+        .unwrap_err();
+    assert!(matches!(dup_id_edit, CoreError::Conflict(_)));
+
+    let valid_id_edit = sub
+        .mutate(&Mutation::ReplaceLine {
+            path: PathBuf::from("learnings/z.md"),
+            line: 2,
+            expected: "id: learn/1".into(),
+            replacement: "id: learn/2".into(),
+        })
+        .unwrap();
+    assert_eq!(valid_id_edit.stable_id.as_deref(), Some("learn/2"));
+}

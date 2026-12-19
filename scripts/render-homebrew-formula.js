@@ -7,6 +7,8 @@ const __filename = fileURLToPath(import.meta.url);
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const HOMEPAGE_RE = /^https:\/\/[^\s"'`\\#]+$/;
+const RELEASE_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 function assertValidSha256(value, label) {
   const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -39,6 +41,12 @@ export function renderHomebrewFormula({
   const cleanVersion = typeof version === 'string' ? version.trim().replace(/^v/, '') : '';
   if (!SEMVER_RE.test(cleanVersion)) {
     throw new Error(`invalid semver version: ${JSON.stringify(version)}`);
+  }
+  if (typeof releaseRepo !== 'string' || !RELEASE_REPO_RE.test(releaseRepo)) {
+    throw new Error(`invalid releaseRepo: ${JSON.stringify(releaseRepo)}`);
+  }
+  if (typeof homepage !== 'string' || !HOMEPAGE_RE.test(homepage)) {
+    throw new Error(`invalid homepage URL: ${JSON.stringify(homepage)}`);
   }
 
   const armSha = assertValidSha256(sha256MacosArm64, 'macos-arm64');

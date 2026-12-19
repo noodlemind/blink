@@ -1158,3 +1158,31 @@ fn today_command_expands_all_carryover_and_notebooks_dashboard_switches_cleanly(
         "expected Overdue task 02 deferred to today after /done 1 + /today: {todos_after:#?}"
     );
 }
+
+#[test]
+fn todo_done_without_arg_prints_usage_and_today_clears_stale_last_todos() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let eng = Blink::with_home(root.clone());
+    eng.capture_raw("- [ ] active today task").unwrap();
+    drop(eng);
+
+    let input = b"/todo done\n/todo\n/today\n/done 1\n/quit\n";
+    let mut out = Vec::new();
+    run_repl_with_io(Cursor::new(input), &mut out, || {
+        Blink::with_home(root.clone())
+    })
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("usage: /todo done <text|#ref>"),
+        "expected usage message for bare `/todo done`: {text}"
+    );
+    // `/today` with no carryover cleared `last_todos`, so `/done 1` must not complete the earlier `/todo` item.
+    let eng_after = Blink::with_home(root);
+    let open = eng_after
+        .list_open_checkboxes(blink::engine::CheckboxListOptions::default())
+        .unwrap();
+    assert_eq!(open.len(), 1);
+    assert!(open[0].text.contains("active today task"));
+}

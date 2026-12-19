@@ -39,7 +39,9 @@ pub struct CliOptions {
     pub no_index: bool,
     pub quiet: bool,
     pub verify: bool,
+    pub reset: bool,
     pub days: Option<u32>,
+    pub context: Option<u32>,
     pub home: Option<PathBuf>,
     pub notebook: Option<String>,
     pub expect_rev: Option<String>,
@@ -67,6 +69,7 @@ pub struct CliOptions {
     pub prop_remove: Vec<String>,
     pub prop_unset: Vec<String>,
     pub unknown_flags: Vec<String>,
+    pub invalid_flags: Vec<String>,
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -78,12 +81,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 pub fn run_with_exit_code() -> i32 {
     let args: Vec<String> = env::args().skip(1).collect();
-    let (_, opts) = parse_args(args.clone());
+    let (filtered, opts) = parse_args(args.clone());
+    let emit_json_err = opts.json
+        || opts.batch
+        || matches!(
+            resolve_route(&filtered, is_stdin_tty()),
+            RouteAction::Doc(ref sub) if sub.first().map(String::as_str) == Some("batch")
+        );
     match run_inner(args) {
         Ok(code) => code,
         Err(err) => {
             if !err.json_emitted() {
-                if opts.json || opts.batch {
+                if emit_json_err {
                     println!("{}", format_json_err(&err, None));
                 } else {
                     eprintln!("{}", err.message());
@@ -97,10 +106,18 @@ pub fn run_with_exit_code() -> i32 {
 fn run_inner(args: Vec<String>) -> Result<i32, CliError> {
     let (filtered, opts) = parse_args(args);
     let stdin_tty = is_stdin_tty();
-    let action = resolve_route(&filtered, stdin_tty);
+    let mut action = resolve_route(&filtered, stdin_tty);
     let nb_label = opts.notebook.as_deref().unwrap_or("active");
     let is_ext = matches!(action, RouteAction::Ext { .. });
     let is_doc = matches!(action, RouteAction::Doc(_));
+
+    if !is_ext && !opts.invalid_flags.is_empty() {
+        return Err(CliError::usage(
+            "blink",
+            nb_label,
+            format!("invalid value for flag: {}", opts.invalid_flags[0]),
+        ));
+    }
 
     if (opts.json || opts.batch || is_doc) && !is_ext && !opts.unknown_flags.is_empty() {
         return Err(CliError::usage(
@@ -108,6 +125,37 @@ fn run_inner(args: Vec<String>) -> Result<i32, CliError> {
             nb_label,
             format!("unknown flag: {}", opts.unknown_flags[0]),
         ));
+    }
+
+    if matches!(action, RouteAction::Help)
+        && filtered.len() == 1
+        && matches!(filtered[0].as_str(), "search" | "find")
+        && (!opts.where_filters.is_empty() || opts.prefix.is_some())
+    {
+        action = RouteAction::Recall(String::new());
+    }
+
+    if opts.reset && !is_ext {
+        match action {
+            RouteAction::Home(HomeAction::Show) => {
+                action = RouteAction::Home(HomeAction::Reset);
+            }
+            RouteAction::Home(HomeAction::Reset) => {}
+            RouteAction::Home(HomeAction::Set(_)) => {
+                return Err(CliError::usage(
+                    "home",
+                    nb_label,
+                    "cannot combine --reset with a path",
+                ));
+            }
+            _ => {
+                return Err(CliError::usage(
+                    "blink",
+                    nb_label,
+                    "--reset is only supported for `blink home`",
+                ));
+            }
+        }
     }
 
     let is_doc_batch = matches!(
@@ -174,8 +222,9 @@ fn run_inner(args: Vec<String>) -> Result<i32, CliError> {
                 )
                 .map_err(|e| CliError::from_boxed("prompt", nb_label, e.into()))?;
             }
-            run_prompt_lazy_with_home(home_override, move || {
-                Blink::with_home_and_notebook(resolved_home.clone(), nb_override.as_deref())
+            let nb_for_engine = nb_override.clone();
+            run_prompt_lazy_with_home(home_override, nb_override, move || {
+                Blink::with_home_and_notebook(resolved_home.clone(), nb_for_engine.as_deref())
                     .unwrap_or_else(|_| Blink::with_home(resolved_home.clone()))
             })
             .map_err(|e| CliError::from_boxed("prompt", nb_label, e))?;
@@ -366,6 +415,10 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
 
     let mut filtered = Vec::new();
     let mut iter = args.into_iter().peekable();
+    let record_invalid = |opts: &mut CliOptions, flag: String| {
+        opts.unknown_flags.push(flag.clone());
+        opts.invalid_flags.push(flag);
+    };
     while let Some(a) = iter.next() {
         if a == "--" {
             filtered.extend(iter);
@@ -373,7 +426,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
         }
         if let Some(raw_home) = a.strip_prefix("--home=") {
             if raw_home.trim().is_empty() {
-                opts.unknown_flags.push(a);
+                record_invalid(&mut opts, a);
             } else {
                 opts.home = Some(expand_tilde(raw_home));
             }
@@ -381,7 +434,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
         }
         if let Some(raw_nb) = a.strip_prefix("--notebook=") {
             if raw_nb.trim().is_empty() {
-                opts.unknown_flags.push(a);
+                record_invalid(&mut opts, a);
             } else {
                 opts.notebook = Some(raw_nb.to_string());
             }
@@ -389,7 +442,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
         }
         if let Some(raw_rev) = a.strip_prefix("--expect-rev=") {
             if raw_rev.trim().is_empty() {
-                opts.unknown_flags.push(a);
+                record_invalid(&mut opts, a);
             } else {
                 opts.expect_rev = Some(raw_rev.to_string());
             }
@@ -402,16 +455,16 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                         .push((k.trim().to_string(), v.trim().to_string()));
                 }
                 _ => {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             continue;
         }
         if let Some(raw_port) = a.strip_prefix("--port=") {
-            if let Some(p) = raw_port.parse::<u16>().ok().filter(|p| *p > 0) {
+            if let Ok(p) = raw_port.parse::<u16>() {
                 opts.port = Some(p);
             } else {
-                opts.unknown_flags.push(a);
+                record_invalid(&mut opts, a);
             }
             continue;
         }
@@ -419,23 +472,31 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             if let Ok(n) = raw_days.parse::<u32>() {
                 opts.days = Some(n);
             } else {
-                opts.unknown_flags.push(a);
+                record_invalid(&mut opts, a);
+            }
+            continue;
+        }
+        if let Some(raw_ctx) = a.strip_prefix("--context=") {
+            if let Ok(n) = raw_ctx.parse::<u32>() {
+                opts.context = Some(n);
+            } else {
+                record_invalid(&mut opts, a);
             }
             continue;
         }
         if let Some(raw_limit) = a.strip_prefix("--limit=") {
-            if let Ok(n) = raw_limit.parse::<u32>() {
+            if let Some(n) = raw_limit.parse::<u32>().ok().filter(|n| *n > 0) {
                 opts.limit = Some(n);
             } else {
-                opts.unknown_flags.push(a);
+                record_invalid(&mut opts, a);
             }
             continue;
         }
         if let Some(raw_depth) = a.strip_prefix("--depth=") {
-            if let Ok(n) = raw_depth.parse::<u32>() {
+            if let Some(n) = raw_depth.parse::<u32>().ok().filter(|n| *n > 0) {
                 opts.depth = Some(n);
             } else {
-                opts.unknown_flags.push(a);
+                record_invalid(&mut opts, a);
             }
             continue;
         }
@@ -443,14 +504,14 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             if let Some(d) = GraphDirection::parse(raw_dir) {
                 opts.direction = Some(d);
             } else {
-                opts.unknown_flags.push(a);
+                record_invalid(&mut opts, a);
             }
             continue;
         }
         if let Some(raw_kind) = a.strip_prefix("--kind=") {
             let trimmed = raw_kind.trim();
             if trimmed.is_empty() {
-                opts.unknown_flags.push(a);
+                record_invalid(&mut opts, a);
             } else {
                 opts.kinds.push(trimmed.to_string());
             }
@@ -460,7 +521,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             if let Some(f) = GraphFormat::parse(raw_fmt) {
                 opts.format = Some(f);
             } else {
-                opts.unknown_flags.push(a);
+                record_invalid(&mut opts, a);
             }
             continue;
         }
@@ -470,7 +531,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
         }
         if let Some(v) = a.strip_prefix("--to=") {
             if v.trim().is_empty() {
-                opts.unknown_flags.push(a);
+                record_invalid(&mut opts, a);
             } else {
                 opts.to = Some(PathBuf::from(v));
             }
@@ -513,15 +574,11 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             "--open" => opts.open = true,
             "--no-open" => opts.no_open = true,
             "--port" => {
-                if let Some(p) = iter
-                    .peek()
-                    .and_then(|v| v.parse::<u16>().ok())
-                    .filter(|p| *p > 0)
-                {
+                if let Some(p) = iter.peek().and_then(|v| v.parse::<u16>().ok()) {
                     opts.port = Some(p);
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--explain" => opts.explain = true,
@@ -530,6 +587,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             "--no-index" => opts.no_index = true,
             "-q" | "--quiet" => opts.quiet = true,
             "--verify" => opts.verify = true,
+            "--reset" => opts.reset = true,
             "--backlinks" => opts.backlinks = true,
             "--orphans" => opts.orphans = true,
             "--dangling" => opts.dangling = true,
@@ -538,22 +596,33 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
             "--stdin" => opts.stdin_json = true,
             "--no-update-old" => opts.no_update_old = true,
             "--days" => {
-                // Only consume the next token if it is a valid count, otherwise
-                // leave it in place so bare routing can still handle it while strict
-                // --json / doc modes see an invalid flag.
+                // Leave non-numeric tokens in place so callers/tests inspecting `filtered` see them,
+                // while `run_inner` still rejects the invalid flag value.
                 if let Some(n) = iter.peek().and_then(|v| v.parse::<u32>().ok()) {
                     opts.days = Some(n);
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
+                }
+            }
+            "--context" => {
+                if let Some(n) = iter.peek().and_then(|v| v.parse::<u32>().ok()) {
+                    opts.context = Some(n);
+                    iter.next();
+                } else {
+                    record_invalid(&mut opts, a);
                 }
             }
             "--limit" => {
-                if let Some(n) = iter.peek().and_then(|v| v.parse::<u32>().ok()) {
+                if let Some(n) = iter
+                    .peek()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|n| *n > 0)
+                {
                     opts.limit = Some(n);
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--direction" => {
@@ -565,7 +634,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                     opts.direction = Some(d);
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--kind" => {
@@ -577,7 +646,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                     opts.kinds.push(next_val.trim().to_string());
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--format" => {
@@ -589,15 +658,19 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                     opts.format = Some(f);
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--depth" => {
-                if let Some(n) = iter.peek().and_then(|v| v.parse::<u32>().ok()) {
+                if let Some(n) = iter
+                    .peek()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|n| *n > 0)
+                {
                     opts.depth = Some(n);
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--home" => {
@@ -608,7 +681,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                     opts.home = Some(expand_tilde(next_val));
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--notebook" => {
@@ -619,7 +692,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                     opts.notebook = Some(next_val.clone());
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--expect-rev" => {
@@ -630,7 +703,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                     opts.expect_rev = Some(next_val.clone());
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--where" => {
@@ -644,15 +717,15 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                         .push((next_val.0.trim().to_string(), next_val.1.trim().to_string()));
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--prefix" => {
-                if let Some(next_val) = iter.peek().filter(|v| v.as_str() != "--").cloned() {
+                if let Some(next_val) = iter.peek().filter(|v| !v.starts_with("--")).cloned() {
                     opts.prefix = Some(next_val);
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--to" => {
@@ -663,15 +736,15 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                     opts.to = Some(PathBuf::from(next_val));
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--op-id" => {
-                if let Some(next_val) = iter.peek().filter(|v| v.as_str() != "--").cloned() {
+                if let Some(next_val) = iter.peek().filter(|v| !v.starts_with("--")).cloned() {
                     opts.op_id = Some(next_val);
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--op" => {
@@ -679,23 +752,23 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                     opts.op = Some(next_val);
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--actor" => {
-                if let Some(next_val) = iter.peek().filter(|v| v.as_str() != "--").cloned() {
+                if let Some(next_val) = iter.peek().filter(|v| !v.starts_with("--")).cloned() {
                     opts.actor = Some(next_val);
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--reason" => {
-                if let Some(next_val) = iter.peek().filter(|v| v.as_str() != "--").cloned() {
+                if let Some(next_val) = iter.peek().filter(|v| !v.starts_with("--")).cloned() {
                     opts.reason = Some(next_val);
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--set" => {
@@ -703,7 +776,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                     opts.prop_set.push(next_val);
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--add" => {
@@ -711,7 +784,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                     opts.prop_add.push(next_val);
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--remove" => {
@@ -719,7 +792,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                     opts.prop_remove.push(next_val);
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             "--unset" => {
@@ -727,7 +800,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                     opts.prop_unset.push(next_val);
                     iter.next();
                 } else {
-                    opts.unknown_flags.push(a);
+                    record_invalid(&mut opts, a);
                 }
             }
             _ => {
@@ -738,6 +811,10 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
                     opts.unknown_flags.push(a.clone());
                 }
                 filtered.push(a);
+                if filtered.len() == 2 && filtered[0] == "ext" {
+                    filtered.extend(iter);
+                    break;
+                }
             }
         }
     }
@@ -759,7 +836,8 @@ fn dispatch(
         | RouteAction::Prompt
         | RouteAction::Web
         | RouteAction::Ext { .. }
-        | RouteAction::Doc(_) => unreachable!("handled before dispatch"),
+        | RouteAction::Doc(_)
+        | RouteAction::Doctor => unreachable!("handled before dispatch"),
         RouteAction::PipeBlock => {
             if let Some(note) = capture_from_stdin(engine)
                 .map_err(|err| format_store_write_error(&err, &engine.paths().root))?
@@ -831,14 +909,7 @@ fn dispatch(
                     no_index: opts.no_index,
                 },
             )?;
-            if results.is_empty() && !stdin_tty && !opts.json {
-                let note = engine
-                    .capture(&query)
-                    .map_err(|err| format_store_write_error(&err, &engine.paths().root))?;
-                print_capture(opts.quiet, opts.json, Some(&note));
-            } else {
-                print_matches(&results, opts.json, opts.verbose || opts.explain);
-            }
+            print_matches(&results, opts.json, opts.verbose || opts.explain);
             Ok(())
         }
         RouteAction::Block => {
@@ -870,7 +941,7 @@ fn dispatch(
             TodoAction::Done(target) => run_done(engine, &target, opts),
         },
         RouteAction::Get { docid, context } => {
-            let result = engine.get(&docid, context)?;
+            let result = engine.get(&docid, opts.context.unwrap_or(context))?;
             if opts.json {
                 println!(
                     "{}",
@@ -894,7 +965,7 @@ fn dispatch(
             Ok(())
         }
         RouteAction::Nodes { query } => {
-            let nodes = engine.list_nodes(&query, 50)?;
+            let nodes = engine.list_nodes(&query, opts.limit.unwrap_or(50))?;
             if opts.json {
                 let rows: Vec<serde_json::Value> = nodes
                     .iter()
@@ -999,15 +1070,6 @@ fn dispatch(
             }
             Ok(())
         }
-        RouteAction::Doctor => {
-            let report = if opts.verify {
-                engine.doctor_verify()?
-            } else {
-                engine.doctor()?
-            };
-            print_doctor(&report, opts.json);
-            Ok(())
-        }
         RouteAction::Reindex => {
             let total = engine.reindex()?;
             print_count_action("reindexed", total, opts.json);
@@ -1020,7 +1082,6 @@ fn dispatch(
                 if opts.json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 }
-                bench::run_quality(engine, opts.json)?;
                 Ok(())
             }
             #[cfg(not(feature = "bench"))]
@@ -1092,7 +1153,12 @@ mod tests {
         assert!(!opts2.no_open);
 
         let (_rest3, opts3) = parse_args(vec!["web".into(), "--port".into(), "0".into()]);
-        assert_eq!(opts3.port, None);
-        assert_eq!(opts3.unknown_flags, vec!["--port".to_string()]);
+        assert_eq!(opts3.port, Some(0));
+        assert!(opts3.unknown_flags.is_empty());
+        assert!(opts3.invalid_flags.is_empty());
+
+        let (_rest4, opts4) = parse_args(vec!["web".into(), "--port".into(), "abc".into()]);
+        assert_eq!(opts4.port, None);
+        assert_eq!(opts4.invalid_flags, vec!["--port".to_string()]);
     }
 }
