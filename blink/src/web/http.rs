@@ -4,13 +4,15 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const WORKER_COUNT: usize = 8;
+const CONNECTION_QUEUE_CAPACITY: usize = 64;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
@@ -164,6 +166,7 @@ pub fn reason_phrase(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
@@ -186,7 +189,6 @@ impl ServerHandle {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Poke listener so accept unblocks promptly if blocking.
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
@@ -211,7 +213,7 @@ where
     #[cfg(unix)]
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel::<TcpStream>();
+    let (tx, rx) = mpsc::sync_channel::<TcpStream>(CONNECTION_QUEUE_CAPACITY);
     let rx = Arc::new(Mutex::new(rx));
 
     let mut workers = Vec::with_capacity(WORKER_COUNT);
@@ -228,7 +230,11 @@ where
                     guard.recv()
                 };
                 match next_stream {
-                    Ok(stream) => handle_connection(stream, handler_cloned.as_ref()),
+                    Ok(stream) => {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            handle_connection(stream, handler_cloned.as_ref());
+                        }));
+                    }
                     Err(_) => break,
                 }
             })?;
@@ -248,8 +254,12 @@ where
                         if stop_accept.load(Ordering::SeqCst) {
                             break;
                         }
-                        if tx.send(stream).is_err() {
-                            break;
+                        match tx.try_send(stream) {
+                            Ok(()) => {}
+                            Err(mpsc::TrySendError::Full(rejected)) => {
+                                drop(rejected);
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => break,
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
@@ -308,7 +318,17 @@ where
     F: Fn(&HttpRequest) -> HttpResponse,
 {
     let (suppress_body, resp) = match read_request(reader) {
-        Ok(Some(req)) => (req.method == "HEAD", handler(&req)),
+        Ok(Some(req)) => {
+            let suppress = req.method == "HEAD";
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&req)));
+            let resp = match result {
+                Ok(resp) => resp,
+                Err(_) => {
+                    HttpResponse::error_json(500, "E_INTERNAL", "internal server error", None)
+                }
+            };
+            (suppress, resp)
+        }
         Ok(None) => return,
         Err(ParseError::TooLargeHeaders) => (
             false,
@@ -323,6 +343,10 @@ where
             false,
             HttpResponse::error_json(413, "E_BODY_TOO_LARGE", "request body exceeds 2 MiB", None),
         ),
+        Err(ParseError::Timeout) => (
+            false,
+            HttpResponse::error_json(408, "E_TIMEOUT", "request timed out", None),
+        ),
         Err(ParseError::BadRequest(msg)) => (
             false,
             HttpResponse::error_json(400, "E_BAD_REQUEST", &msg, None),
@@ -336,13 +360,15 @@ where
 enum ParseError {
     TooLargeHeaders,
     TooLargeBody,
+    Timeout,
     BadRequest(String),
     Io,
 }
 
-const SINGLE_VALUE_HEADERS: [&str; 7] = [
+const SINGLE_VALUE_HEADERS: [&str; 8] = [
     "host",
     "content-length",
+    "transfer-encoding",
     "origin",
     "sec-fetch-site",
     "sec-fetch-mode",
@@ -350,14 +376,49 @@ const SINGLE_VALUE_HEADERS: [&str; 7] = [
     "authorization",
 ];
 
-fn read_bounded_line<R: BufRead>(
+fn is_http_token_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+            | b'0'..=b'9'
+            | b'A'..=b'Z'
+            | b'a'..=b'z'
+    )
+}
+
+fn map_read_io_err(err: &io::Error) -> ParseError {
+    match err.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ParseError::Timeout,
+        io::ErrorKind::InvalidData => {
+            ParseError::BadRequest("invalid UTF-8 in HTTP request".into())
+        }
+        _ => ParseError::Io,
+    }
+}
+
+fn read_bounded_line_bytes<R: BufRead>(
     reader: &mut R,
-    buf: &mut String,
+    buf: &mut Vec<u8>,
     limit: usize,
 ) -> Result<usize, ParseError> {
     buf.clear();
     let mut limited = reader.take((limit.saturating_add(1)) as u64);
-    let n = limited.read_line(buf).map_err(|_| ParseError::Io)?;
+    let n = limited
+        .read_until(b'\n', buf)
+        .map_err(|err| map_read_io_err(&err))?;
     if n > limit {
         return Err(ParseError::TooLargeHeaders);
     }
@@ -365,12 +426,18 @@ fn read_bounded_line<R: BufRead>(
 }
 
 fn read_request<R: Read>(input: R) -> Result<Option<HttpRequest>, ParseError> {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
     let mut reader = BufReader::new(input);
-    let mut request_line = String::new();
-    let n = read_bounded_line(&mut reader, &mut request_line, MAX_HEADER_BYTES)?;
+    let mut raw_line = Vec::with_capacity(256);
+    let n = read_bounded_line_bytes(&mut reader, &mut raw_line, MAX_HEADER_BYTES)?;
     if n == 0 {
         return Ok(None);
     }
+    if Instant::now() > deadline {
+        return Err(ParseError::Timeout);
+    }
+    let request_line = std::str::from_utf8(&raw_line)
+        .map_err(|_| ParseError::BadRequest("invalid UTF-8 in request line".into()))?;
     let trimmed_line = request_line.trim_end_matches(['\r', '\n']);
     if trimmed_line.is_empty() {
         return Ok(None);
@@ -386,26 +453,29 @@ fn read_request<R: Read>(input: R) -> Result<Option<HttpRequest>, ParseError> {
     let version = parts
         .next()
         .ok_or_else(|| ParseError::BadRequest("missing HTTP version".into()))?;
-    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+    if parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         return Err(ParseError::BadRequest(
             "unsupported HTTP request line".into(),
         ));
     }
 
-    let (raw_path, raw_query) = match target.split_once('?') {
+    let (raw_path, raw_query_slice) = match target.split_once('?') {
         Some((p, q)) => (p, q),
         None => (target, ""),
     };
     let path = percent_decode(raw_path, false)
         .ok_or_else(|| ParseError::BadRequest("invalid URL path encoding".into()))?;
-    let query = parse_query(raw_query);
+    let query = parse_query(raw_query_slice)?;
+    let raw_query = raw_query_slice.to_string();
 
     let mut total_header_bytes = n;
     let mut headers: HashMap<String, String> = HashMap::new();
-    let mut line = String::new();
     loop {
+        if Instant::now() > deadline {
+            return Err(ParseError::Timeout);
+        }
         let remaining = MAX_HEADER_BYTES.saturating_sub(total_header_bytes);
-        let read_bytes = read_bounded_line(&mut reader, &mut line, remaining)?;
+        let read_bytes = read_bounded_line_bytes(&mut reader, &mut raw_line, remaining)?;
         if read_bytes == 0 {
             return Err(ParseError::BadRequest("unexpected EOF in headers".into()));
         }
@@ -413,6 +483,8 @@ fn read_request<R: Read>(input: R) -> Result<Option<HttpRequest>, ParseError> {
         if total_header_bytes > MAX_HEADER_BYTES {
             return Err(ParseError::TooLargeHeaders);
         }
+        let line = std::str::from_utf8(&raw_line)
+            .map_err(|_| ParseError::BadRequest("invalid UTF-8 in HTTP headers".into()))?;
         let clean = line.trim_end_matches(['\r', '\n']);
         if clean.is_empty() {
             break;
@@ -420,10 +492,10 @@ fn read_request<R: Read>(input: R) -> Result<Option<HttpRequest>, ParseError> {
         let (name, value) = clean
             .split_once(':')
             .ok_or_else(|| ParseError::BadRequest("malformed header".into()))?;
-        let key = name.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            return Err(ParseError::BadRequest("empty header name".into()));
+        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+            return Err(ParseError::BadRequest("invalid header name".into()));
         }
+        let key = name.to_ascii_lowercase();
         let val = value.trim().to_string();
         if key == "cookie" {
             headers
@@ -440,21 +512,21 @@ fn read_request<R: Read>(input: R) -> Result<Option<HttpRequest>, ParseError> {
         }
     }
 
-    if headers
-        .get("transfer-encoding")
-        .is_some_and(|te| !te.is_empty())
-    {
+    if headers.contains_key("transfer-encoding") {
         return Err(ParseError::BadRequest(
-            "chunked transfer-encoding is not supported".into(),
+            "transfer-encoding is not supported".into(),
         ));
     }
 
     let content_length = match headers.get("content-length") {
         Some(raw_len) => {
-            let parsed = raw_len
-                .trim()
+            let trimmed = raw_len.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ParseError::BadRequest("invalid Content-Length".into()));
+            }
+            let parsed = trimmed
                 .parse::<usize>()
-                .map_err(|_| ParseError::BadRequest("invalid Content-Length".into()))?;
+                .map_err(|_| ParseError::TooLargeBody)?;
             if parsed > MAX_BODY_BYTES {
                 return Err(ParseError::TooLargeBody);
             }
@@ -463,17 +535,37 @@ fn read_request<R: Read>(input: R) -> Result<Option<HttpRequest>, ParseError> {
         None => 0,
     };
 
-    let mut body = vec![0u8; content_length];
+    let mut body = Vec::with_capacity(content_length.min(16 * 1024));
     if content_length > 0 {
-        reader
-            .read_exact(&mut body)
-            .map_err(|_| ParseError::BadRequest("incomplete request body".into()))?;
+        let mut remaining = content_length;
+        let mut chunk = [0u8; 8192];
+        while remaining > 0 {
+            if Instant::now() > deadline {
+                return Err(ParseError::Timeout);
+            }
+            let to_read = remaining.min(chunk.len());
+            let read_n = reader.read(&mut chunk[..to_read]).map_err(|err| {
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) {
+                    ParseError::Timeout
+                } else {
+                    ParseError::BadRequest("incomplete request body".into())
+                }
+            })?;
+            if read_n == 0 {
+                return Err(ParseError::BadRequest("incomplete request body".into()));
+            }
+            body.extend_from_slice(&chunk[..read_n]);
+            remaining -= read_n;
+        }
     }
 
     Ok(Some(HttpRequest {
         method,
         path,
-        raw_query: raw_query.to_string(),
+        raw_query,
         query,
         headers,
         body,
@@ -485,12 +577,12 @@ fn write_response<W: Write>(
     resp: &HttpResponse,
     suppress_body: bool,
 ) -> io::Result<()> {
-    let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        resp.status,
-        resp.reason,
-        resp.body.len()
-    );
+    let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
+    if resp.status != 204 {
+        use std::fmt::Write as _;
+        let _ = write!(head, "Content-Length: {}\r\n", resp.body.len());
+    }
+    head.push_str("Connection: close\r\n");
     for (name, value) in &resp.headers {
         let safe_name = name.replace(['\r', '\n'], "");
         let safe_val = value.replace(['\r', '\n'], "");
@@ -501,15 +593,15 @@ fn write_response<W: Write>(
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
-    if !suppress_body && !resp.body.is_empty() {
+    if !suppress_body && resp.status != 204 && !resp.body.is_empty() {
         stream.write_all(&resp.body)?;
     }
     stream.flush()
 }
 
-fn parse_query(raw: &str) -> Vec<(String, String)> {
+fn parse_query(raw: &str) -> Result<Vec<(String, String)>, ParseError> {
     if raw.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut out = Vec::new();
     for pair in raw.split('&') {
@@ -517,14 +609,16 @@ fn parse_query(raw: &str) -> Vec<(String, String)> {
             continue;
         }
         let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
-        if let (Some(k), Some(v)) = (percent_decode(k_raw, true), percent_decode(v_raw, true)) {
-            out.push((k, v));
-        }
+        let k = percent_decode(k_raw, true)
+            .ok_or_else(|| ParseError::BadRequest("invalid URL query encoding".into()))?;
+        let v = percent_decode(v_raw, true)
+            .ok_or_else(|| ParseError::BadRequest("invalid URL query encoding".into()))?;
+        out.push((k, v));
     }
-    out
+    Ok(out)
 }
 
-fn percent_decode(input: &str, plus_as_space: bool) -> Option<String> {
+pub(super) fn percent_decode(input: &str, plus_as_space: bool) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

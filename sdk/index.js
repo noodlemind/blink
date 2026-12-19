@@ -108,6 +108,39 @@ function tryParseJson(raw) {
   }
 }
 
+function buildCliError(res, commandName, fallbackMessage) {
+  const parsed = tryParseJson(res.stdout);
+  if (
+    parsed.ok &&
+    typeof parsed.value === 'object' &&
+    parsed.value !== null &&
+    parsed.value.ok === false
+  ) {
+    const env = parsed.value;
+    return new BlinkError(
+      env.error?.message || `blink ${env.command || commandName} failed`,
+      {
+        code: env.error?.code || 'E_IO',
+        command: env.command || commandName,
+        notebook: env.notebook ?? null,
+        exitCode: res.exitCode,
+        stderr: res.stderr,
+        envelope: env,
+        data: env.data ?? null,
+      },
+    );
+  }
+  return new BlinkError(
+    res.stderr.trim() || res.stdout.trim() || fallbackMessage,
+    {
+      code: 'E_IO',
+      command: commandName,
+      exitCode: res.exitCode,
+      stderr: res.stderr,
+    },
+  );
+}
+
 function execBlink(binary, args, { env, input, timeoutMs }) {
   return new Promise((resolve) => {
     const child = execFile(
@@ -139,6 +172,7 @@ function execBlink(binary, args, { env, input, timeoutMs }) {
     );
 
     if (child.stdin) {
+      child.stdin.on('error', () => {});
       if (input !== undefined && input !== null) {
         child.stdin.end(String(input), 'utf8');
       } else {
@@ -311,19 +345,14 @@ export class BlinkClient {
       });
     }
     const usePipe = text.includes('\n');
-    const args = usePipe ? ['--json', 'block'] : ['--json', '++', text];
+    const args = usePipe ? ['--json', 'block'] : ['--json', '--', '++', text];
     const res = await this.#runRaw(args, {
       ...options,
       input: usePipe ? text : undefined,
       commandName: 'capture',
     });
     if (res.exitCode !== 0) {
-      throw new BlinkError(res.stderr.trim() || `blink capture exited ${res.exitCode}`, {
-        code: 'E_IO',
-        command: 'capture',
-        exitCode: res.exitCode,
-        stderr: res.stderr,
-      });
+      throw buildCliError(res, 'capture', `blink capture exited ${res.exitCode}`);
     }
     const parsed = tryParseJson(res.stdout);
     if (!parsed.ok) {
@@ -344,27 +373,35 @@ export class BlinkClient {
         command: 'search',
       });
     }
-    const args = ['--json', 'search', query];
+    const hasStructuredFilter =
+      options.where !== undefined || options.prefix !== undefined;
+    const args = ['--json'];
     if (options.limit !== undefined) {
       args.push('--limit', String(options.limit));
     }
-    if (options.explain) {
-      args.push('--explain');
+    for (const kv of normalizeWhereFilters(options.where)) {
+      args.push('--where', kv);
     }
-    if (options.noIndex) {
-      args.push('--no-index');
+    if (typeof options.prefix === 'string' && options.prefix.length > 0) {
+      args.push('--prefix', options.prefix);
+    }
+    if (hasStructuredFilter) {
+      args.push('--', 'doc', 'search', query);
+    } else {
+      if (options.explain) {
+        args.push('--explain');
+      }
+      if (options.noIndex) {
+        args.push('--no-index');
+      }
+      args.push('--', 'search', query);
     }
     const res = await this.#runRaw(args, { ...options, commandName: 'search' });
     if (res.exitCode !== 0) {
-      throw new BlinkError(res.stderr.trim() || `blink search exited ${res.exitCode}`, {
-        code: 'E_IO',
-        command: 'search',
-        exitCode: res.exitCode,
-        stderr: res.stderr,
-      });
+      throw buildCliError(res, 'search', `blink search exited ${res.exitCode}`);
     }
     const parsed = tryParseJson(res.stdout);
-    if (!parsed.ok || !Array.isArray(parsed.value)) {
+    if (!parsed.ok) {
       throw new BlinkError('invalid JSON from blink search', {
         code: 'E_PARSE',
         command: 'search',
@@ -372,7 +409,23 @@ export class BlinkClient {
         stderr: res.stderr,
       });
     }
-    return parsed.value;
+    if (Array.isArray(parsed.value)) {
+      return parsed.value;
+    }
+    if (
+      parsed.value &&
+      typeof parsed.value === 'object' &&
+      parsed.value.ok === true &&
+      Array.isArray(parsed.value.data?.results)
+    ) {
+      return parsed.value.data.results;
+    }
+    throw new BlinkError('invalid JSON from blink search', {
+      code: 'E_PARSE',
+      command: 'search',
+      exitCode: res.exitCode,
+      stderr: res.stderr,
+    });
   }
 
   async doctor(options = {}) {
@@ -389,6 +442,9 @@ export class BlinkClient {
         exitCode: res.exitCode,
         stderr: res.stderr,
       });
+    }
+    if (parsed.value.ok === false) {
+      throw buildCliError(res, 'doctor', `blink doctor exited ${res.exitCode}`);
     }
     if (res.exitCode !== 0 && options.throwOnVerifyFailure) {
       throw new BlinkError('blink doctor --verify reported verification failure', {
@@ -457,12 +513,18 @@ export class BlinkClient {
   }
 
   async #docPut(relPath, content, options = {}) {
+    if (typeof content !== 'string') {
+      throw new BlinkError('doc.put requires string content', {
+        code: 'E_USAGE',
+        command: 'doc.put',
+      });
+    }
     const payload = {
-      content: String(content),
+      content,
       ...(options.expectRev !== undefined ? { expect_rev: options.expectRev } : {}),
       ...(options.createOnly !== undefined ? { create_only: Boolean(options.createOnly) } : {}),
     };
-    return this.#runDocEnvelope(['--stdin', 'doc', 'put', relPath], {
+    return this.#runDocEnvelope(['--stdin', '--', 'doc', 'put', relPath], {
       ...options,
       input: JSON.stringify(payload),
       commandName: 'doc.put',
@@ -470,21 +532,28 @@ export class BlinkClient {
   }
 
   async #docGet(target, options = {}) {
-    const args = ['doc', 'get', target];
+    const args = [];
     if (options.backlinks) {
       args.push('--backlinks');
     }
+    args.push('--', 'doc', 'get', target);
     return this.#runDocEnvelope(args, { ...options, commandName: 'doc.get' });
   }
 
   async #docAmend(target, options = {}) {
+    if (options.replaceBody !== undefined && typeof options.replaceBody !== 'string') {
+      throw new BlinkError('doc.amend replaceBody must be a string', {
+        code: 'E_USAGE',
+        command: 'doc.amend',
+      });
+    }
     const propOps = normalizePropOps(options);
     const payload = {
       ...(options.expectRev !== undefined ? { expect_rev: options.expectRev } : {}),
       ...(propOps.length > 0 ? { prop_ops: propOps } : {}),
       ...(options.replaceBody !== undefined ? { replace_body: options.replaceBody } : {}),
     };
-    return this.#runDocEnvelope(['--stdin', 'doc', 'amend', target], {
+    return this.#runDocEnvelope(['--stdin', '--', 'doc', 'amend', target], {
       ...options,
       input: JSON.stringify(payload),
       commandName: 'doc.amend',
@@ -492,16 +561,22 @@ export class BlinkClient {
   }
 
   async #docSupersede(oldTarget, newContent, options = {}) {
+    if (typeof newContent !== 'string') {
+      throw new BlinkError('doc.supersede requires string newContent', {
+        code: 'E_USAGE',
+        command: 'doc.supersede',
+      });
+    }
     const payload = {
       ...(options.expectRev !== undefined ? { expect_rev: options.expectRev } : {}),
       ...(options.to !== undefined ? { new_path: options.to } : {}),
-      new_content: String(newContent),
+      new_content: newContent,
       ...(options.updateOld !== undefined ? { update_old: Boolean(options.updateOld) } : {}),
       ...(options.opId !== undefined ? { op_id: options.opId } : {}),
       ...(options.actor !== undefined ? { actor: options.actor } : {}),
       ...(options.reason !== undefined ? { reason: options.reason } : {}),
     };
-    return this.#runDocEnvelope(['--stdin', 'doc', 'supersede', oldTarget], {
+    return this.#runDocEnvelope(['--stdin', '--', 'doc', 'supersede', oldTarget], {
       ...options,
       input: JSON.stringify(payload),
       commandName: 'doc.supersede',
@@ -509,7 +584,7 @@ export class BlinkClient {
   }
 
   async #docRetire(target, options = {}) {
-    const args = ['doc', 'retire', target];
+    const args = [];
     if (options.expectRev !== undefined) {
       args.push('--expect-rev', String(options.expectRev));
     }
@@ -519,11 +594,12 @@ export class BlinkClient {
     if (options.actor) {
       args.push('--actor', String(options.actor));
     }
+    args.push('--', 'doc', 'retire', target);
     return this.#runDocEnvelope(args, { ...options, commandName: 'doc.retire' });
   }
 
   async #docList(options = {}) {
-    const args = ['doc', 'list'];
+    const args = [];
     for (const kv of normalizeWhereFilters(options.where)) {
       args.push('--where', kv);
     }
@@ -533,14 +609,12 @@ export class BlinkClient {
     if (options.limit !== undefined) {
       args.push('--limit', String(options.limit));
     }
+    args.push('--', 'doc', 'list');
     return this.#runDocEnvelope(args, { ...options, commandName: 'doc.list' });
   }
 
   async #docSearch(query, options = {}) {
-    const args = ['doc', 'search'];
-    if (query) {
-      args.push(query);
-    }
+    const args = [];
     for (const kv of normalizeWhereFilters(options.where)) {
       args.push('--where', kv);
     }
@@ -549,21 +623,23 @@ export class BlinkClient {
     }
     if (options.limit !== undefined) {
       args.push('--limit', String(options.limit));
+    }
+    args.push('--', 'doc', 'search');
+    if (query) {
+      args.push(query);
     }
     return this.#runDocEnvelope(args, { ...options, commandName: 'doc.search' });
   }
 
   async #docLinks(target, options = {}) {
-    const args = ['doc', 'links', target];
+    const args = [];
     pushGraphFilterArgs(args, options);
+    args.push('--', 'doc', 'links', target);
     return this.#runDocEnvelope(args, { ...options, commandName: 'doc.links' });
   }
 
   async #docGraph(options = {}) {
-    const args = ['doc', 'graph'];
-    if (options.target) {
-      args.push(options.target);
-    }
+    const args = [];
     pushGraphFilterArgs(args, options);
     for (const kv of normalizeWhereFilters(options.where)) {
       args.push('--where', kv);
@@ -586,12 +662,24 @@ export class BlinkClient {
     if (options.limit !== undefined) {
       args.push('--limit', String(options.limit));
     }
+    args.push('--', 'doc', 'graph');
+    if (options.target) {
+      args.push(options.target);
+    }
+    if (options.format === 'text') {
+      const res = await this.#runRaw(args, { ...options, commandName: 'doc.graph' });
+      if (res.exitCode !== 0) {
+        throw buildCliError(res, 'doc.graph', `blink doc.graph exited ${res.exitCode}`);
+      }
+      return res.stdout;
+    }
     return this.#runDocEnvelope(args, { ...options, commandName: 'doc.graph' });
   }
 
   async #docPath(from, to, options = {}) {
-    const args = ['doc', 'path', from, to];
+    const args = [];
     pushGraphFilterArgs(args, options);
+    args.push('--', 'doc', 'path', from, to);
     return this.#runDocEnvelope(args, { ...options, commandName: 'doc.path' });
   }
 
@@ -604,7 +692,7 @@ export class BlinkClient {
       ...(options.opId !== undefined ? { op_id: options.opId } : {}),
       ...(options.note !== undefined ? { note: options.note } : {}),
     };
-    return this.#runDocEnvelope(['--stdin', 'doc', 'trail', 'append', target], {
+    return this.#runDocEnvelope(['--stdin', '--', 'doc', 'trail', 'append', target], {
       ...options,
       input: JSON.stringify(payload),
       commandName: 'doc.trail.append',
@@ -612,7 +700,7 @@ export class BlinkClient {
   }
 
   async #docTrailShow(target, options = {}) {
-    const args = ['doc', 'trail', 'show'];
+    const args = ['--', 'doc', 'trail', 'show'];
     if (target) {
       args.push(target);
     }
@@ -620,7 +708,7 @@ export class BlinkClient {
   }
 
   async #docNotebooks(options = {}) {
-    return this.#runDocEnvelope(['doc', 'notebooks'], {
+    return this.#runDocEnvelope(['--', 'doc', 'notebooks'], {
       ...options,
       commandName: 'doc.notebooks',
     });

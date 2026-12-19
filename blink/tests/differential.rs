@@ -489,4 +489,49 @@ fn diff_graph_retrieval_and_recall_match_canonical_invariants_across_features() 
     let report = engine.doctor_verify().unwrap();
     let ver = report.verification.unwrap();
     assert!(ver.ok, "unexpected verify issues: {:?}", ver.issues);
+
+    // 8. Empty --where key parity, list_notebooks excludes ordinary subdirs, and Blink::get metadata parity.
+    let all_docs = engine.query_docs(None, &[], None, 100).unwrap();
+    let empty_where = engine
+        .query_docs(None, &[("".into(), "ignored".into())], None, 100)
+        .unwrap();
+    assert_eq!(empty_where.len(), all_docs.len());
+
+    let notebooks = engine.list_notebooks().unwrap();
+    assert_eq!(notebooks.len(), 1);
+    assert_eq!(notebooks[0].name, "active");
+
+    let sample_hit = &engine
+        .recall("architecture", RecallOptions::default())
+        .unwrap()[0];
+    let got = engine
+        .get(&sample_hit.docid.to_ascii_uppercase(), 0)
+        .unwrap();
+    assert!(got.rel_path.is_some());
+    assert!(got.rev.is_some());
+
+    // 9. Uncreated virtual node unlinked references + #tag lines + 2-letter uppercase acronyms.
+    engine.capture("#tooling discusses AI workflows").unwrap();
+    let ai_view = engine.open_node("AI").unwrap();
+    assert!(!ai_view.unlinked.is_empty());
+
+    // 10. WAL supersede clean abort when new_path already exists keeps doctor_verify green.
+    let alpha_doc = engine.get_doc("plans/alpha.md", false).unwrap();
+    let conflict = engine.supersede_doc(SupersedeRequest {
+        old_target: "plans/alpha.md".into(),
+        expect_rev: alpha_doc.rev,
+        new_path: "specs/beta.md".into(),
+        new_content: "---\nid: conflict/1\ntitle: Conflict\n---\n\nBody.\n".into(),
+        update_old: true,
+        op_id: Some("diff-conflict-abort".into()),
+        reason: None,
+        actor: None,
+    });
+    assert!(conflict.is_err());
+    let after_abort_ver = engine.doctor_verify().unwrap().verification.unwrap();
+    assert!(
+        after_abort_ver.ok,
+        "doctor_verify failed after clean supersede abort: {:?}",
+        after_abort_ver.issues
+    );
 }

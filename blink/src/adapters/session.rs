@@ -1,9 +1,12 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use blink_core::{CapturePort, CaptureRequest, CaptureTarget};
 use chrono::Local;
+
+static RECOVERY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use crate::adapters::checkbox::{
     append_token_before_ref, convert_trailing_todo, create_checkbox_ref, ensure_checkbox_ref,
@@ -35,9 +38,12 @@ pub struct SessionContext {
 impl SessionContext {
     pub fn new(paths: &AppPaths, title: String) -> io::Result<Self> {
         paths.ensure_dirs()?;
-        let recovery_path = paths
-            .recovery_dir()
-            .join(format!("{}.buf", Local::now().timestamp_millis()));
+        let seq = RECOVERY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let recovery_path = paths.recovery_dir().join(format!(
+            "{}-{}-{seq}.buf",
+            Local::now().timestamp_millis(),
+            std::process::id()
+        ));
         let ctx = Self {
             title,
             start: Local::now(),
@@ -71,10 +77,11 @@ impl SessionContext {
     }
 
     pub fn clear_recovery(&self) -> io::Result<()> {
-        if self.recovery_path.exists() {
-            fs::remove_file(&self.recovery_path)?;
+        match fs::remove_file(&self.recovery_path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
         }
-        Ok(())
     }
 
     fn push_undo_snapshot(&mut self) {
@@ -293,9 +300,9 @@ pub fn apply_session_line(ctx: &mut SessionContext, line: &str) -> SessionAction
     if trimmed.is_empty() {
         return SessionAction::Continue;
     }
-    if line.starts_with("//") {
+    if trimmed.starts_with("//") {
         ctx.push_undo_snapshot();
-        let expanded = dates::expand_natural_date_links(&line[1..], today);
+        let expanded = dates::expand_natural_date_links(&trimmed[1..], today);
         ctx.buffer.push(indent_block(&expanded, ctx.indent_level));
         return SessionAction::Continue;
     }
@@ -335,9 +342,24 @@ pub fn apply_session_line(ctx: &mut SessionContext, line: &str) -> SessionAction
         "/todo" => {
             let trimmed_rest = rest.trim();
             if !trimmed_rest.is_empty() {
+                let raw_cb = if let Some(norm) = normalize_checkbox_capture(trimmed_rest) {
+                    norm
+                } else {
+                    let stripped = trimmed_rest
+                        .strip_prefix("- ")
+                        .or_else(|| trimmed_rest.strip_prefix("* "))
+                        .or_else(|| trimmed_rest.strip_prefix("+ "))
+                        .unwrap_or(trimmed_rest)
+                        .trim();
+                    if matches!(stripped, "[]" | "[ ]" | "[x]" | "[X]") {
+                        return SessionAction::Message(
+                            "usage: /todo <task> (or add a line first)".into(),
+                        );
+                    }
+                    format!("- [ ] {trimmed_rest}")
+                };
                 ctx.push_undo_snapshot();
-                let scheduled =
-                    dates::apply_task_scheduling(&format!("- [ ] {trimmed_rest}"), today);
+                let scheduled = dates::apply_task_scheduling(&raw_cb, today);
                 let expanded = dates::expand_natural_date_links(&scheduled, today);
                 let entry = indent_block(&create_checkbox_ref(&expanded), ctx.indent_level);
                 ctx.buffer.push(entry);

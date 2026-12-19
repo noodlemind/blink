@@ -33,26 +33,43 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
     let make_opts = || {
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
             const FILE_SHARE_READ: u32 = 0x1;
             const FILE_SHARE_WRITE: u32 = 0x2;
             opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+            opts.custom_flags(crate::fs_safe::win_fs::FILE_FLAG_OPEN_REPARSE_POINT);
         }
         opts
     };
 
-    match make_opts().open(path) {
-        Ok(file) => Ok(file),
+    let file = match make_opts().open(path) {
+        Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            make_opts().open(path)
+            make_opts().open(path)?
         }
-        Err(err) => Err(err),
+        Err(err) => return Err(err),
+    };
+    #[cfg(windows)]
+    {
+        let info = crate::fs_safe::win_fs::file_info(&file)?;
+        if info.dw_file_attributes & crate::fs_safe::win_fs::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to lock reparse point",
+            ));
+        }
     }
+    Ok(file)
 }
 
 fn lock_matches_path(file: &File, path: &Path) -> io::Result<bool> {
@@ -74,15 +91,22 @@ fn lock_matches_path(file: &File, path: &Path) -> io::Result<bool> {
         const FILE_SHARE_READ: u32 = 0x1;
         const FILE_SHARE_WRITE: u32 = 0x2;
         let held = crate::fs_safe::win_fs::file_info(file)?;
+        if held.dw_file_attributes & crate::fs_safe::win_fs::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(false);
+        }
         let on_disk = match OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(crate::fs_safe::win_fs::FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
         {
             Ok(f) => crate::fs_safe::win_fs::file_info(&f)?,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(err),
         };
+        if on_disk.dw_file_attributes & crate::fs_safe::win_fs::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(false);
+        }
         Ok(
             held.dw_volume_serial_number == on_disk.dw_volume_serial_number
                 && held.n_file_index_high == on_disk.n_file_index_high
@@ -125,5 +149,17 @@ mod tests {
 
         let second = FileLock::acquire(&lock_path).unwrap();
         assert!(lock_matches_path(&second.file, &lock_path).unwrap());
+    }
+
+    #[test]
+    fn acquire_rejects_symlink_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::File::create(&target).unwrap();
+        let lock_path = dir.path().join(".blink.lock");
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+
+        let err = FileLock::acquire(&lock_path).err().unwrap();
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
     }
 }

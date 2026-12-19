@@ -127,8 +127,7 @@ impl ReplCommand {
             }
         }
 
-        // Pasted multiline text stays literal capture (never parsed as a slash command).
-        if trimmed.contains('\n') && !trimmed.starts_with("++") && !trimmed.starts_with("//") {
+        if trimmed.contains('\n') {
             return Self::Capture(trimmed.to_string());
         }
 
@@ -359,7 +358,12 @@ impl ReplCommand {
             "/todo" | "/todos" => {
                 if rest.is_empty() {
                     Self::TodoList
-                } else if let Some(target) = rest.strip_prefix("done ") {
+                } else if rest == "done" {
+                    Self::Usage("usage: /todo done <text|#ref>".into())
+                } else if let Some(target) = rest
+                    .strip_prefix("done")
+                    .filter(|s| s.starts_with(char::is_whitespace))
+                {
                     let t = target.trim();
                     if t.is_empty() {
                         Self::Usage("usage: /todo done <text|#ref>".into())

@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: rust-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -34,8 +37,16 @@ jobs:
         run: node scripts/smoke-native.js
       - name: npm launcher smoke
         run: node scripts/smoke-native.js --launcher
+      - name: npm pack & SDK smoke gate
+        run: npm run check:pack
       - name: Benchmark smoke gate
         run: npm run check:bench
       - name: Verify Windows binary is self-contained
         if: runner.os == 'Windows'
         run: node scripts/check-windows-runtime.js target/release/blink.exe
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2

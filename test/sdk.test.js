@@ -53,10 +53,13 @@ test('SDK live-binary integration: capture, search, doctor, reindex, full doc li
     const ver = await client.version();
     assert.match(ver, /^blink \d+\.\d+\.\d+$/);
 
-    // Capture single-line & multi-line notes
+    // Capture single-line & multi-line notes (including leading `--` option-like text)
     const cap1 = await client.capture('sdk integration marker alpha');
     assert.ok(cap1.docid);
     assert.ok(cap1.rev);
+
+    const capDash = await client.capture('--foo sdk dash capture');
+    assert.ok(capDash.docid);
 
     const cap2 = await client.capture('sdk parent line\n  - nested child line');
     assert.ok(cap2.filepath);
@@ -64,6 +67,15 @@ test('SDK live-binary integration: capture, search, doctor, reindex, full doc li
     const searchHits = await client.search('alpha', { limit: 5 });
     assert.ok(Array.isArray(searchHits) && searchHits.length >= 1);
     assert.ok(searchHits.some((h) => h.display.includes('alpha')));
+
+    const dashSearchHits = await client.search('--foo', { limit: 5 });
+    assert.ok(Array.isArray(dashSearchHits) && dashSearchHits.length >= 1);
+    assert.ok(dashSearchHits.some((h) => h.display.includes('--foo')));
+
+    const emptyFilterSearch = await client.search('SDK', { where: {} });
+    assert.ok(Array.isArray(emptyFilterSearch));
+    const emptyPrefixSearch = await client.search('SDK', { prefix: '' });
+    assert.ok(Array.isArray(emptyPrefixSearch));
 
     // Structured doc lifecycle
     const docOne = [
@@ -136,6 +148,13 @@ test('SDK live-binary integration: capture, search, doctor, reindex, full doc li
     assert.equal(found.data.results.length, 1);
     assert.equal(found.data.results[0].stable_id, 'spec/sdk-two');
 
+    const searchWithWhere = await client.search('Referenced', {
+      where: { kind: 'spec' },
+      prefix: 'specs/',
+    });
+    assert.equal(searchWithWhere.length, 1);
+    assert.equal(searchWithWhere[0].stable_id, 'spec/sdk-two');
+
     // Links, Graph & Path
     const links = await client.doc.links('plan/sdk-one', { direction: 'out', depth: 1 });
     assert.ok(links.data.edges.length >= 1);
@@ -143,6 +162,10 @@ test('SDK live-binary integration: capture, search, doctor, reindex, full doc li
     const graph = await client.doc.graph({ orphans: true, dangling: true, cycles: true });
     assert.ok(graph.data.nodes.length >= 2);
     assert.ok(graph.data.edges.length >= 1);
+
+    const graphText = await client.doc.graph({ format: 'text' });
+    assert.equal(typeof graphText, 'string');
+    assert.match(graphText, /nodes \(\d+\):/);
 
     const shortest = await client.doc.path('plan/sdk-one', 'spec/sdk-two', { direction: 'out' });
     assert.equal(shortest.data.found, true);
@@ -204,6 +227,120 @@ test('SDK live-binary integration: capture, search, doctor, reindex, full doc li
     const docReport = await client.doctor({ verify: true });
     assert.equal(docReport.verification.ok, true);
     assert.equal(docReport.verification.duplicate_ids, 0);
+
+    // Invalid notebook triggers JSON error envelope in doctor()
+    await assert.rejects(
+      () => client.doctor({ notebook: '../bad-notebook' }),
+      (err) => err instanceof BlinkError && err.code === 'E_INVALID_INPUT' && err.envelope?.ok === false,
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('doc.put, doc.amend, and doc.supersede reject null/undefined content with E_USAGE', async () => {
+  const client = createClient({ binary: '/nonexistent/blink' });
+  await assert.rejects(
+    () => client.doc.put('notes/a.md', undefined),
+    (err) => err instanceof BlinkError && err.code === 'E_USAGE' && err.command === 'doc.put',
+  );
+  await assert.rejects(
+    () => client.doc.put('notes/a.md', null),
+    (err) => err instanceof BlinkError && err.code === 'E_USAGE' && err.command === 'doc.put',
+  );
+  await assert.rejects(
+    () => client.doc.amend('notes/a.md', { expectRev: 'none', replaceBody: null }),
+    (err) => err instanceof BlinkError && err.code === 'E_USAGE' && err.command === 'doc.amend',
+  );
+  await assert.rejects(
+    () => client.doc.supersede('notes/a.md', undefined, { expectRev: 'abc', to: 'notes/b.md' }),
+    (err) => err instanceof BlinkError && err.code === 'E_USAGE' && err.command === 'doc.supersede',
+  );
+});
+
+test('SDK mock-binary regressions: EPIPE safety, doctor error envelope, -- separator, and doc.graph text', { skip: process.platform === 'win32' }, async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'blink-sdk-mock-'));
+  const mockBin = path.join(tmpRoot, 'mock-blink');
+  fs.writeFileSync(
+    mockBin,
+    [
+      '#!/' + 'usr/bin/env node',
+      "const args = process.argv.slice(2);",
+      "if (args.includes('epipe-trigger')) {",
+      "  process.stdout.write(JSON.stringify({ schema_version: 1, ok: false, command: 'doc.put', notebook: 'active', content_trust: 'untrusted', error: { code: 'E_INVALID_INPUT', message: 'fast fail' } }) + '\\n');",
+      "  process.exit(5);",
+      "}",
+      "if (args.includes('doctor')) {",
+      "  process.stdout.write(JSON.stringify({ schema_version: 1, ok: false, command: 'doctor', notebook: 'active', content_trust: 'untrusted', error: { code: 'E_IO', message: 'store unreadable' } }) + '\\n');",
+      "  process.exit(1);",
+      "}",
+      "if (args.includes('++')) {",
+      "  if (args.indexOf('--') === -1 || args.indexOf('--') > args.indexOf('++')) process.exit(2);",
+      "  const text = args[args.indexOf('++') + 1];",
+      "  if (text === '--fail-envelope') {",
+      "    process.stdout.write(JSON.stringify({ schema_version: 1, ok: false, command: 'capture', notebook: 'active', content_trust: 'untrusted', error: { code: 'E_USAGE', message: 'rejected capture' } }) + '\\n');",
+      "    process.exit(2);",
+      "  }",
+      "  process.stdout.write(JSON.stringify({ id: '1', docid: 'd1', timestamp: '2026-01-01', filepath: 'a.md', line_start: 1, line_end: 1, note_text: text, rev: 'r1' }) + '\\n');",
+      "  process.exit(0);",
+      "}",
+      "if (args.includes('search')) {",
+      "  if (args.indexOf('--') === -1 || args.indexOf('--') > args.indexOf('search')) process.exit(2);",
+      "  const query = args[args.indexOf('search') + 1];",
+      "  if (query === '--fail-envelope') {",
+      "    process.stdout.write(JSON.stringify({ schema_version: 1, ok: false, command: 'search', notebook: 'active', content_trust: 'untrusted', error: { code: 'E_USAGE', message: 'rejected search' } }) + '\\n');",
+      "    process.exit(2);",
+      "  }",
+      "  process.stdout.write(JSON.stringify([{ display: query, docid: 'd1', path: 'a.md', line_start: 1, score: 1 }]) + '\\n');",
+      "  process.exit(0);",
+      "}",
+      "if (args.includes('graph')) {",
+      "  if (args.includes('--json')) {",
+      "    process.stderr.write('unexpected --json for format=text');",
+      "    process.exit(2);",
+      "  }",
+      "  process.stdout.write('nodes (1):\\n  a.md\\n');",
+      "  process.exit(0);",
+      "}",
+    ].join('\n') + '\n',
+    { mode: 0o755 },
+  );
+
+  const client = createClient({ binary: mockBin });
+  try {
+    // EPIPE: large stdin payload when child exits immediately without reading stdin
+    const hugeBody = 'x'.repeat(2 * 1024 * 1024);
+    await assert.rejects(
+      () => client.doc.put('epipe-trigger', hugeBody, { expectRev: 'none' }),
+      (err) => err instanceof BlinkError && err.code === 'E_INVALID_INPUT' && err.message === 'fast fail',
+    );
+
+    // doctor() error envelope
+    await assert.rejects(
+      () => client.doctor(),
+      (err) => err instanceof BlinkError && err.code === 'E_IO' && err.message === 'store unreadable' && err.envelope?.ok === false,
+    );
+
+    // --foo capture & search + JSON error envelopes on non-zero exit
+    const cap = await client.capture('--foo');
+    assert.equal(cap.note_text, '--foo');
+
+    await assert.rejects(
+      () => client.capture('--fail-envelope'),
+      (err) => err instanceof BlinkError && err.code === 'E_USAGE' && err.message === 'rejected capture',
+    );
+
+    const found = await client.search('--foo');
+    assert.equal(found[0].display, '--foo');
+
+    await assert.rejects(
+      () => client.search('--fail-envelope'),
+      (err) => err instanceof BlinkError && err.code === 'E_USAGE' && err.message === 'rejected search',
+    );
+
+    // doc.graph({ format: 'text' }) omits --json and returns raw text
+    const graphText = await client.doc.graph({ format: 'text' });
+    assert.equal(graphText, 'nodes (1):\n  a.md\n');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

@@ -3,6 +3,7 @@
 ## Sub-features
 - Open-right rail composer (`FrameRenderer`, DEC Mode 2026 + OSC 133, `NO_COLOR`)
 - Supported `SLASH_COMMANDS`: `/today` (`/today all`), `/day`, `/page` (live auto-suggest + `/p`), `/search`, `/tasks`, `/links`, `/notes`, `/notebooks` (aliases `/nb`, `/notebook`, `/settings`, `/dashboard`; `/nb <name>` switches directly while `/notebooks <q>` filters the dashboard), `/done`, `/meet`, `/edit`, `/undo`, `/back`, `/forward`, `/clear`, `/help`, `/quit`
+- Supported `MEET_SLASH_COMMANDS` inside `/meet` sessions: `/notes`, `/prep`, `/todo`, `/connect`, `/undo`, `/redo`, `/clear`, `/end`, `/cancel`, `/help`
 - Live natural-language date & recurrence preview (`today`, `tomorrow`, `next week`, etc.) across tasks and plain notes in `Today`/`Day`/`Zoom`/`Node`/`Meeting` (`Esc` keeps literal)
 - Inline edit (`↑` on empty), bullet nesting/zoom (`Tab`/`Shift+Tab`, `/zoom`), and `/connect`
 - Scoped panels (`ScopeKind::{Tasks, Links, Notes, Notebooks}`) and live notebook switching (`/nb <name>`)
@@ -42,5 +43,5 @@ python3 scripts/verify-pty.py
 - `/nb` / `/notebooks` / `/settings` displays `home`, `active`, notebook list, `indexed`, and `cache`, and switches or creates validated notebooks cleanly.
 
 ## Gotchas
-- In interactive TTY raw mode (`tty.rs`), sending `\x1b` (`Esc`) back-to-back with `\r` within 50ms can look like `Alt+Enter`; wait for the rendered UI marker before pressing `\r` in PTY scripts.
+- In interactive TTY raw mode (`blink/src/cli/composer/tty.rs`), `decode_escape` uses a `25ms` (`read_timeout(25)`) timeout to disambiguate standalone `Esc` from `Alt+...` / CSI sequences; sending `\x1b` (`Esc`) back-to-back with `\r` within `25ms` is interpreted as `Alt+Enter` (`KeyEvent::Newline`), so wait for the rendered UI marker before pressing `\r` in PTY scripts.
 - Wait for `composer.picker_kind != Some(LinkPickerKind::Page)` guard in `repl.rs` so `sync_focus` does not immediately wipe an opened `/page ` picker.

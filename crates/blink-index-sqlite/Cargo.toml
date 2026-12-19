@@ -4,11 +4,12 @@ version = "0.4.0"
 edition = "2021"
 description = "Derived SQLite FTS5 index adapter for Blink"
 license = "MIT"
+publish = false
 
 [dependencies]
 blink-core = { path = "../blink-core" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "=3.14.0"

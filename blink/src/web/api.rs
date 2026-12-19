@@ -17,13 +17,14 @@ use crate::adapters::checkbox::{
     hide_checkbox_ref, normalize_checkbox_capture,
 };
 use crate::adapters::dates;
-use crate::adapters::graph::{NodeKind, UnlinkedHit};
-use crate::engine::{Blink, CheckboxItem, CompleteError, RecallOptions};
+use crate::adapters::graph::{BacklinkHit, NodeKind, UnlinkedHit};
+use crate::engine::{Blink, CheckboxItem, CompleteError, DocBacklink, RecallOptions};
 
 use super::http::{HttpRequest, HttpResponse};
 use super::security::{
-    apply_security_headers, authenticate, generate_random_hex, has_disallowed_origin,
-    validate_fetch_metadata, validate_host, validate_origin_for_mutation, SESSION_COOKIE_NAME,
+    apply_security_headers, authenticate, constant_time_eq, generate_random_hex,
+    has_disallowed_origin, validate_fetch_metadata, validate_host, validate_origin_for_mutation,
+    SESSION_COOKIE_NAME,
 };
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
@@ -37,6 +38,8 @@ pub struct WebState {
     pub active_notebook: RwLock<String>,
     engines: Mutex<HashMap<String, Blink>>,
     pub token: String,
+    pub bootstrap_token: Mutex<Option<String>>,
+    pub cookie_token: String,
     pub port: u16,
 }
 
@@ -46,6 +49,8 @@ impl WebState {
         initial_notebook_name: String,
         initial_notebook_override: Option<String>,
         token: String,
+        bootstrap_token: String,
+        cookie_token: String,
         port: u16,
     ) -> Self {
         Self {
@@ -55,6 +60,8 @@ impl WebState {
             initial_notebook_override,
             engines: Mutex::new(HashMap::new()),
             token,
+            bootstrap_token: Mutex::new(Some(bootstrap_token)),
+            cookie_token,
             port,
         }
     }
@@ -64,6 +71,26 @@ impl WebState {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|_| self.initial_notebook_name.clone())
+    }
+
+    fn consume_bootstrap_token(&self, candidate: &str) -> bool {
+        let Ok(mut guard) = self.bootstrap_token.lock() else {
+            return false;
+        };
+        let Some(expected) = guard.as_ref() else {
+            return false;
+        };
+        if constant_time_eq(candidate.as_bytes(), expected.as_bytes()) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn open_engine_for(&self, req: &HttpRequest) -> Result<Blink, ApiError> {
+        let nb = requested_notebook(req)?;
+        self.open_engine(nb.as_deref())
     }
 
     fn open_engine(&self, requested_notebook: Option<&str>) -> Result<Blink, ApiError> {
@@ -171,65 +198,102 @@ pub fn handle_request(state: &WebState, req: &HttpRequest) -> HttpResponse {
         return resp;
     }
 
-    let mut resp = if !is_api {
-        handle_static_route(state, req)
-    } else {
-        let (authed, via_bearer) = authenticate(req, &state.token);
-        if !authed {
-            let mut r = HttpResponse::error_json(
-                401,
-                "E_UNAUTHORIZED",
-                "missing or invalid session token",
-                None,
-            );
-            apply_security_headers(&mut r, None);
-            return r;
-        }
-        if !validate_origin_for_mutation(req, state.port, via_bearer) {
-            let mut r =
-                HttpResponse::error_json(403, "E_FORBIDDEN", "invalid request origin", None);
-            apply_security_headers(&mut r, None);
-            return r;
-        }
-        match handle_api_route(state, req) {
-            Ok(r) => r,
-            Err(err) => err.into_response(),
+    if !is_api {
+        return handle_static_route(state, req);
+    }
+
+    if req.method == "POST" && req.path == "/api/auth" {
+        return handle_auth_exchange(state, req);
+    }
+
+    let (authed, via_bearer) = authenticate(req, &state.token, &state.cookie_token);
+    if !authed {
+        let mut resp = HttpResponse::error_json(
+            401,
+            "E_UNAUTHORIZED",
+            "missing or invalid session token",
+            None,
+        );
+        apply_security_headers(&mut resp, None);
+        return resp;
+    }
+    if !validate_origin_for_mutation(req, state.port, via_bearer) {
+        let mut resp = HttpResponse::error_json(403, "E_FORBIDDEN", "invalid request origin", None);
+        apply_security_headers(&mut resp, None);
+        return resp;
+    }
+
+    let mut resp = match handle_api_route(state, req) {
+        Ok(r) => r,
+        Err(err) => err.into_response(),
+    };
+    apply_security_headers(&mut resp, None);
+    resp
+}
+
+#[derive(Deserialize)]
+struct AuthPayload {
+    token: String,
+}
+
+fn handle_auth_exchange(state: &WebState, req: &HttpRequest) -> HttpResponse {
+    if !validate_origin_for_mutation(req, state.port, false) {
+        let mut resp = HttpResponse::error_json(403, "E_FORBIDDEN", "invalid request origin", None);
+        apply_security_headers(&mut resp, None);
+        return resp;
+    }
+    let payload: AuthPayload = match parse_json_body(req) {
+        Ok(p) => p,
+        Err(err) => {
+            let mut resp = err.into_response();
+            apply_security_headers(&mut resp, None);
+            return resp;
         }
     };
-
-    if !resp
-        .headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("Content-Security-Policy"))
-    {
+    if !constant_time_eq(payload.token.trim().as_bytes(), state.token.as_bytes()) {
+        let mut resp =
+            HttpResponse::error_json(401, "E_UNAUTHORIZED", "invalid session token", None);
         apply_security_headers(&mut resp, None);
+        return resp;
     }
+    let mut resp = ok_json(json!({ "authenticated": true }));
+    resp.set_header("Set-Cookie", session_cookie_header(&state.cookie_token));
+    apply_security_headers(&mut resp, None);
     resp
+}
+
+fn session_cookie_header(cookie_token: &str) -> String {
+    format!("{SESSION_COOKIE_NAME}={cookie_token}; HttpOnly; SameSite=Strict; Path=/")
 }
 
 fn handle_static_route(state: &WebState, req: &HttpRequest) -> HttpResponse {
     if !matches!(req.method.as_str(), "GET" | "HEAD") {
-        return HttpResponse::error_json(405, "E_METHOD", "method not allowed", None);
+        let mut resp = HttpResponse::error_json(405, "E_METHOD", "method not allowed", None);
+        apply_security_headers(&mut resp, None);
+        return resp;
     }
     match req.path.as_str() {
         "/" => {
             if req.method == "GET" {
                 if let Some(tok) = req.query_param("token") {
-                    if super::security::constant_time_eq(tok.as_bytes(), state.token.as_bytes()) {
+                    if state.consume_bootstrap_token(tok) {
                         let mut resp = HttpResponse::redirect("/");
-                        resp.set_header(
-                            "Set-Cookie",
-                            format!(
-                                "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
-                                state.token
-                            ),
-                        );
+                        resp.set_header("Set-Cookie", session_cookie_header(&state.cookie_token));
                         apply_security_headers(&mut resp, None);
                         return resp;
                     }
                 }
             }
-            let nonce = generate_random_hex(16);
+            let Ok(nonce) = generate_random_hex(16) else {
+                let mut resp = HttpResponse::error_json(
+                    500,
+                    "E_INTERNAL",
+                    "failed to generate CSP nonce",
+                    None,
+                );
+                apply_security_headers(&mut resp, None);
+                return resp;
+            };
             let html = INDEX_HTML.replace("__BLINK_CSP_NONCE__", &nonce);
             let mut resp = HttpResponse::html(200, html);
             resp.set_header("Cache-Control", "no-store");
@@ -261,9 +325,9 @@ fn handle_static_route(state: &WebState, req: &HttpRequest) -> HttpResponse {
 
 fn handle_api_route(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/api/meta") => api_meta(state),
+        ("GET", "/api/meta") => api_meta(state, req),
         ("POST", "/api/notebook") => api_switch_notebook(state, req),
-        ("GET", "/api/state") => api_state(state),
+        ("GET", "/api/state") => api_state(state, req),
         ("GET", "/api/day") => api_day(state, req),
         ("POST", "/api/capture") => api_capture(state, req),
         ("POST", "/api/entry/edit") => api_entry_edit(state, req),
@@ -283,6 +347,28 @@ fn handle_api_route(state: &WebState, req: &HttpRequest) -> Result<HttpResponse,
     }
 }
 
+fn requested_notebook(req: &HttpRequest) -> Result<Option<String>, ApiError> {
+    if let Some(raw_header) = req
+        .header("x-blink-notebook")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let decoded = super::http::percent_decode(raw_header, false).ok_or_else(|| {
+            ApiError::bad_request(
+                "E_INVALID_INPUT",
+                "invalid X-Blink-Notebook header encoding",
+            )
+        })?;
+        let trimmed = decoded.trim();
+        return Ok((!trimmed.is_empty()).then(|| trimmed.to_string()));
+    }
+    Ok(req
+        .query_param("notebook")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string))
+}
+
 fn ok_json(data: Value) -> HttpResponse {
     HttpResponse::json(200, &json!({ "ok": true, "data": data }))
 }
@@ -300,8 +386,65 @@ fn rel_path_string(engine: &Blink, path: &Path) -> String {
         .unwrap_or_else(|_| path.to_string_lossy().to_string())
 }
 
-fn api_meta(state: &WebState) -> Result<HttpResponse, ApiError> {
-    let engine = state.open_engine(None)?;
+#[allow(clippy::too_many_arguments)]
+fn serialize_backlink_parts(
+    engine: &Blink,
+    source_docid: &str,
+    source_path: &Path,
+    source_label: &str,
+    source_line: u32,
+    parent_text: &str,
+    line_text: &str,
+    child_lines: &[String],
+) -> Value {
+    let hidden_children: Vec<String> = child_lines
+        .iter()
+        .map(|line| hide_checkbox_ref(line))
+        .collect();
+    json!({
+        "source_docid": source_docid,
+        "source_rel_path": rel_path_string(engine, source_path),
+        "source_label": source_label,
+        "source_line": source_line,
+        "parent_text": hide_checkbox_ref(parent_text),
+        "line_text": hide_checkbox_ref(line_text),
+        "child_lines": hidden_children,
+    })
+}
+
+fn serialize_backlink(engine: &Blink, b: &BacklinkHit) -> Value {
+    serialize_backlink_parts(
+        engine,
+        &b.source_docid,
+        &b.source_path,
+        &b.source_label,
+        b.source_line,
+        &b.parent_text,
+        &b.line_text,
+        &b.child_lines,
+    )
+}
+
+fn serialize_doc_backlink(engine: &Blink, b: &DocBacklink) -> Value {
+    serialize_backlink_parts(
+        engine,
+        &b.source_docid,
+        &b.source_path,
+        &b.source_label,
+        b.source_line,
+        &b.parent_text,
+        &b.line_text,
+        &b.child_lines,
+    )
+}
+
+fn api_meta(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
+    let nb = requested_notebook(req)?;
+    api_meta_for(state, nb.as_deref())
+}
+
+fn api_meta_for(state: &WebState, notebook: Option<&str>) -> Result<HttpResponse, ApiError> {
+    let engine = state.open_engine(notebook)?;
     let notebooks = engine
         .list_notebooks()
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -382,23 +525,24 @@ fn api_switch_notebook(state: &WebState, req: &HttpRequest) -> Result<HttpRespon
     if let Ok(mut guard) = state.active_notebook.write() {
         *guard = engine.paths().notebook_name.clone();
     }
-    api_meta(state)
+    api_meta_for(state, Some(engine.paths().notebook_name.as_str()))
 }
 
-fn api_state(state: &WebState) -> Result<HttpResponse, ApiError> {
-    let engine = state.open_engine(None)?;
+fn api_state(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
+    let engine = state.open_engine_for(req)?;
     let files = engine.substrate().list_files(None).unwrap_or_default();
 
     let mut hasher = Sha256::new();
     hasher.update(engine.paths().notebook_name.as_bytes());
-    let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+    let today_date = Local::now().date_naive();
+    let today = today_date.format("%Y-%m-%d").to_string();
     hasher.update(today.as_bytes());
 
-    let mut items: Vec<(String, u64, u128)> = Vec::with_capacity(files.len());
+    let mut items: Vec<(String, u64, u128, u64, i64, i64)> = Vec::with_capacity(files.len());
     for file in files {
         let rel = rel_path_string(&engine, &file);
         let meta = fs::metadata(&file);
-        let (len, nanos) = match meta {
+        let (len, nanos, ino, ctime, ctime_nsec) = match meta {
             Ok(m) => {
                 let ts = m
                     .modified()
@@ -406,18 +550,38 @@ fn api_state(state: &WebState) -> Result<HttpResponse, ApiError> {
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos())
                     .unwrap_or(0);
-                (m.len(), ts)
+                #[cfg(unix)]
+                let (ino, ctime, ctime_nsec) = {
+                    use std::os::unix::fs::MetadataExt;
+                    (m.ino(), m.ctime(), m.ctime_nsec())
+                };
+                #[cfg(not(unix))]
+                let (ino, ctime, ctime_nsec) = (0, 0, 0);
+                (m.len(), ts, ino, ctime, ctime_nsec)
             }
-            Err(_) => (0, 0),
+            Err(_) => (0, 0, 0, 0, 0),
         };
-        items.push((rel, len, nanos));
+        items.push((rel, len, nanos, ino, ctime, ctime_nsec));
     }
     items.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for (rel, len, nanos) in items {
+    for (rel, len, nanos, ino, ctime, ctime_nsec) in items {
         hasher.update(rel.as_bytes());
         hasher.update(len.to_le_bytes());
         hasher.update(nanos.to_le_bytes());
+        hasher.update(ino.to_le_bytes());
+        hasher.update(ctime.to_le_bytes());
+        hasher.update(ctime_nsec.to_le_bytes());
+    }
+
+    let today_path = engine.substrate().paths().daily_file_for(today_date);
+    if let Ok(today_bytes) = blink_core::fs_safe::read_file_contained(
+        &engine.substrate().paths().notebook_dir,
+        &today_path,
+    ) {
+        hasher.update(b"today:");
+        hasher.update((today_bytes.len() as u64).to_le_bytes());
+        hasher.update(&today_bytes);
     }
 
     let digest = hasher.finalize();
@@ -450,7 +614,7 @@ fn serialize_checkbox(engine: &Blink, item: &CheckboxItem) -> Value {
 }
 
 fn api_day(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
-    let engine = state.open_engine(None)?;
+    let engine = state.open_engine_for(req)?;
     let date = match req.query_param("date") {
         Some(raw) if !raw.trim().is_empty() => NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d")
             .map_err(|_| {
@@ -547,17 +711,7 @@ fn api_day(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError
             }
             !is_date_stub_only(&b.line_text, &date_token)
         })
-        .map(|b| {
-            json!({
-                "source_docid": b.source_docid,
-                "source_rel_path": rel_path_string(&engine, &b.source_path),
-                "source_label": b.source_label,
-                "source_line": b.source_line,
-                "parent_text": hide_checkbox_ref(&b.parent_text),
-                "line_text": hide_checkbox_ref(&b.line_text),
-                "child_lines": b.child_lines.iter().map(|c| hide_checkbox_ref(c)).collect::<Vec<_>>(),
-            })
-        })
+        .map(|b| serialize_backlink(&engine, b))
         .collect();
 
     Ok(ok_json(json!({
@@ -590,8 +744,18 @@ struct CapturePayload {
     parent_line: Option<u32>,
 }
 
+fn prepare_checkbox_capture(raw: &str, literal_dates: bool, today: NaiveDate) -> String {
+    let base = normalize_checkbox_capture(raw).unwrap_or_else(|| format!("- [ ] {raw}"));
+    let scheduled = if literal_dates {
+        base
+    } else {
+        dates::apply_task_scheduling(&base, today)
+    };
+    create_checkbox_ref(&scheduled)
+}
+
 fn api_capture(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
-    let engine = state.open_engine(None)?;
+    let engine = state.open_engine_for(req)?;
     let payload: CapturePayload = parse_json_body(req)?;
     let trimmed = payload.text.trim();
     if trimmed.is_empty() {
@@ -639,14 +803,12 @@ fn api_capture(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiE
         .is_some_and(|k| k.eq_ignore_ascii_case("task"));
     let is_checkbox_text = normalize_checkbox_capture(effective).is_some();
 
-    let parent_target = match (
-        payload
-            .parent_rel_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        payload.parent_line,
-    ) {
+    let parent_rel = payload
+        .parent_rel_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let parent_target = match (parent_rel, payload.parent_line) {
         (Some(rel), Some(line)) if line > 0 => {
             let abs = engine
                 .substrate()
@@ -655,91 +817,62 @@ fn api_capture(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiE
                 .map_err(map_core_err)?;
             Some((abs, line))
         }
-        _ => None,
+        (Some(_), Some(_)) => {
+            return Err(ApiError::bad_request(
+                "E_INVALID_INPUT",
+                "parent_line must be greater than 0",
+            ));
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(ApiError::bad_request(
+                "E_INVALID_INPUT",
+                "parent_rel_path and parent_line must both be provided",
+            ));
+        }
+        (None, None) => None,
     };
 
-    let target_file_path = parent_target
-        .as_ref()
-        .map(|(p, _)| p.clone())
-        .unwrap_or_else(|| engine.substrate().paths().daily_file_for(target_date));
-    let pre_snapshot = if target_file_path.exists() {
-        engine
-            .substrate()
-            .read(&ReadRequest::file(&target_file_path))
-            .ok()
-            .map(|r| (r.rel_path, Some(r.rev), r.body))
-    } else {
-        Some((
-            rel_path_string(&engine, &target_file_path),
-            None,
-            String::new(),
-        ))
-    };
-
-    let note_ref = if let Some((parent_path, parent_line)) = parent_target {
+    let (target, raw_mode, capture_text) = if let Some((parent_path, parent_line)) = parent_target {
         let prepared = if force_task || is_checkbox_text {
-            let body = if payload.literal_dates {
-                effective.to_string()
-            } else {
-                dates::apply_task_scheduling(effective, today)
-            };
-            let checkbox =
-                normalize_checkbox_capture(&body).unwrap_or_else(|| format!("- [ ] {body}"));
-            create_checkbox_ref(&checkbox)
+            prepare_checkbox_capture(effective, payload.literal_dates, today)
         } else {
             effective.to_string()
         };
-        if payload.literal_dates {
-            engine.capture_under_literal(&parent_path, parent_line, &prepared)
-        } else {
-            engine.capture_under(&parent_path, parent_line, &prepared)
-        }
-        .map_err(|e| ApiError::internal(e.to_string()))?
-    } else if force_task {
-        let scheduled = if payload.literal_dates {
-            effective.to_string()
-        } else {
-            dates::apply_task_scheduling(effective, today)
-        };
-        let checkbox =
-            normalize_checkbox_capture(&scheduled).unwrap_or_else(|| format!("- [ ] {scheduled}"));
-        let checkbox = create_checkbox_ref(&checkbox);
-        if payload.literal_dates {
-            engine.capture_raw_literal_for_date(target_date, &checkbox)
-        } else {
-            engine.capture_raw_for_date(target_date, &checkbox)
-        }
-        .map_err(|e| ApiError::internal(e.to_string()))?
-    } else if let Some(normalized) = normalize_checkbox_capture(effective) {
-        let scheduled = if payload.literal_dates {
-            normalized
-        } else {
-            dates::apply_task_scheduling(&normalized, today)
-        };
-        let checkbox = create_checkbox_ref(&scheduled);
-        if payload.literal_dates {
-            engine.capture_raw_literal_for_date(target_date, &checkbox)
-        } else {
-            engine.capture_raw_for_date(target_date, &checkbox)
-        }
-        .map_err(|e| ApiError::internal(e.to_string()))?
-    } else if payload.literal_dates {
-        engine
-            .capture_literal_for_date(target_date, effective)
-            .map_err(|e| ApiError::internal(e.to_string()))?
+        (
+            blink_core::CaptureTarget::UnderBlock {
+                path: parent_path,
+                parent_line,
+            },
+            true,
+            prepared,
+        )
+    } else if force_task || is_checkbox_text {
+        let checkbox = prepare_checkbox_capture(effective, payload.literal_dates, today);
+        (blink_core::CaptureTarget::Date(target_date), true, checkbox)
     } else {
-        engine
-            .capture_for_date(target_date, effective)
-            .map_err(|e| ApiError::internal(e.to_string()))?
+        (
+            blink_core::CaptureTarget::Date(target_date),
+            target_date != today,
+            effective.to_string(),
+        )
     };
 
-    let undo = pre_snapshot.map(|(rel_path, prev_rev, prev_content)| {
-        json!({
-            "rel_path": rel_path,
-            "prev_rev": prev_rev,
-            "expect_rev": note_ref.rev,
-            "prev_content": prev_content,
-        })
+    let (pre_snapshot, note_ref) = engine
+        .capture_with_pre_snapshot(target, raw_mode, &capture_text, payload.literal_dates)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let (prev_rev, prev_content) = match pre_snapshot {
+        Some(content) => (
+            Some(blink_core::fs_safe::compute_rev(content.as_bytes())),
+            content,
+        ),
+        None => (None, String::new()),
+    };
+    let undo = json!({
+        "rel_path": rel_path_string(&engine, &note_ref.filepath),
+        "prev_rev": prev_rev,
+        "expect_rev": note_ref.rev,
+        "prev_content": prev_content,
     });
 
     Ok(ok_json(json!({
@@ -766,7 +899,7 @@ struct EditEntryPayload {
 }
 
 fn api_entry_edit(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
-    let engine = state.open_engine(None)?;
+    let engine = state.open_engine_for(req)?;
     let payload: EditEntryPayload = parse_json_body(req)?;
     let abs_path = engine
         .substrate()
@@ -864,16 +997,18 @@ fn api_date_preview(req: &HttpRequest) -> Result<HttpResponse, ApiError> {
 }
 
 fn api_tasks(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
-    let engine = state.open_engine(None)?;
+    let engine = state.open_engine_for(req)?;
     let include_done = req
         .query_param("include_done")
         .is_some_and(|v| matches!(v, "1" | "true" | "yes"));
     let order = engine.load_task_order();
+    // Always scan all checkboxes so ref_hints records globally unique refs across open and done items.
     let items = engine
-        .list_scope_checkboxes(include_done, &order)
+        .list_scope_checkboxes(true, &order)
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let rows: Vec<Value> = items
         .iter()
+        .filter(|item| include_done || !item.done)
         .map(|item| serialize_checkbox(&engine, item))
         .collect();
     Ok(ok_json(json!({ "tasks": rows })))
@@ -885,7 +1020,7 @@ struct ToggleTaskPayload {
 }
 
 fn api_tasks_toggle(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
-    let engine = state.open_engine(None)?;
+    let engine = state.open_engine_for(req)?;
     let payload: ToggleTaskPayload = parse_json_body(req)?;
     match engine.toggle_checkbox_by_ref(&payload.ref_id) {
         Ok((done, receipt)) => Ok(ok_json(json!({
@@ -915,7 +1050,7 @@ struct PriorityTaskPayload {
 }
 
 fn api_tasks_priority(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
-    let engine = state.open_engine(None)?;
+    let engine = state.open_engine_for(req)?;
     let payload: PriorityTaskPayload = parse_json_body(req)?;
     match engine.set_checkbox_priority_by_ref(&payload.ref_id, payload.priority) {
         Ok(receipt) => Ok(ok_json(json!({
@@ -935,7 +1070,7 @@ fn api_tasks_priority(state: &WebState, req: &HttpRequest) -> Result<HttpRespons
 }
 
 fn api_search(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
-    let engine = state.open_engine(None)?;
+    let engine = state.open_engine_for(req)?;
     let q = req.query_param("q").unwrap_or("").trim();
     let limit = req
         .query_param("limit")
@@ -987,7 +1122,7 @@ fn node_kind_str(kind: NodeKind) -> &'static str {
 }
 
 fn api_nodes(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
-    let engine = state.open_engine(None)?;
+    let engine = state.open_engine_for(req)?;
     let q = req.query_param("q").unwrap_or("").trim();
     let limit = req
         .query_param("limit")
@@ -1017,7 +1152,7 @@ fn api_nodes(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiErr
 }
 
 fn api_node(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
-    let engine = state.open_engine(None)?;
+    let engine = state.open_engine_for(req)?;
     let target = req
         .query_param("target")
         .map(str::trim)
@@ -1040,18 +1175,8 @@ fn api_node(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiErro
 
     let linked: Vec<Value> = view
         .linked
-        .into_iter()
-        .map(|b| {
-            json!({
-                "source_docid": b.source_docid,
-                "source_rel_path": rel_path_string(&engine, &b.source_path),
-                "source_label": b.source_label,
-                "source_line": b.source_line,
-                "parent_text": hide_checkbox_ref(&b.parent_text),
-                "line_text": hide_checkbox_ref(&b.line_text),
-                "child_lines": b.child_lines.iter().map(|c| hide_checkbox_ref(c)).collect::<Vec<_>>(),
-            })
-        })
+        .iter()
+        .map(|b| serialize_backlink(&engine, b))
         .collect();
 
     let unlinked: Vec<Value> = view
@@ -1094,7 +1219,7 @@ struct CreateNotePayload {
 }
 
 fn api_create_note(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
-    let engine = state.open_engine(None)?;
+    let engine = state.open_engine_for(req)?;
     let payload: CreateNotePayload = parse_json_body(req)?;
     let title = payload.title.trim();
     if title.is_empty() {
@@ -1123,7 +1248,7 @@ struct LinkUnlinkedPayload {
 }
 
 fn api_link_unlinked(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
-    let engine = state.open_engine(None)?;
+    let engine = state.open_engine_for(req)?;
     let payload: LinkUnlinkedPayload = parse_json_body(req)?;
     let abs_path = engine
         .substrate()
@@ -1149,7 +1274,7 @@ fn api_link_unlinked(state: &WebState, req: &HttpRequest) -> Result<HttpResponse
 }
 
 fn api_get_doc(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
-    let engine = state.open_engine(None)?;
+    let engine = state.open_engine_for(req)?;
     let target = req
         .query_param("target")
         .map(str::trim)
@@ -1163,22 +1288,7 @@ fn api_get_doc(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiE
     let backlinks: Vec<Value> = doc
         .backlinks
         .iter()
-        .map(|b| {
-            let child_lines: Vec<String> = b
-                .child_lines
-                .iter()
-                .map(|line| hide_checkbox_ref(line))
-                .collect();
-            json!({
-                "source_docid": b.source_docid,
-                "source_rel_path": rel_path_string(&engine, &b.source_path),
-                "source_label": b.source_label,
-                "source_line": b.source_line,
-                "parent_text": hide_checkbox_ref(&b.parent_text),
-                "line_text": hide_checkbox_ref(&b.line_text),
-                "child_lines": child_lines,
-            })
-        })
+        .map(|b| serialize_doc_backlink(&engine, b))
         .collect();
 
     let mut resp = ok_json(json!({
@@ -1207,7 +1317,7 @@ struct PutDocPayload {
 }
 
 fn api_put_doc(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
-    let engine = state.open_engine(None)?;
+    let engine = state.open_engine_for(req)?;
     let payload: PutDocPayload = parse_json_body(req)?;
     if (payload.content.len() as u64) > MAX_NOTE_BYTES {
         return Err(ApiError::bad_request(
@@ -1228,26 +1338,13 @@ fn api_put_doc(state: &WebState, req: &HttpRequest) -> Result<HttpResponse, ApiE
         .or(if_match);
 
     let rel = Path::new(payload.rel_path.trim());
-    if !payload.create_only && effective_rev.is_none() {
-        if let Ok(latest) = engine.substrate().read(&ReadRequest::file(rel)) {
-            return Err(ApiError::conflict(
-                format!(
-                    "expect_rev required to overwrite existing {}",
-                    latest.rel_path
-                ),
-                Some(json!({
-                    "rel_path": latest.rel_path,
-                    "latest_rev": latest.rev,
-                    "latest_content": latest.body,
-                })),
-            ));
-        }
-    }
+    let effective_create_only = payload.create_only || effective_rev.is_none();
+
     match engine.put_file(
         rel,
         &payload.content,
         effective_rev.as_deref(),
-        payload.create_only,
+        effective_create_only,
     ) {
         Ok(receipt) => Ok(ok_json(json!({
             "rel_path": rel_path_string(&engine, &receipt.path),

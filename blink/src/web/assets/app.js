@@ -18,8 +18,21 @@
     { name: '/help', desc: 'show composer gestures & commands', args: false },
   ];
 
+  const FULL_DATE_FMT = new Intl.DateTimeFormat('en-US', {
+    weekday: 'long',
+    month: 'long',
+    day: 'numeric',
+    timeZone: 'UTC',
+  });
+  const MONTH_DAY_FMT = new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'UTC',
+  });
+
   const state = {
     meta: null,
+    notebook: null,
     view: 'today', // 'today' | 'tasks' | 'pages' | 'node'
     dayDate: null,
     dayData: null,
@@ -147,6 +160,29 @@
     }
   }
 
+  function safeRun(promise) {
+    Promise.resolve(promise).catch((err) => {
+      if (err && err.message !== 'unauthorized') {
+        showToast(err.message || 'Request failed');
+      }
+    });
+  }
+
+  let pollIntervalId = null;
+
+  function stopPolling() {
+    if (pollIntervalId !== null) {
+      window.clearInterval(pollIntervalId);
+      pollIntervalId = null;
+    }
+  }
+
+  function startPolling() {
+    if (pollIntervalId === null) {
+      pollIntervalId = window.setInterval(pollSync, 2000);
+    }
+  }
+
   function showToast(msg) {
     const item = el('div', { className: 'toast', textContent: msg });
     els.toastRegion.appendChild(item);
@@ -160,6 +196,14 @@
     if (options.body !== undefined && !headers['Content-Type']) {
       headers['Content-Type'] = 'application/json';
     }
+    if (
+      state.notebook &&
+      !headers['X-Blink-Notebook'] &&
+      path !== '/api/auth' &&
+      path !== '/api/notebook'
+    ) {
+      headers['X-Blink-Notebook'] = encodeURIComponent(state.notebook);
+    }
     const resp = await fetch(path, {
       ...options,
       headers,
@@ -169,6 +213,9 @@
       .json()
       .catch(() => ({ ok: false, error: { message: resp.statusText } }));
     if (resp.status === 401) {
+      stopPolling();
+      els.syncPill.textContent = 'Locked';
+      els.syncPill.classList.add('is-stale');
       els.authView.hidden = false;
       els.mainContent.hidden = true;
       els.captureDock.hidden = true;
@@ -184,7 +231,7 @@
     return payload.data;
   }
 
-  // ---- Color Scheme (dark-mode-toggle guidance) ----
+  // ---- Color Scheme ----
   function getColorSchemeMeta() {
     return document.querySelector('meta[name="color-scheme"]');
   }
@@ -257,24 +304,57 @@
   }
 
   // ---- Slide-over Navigation Drawer ----
+  let drawerReturnFocus = null;
+
+  function getDrawerFocusable() {
+    return Array.from(
+      els.navDrawer.querySelectorAll(
+        'button:not([disabled]), select:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    ).filter((node) => node.offsetParent !== null);
+  }
+
   function setDrawerOpen(open) {
+    if (open && !state.drawerOpen) {
+      drawerReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     state.drawerOpen = open;
     els.navDrawer.hidden = !open;
     els.drawerBackdrop.hidden = !open;
     els.drawerToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      const focusable = getDrawerFocusable();
+      if (focusable.length > 0) {
+        focusable[0].focus();
+      }
+    } else if (drawerReturnFocus) {
+      const target = drawerReturnFocus.isConnected ? drawerReturnFocus : els.drawerToggle;
+      drawerReturnFocus = null;
+      target.focus();
+    }
   }
+
+  els.navDrawer.addEventListener('keydown', (e) => {
+    if (!state.drawerOpen || e.key !== 'Tab') return;
+    const focusable = getDrawerFocusable();
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  });
 
   // ---- Date Formatting ----
   function formatFullDate(iso) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(iso || '')) return iso || '';
     const [y, m, d] = iso.split('-').map(Number);
     const dt = new Date(Date.UTC(y, m - 1, d));
-    return new Intl.DateTimeFormat('en-US', {
-      weekday: 'long',
-      month: 'long',
-      day: 'numeric',
-      timeZone: 'UTC',
-    }).format(dt);
+    return FULL_DATE_FMT.format(dt);
   }
 
   function formatShortDue(iso) {
@@ -286,11 +366,7 @@
     if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) {
       const [y, m, d] = iso.split('-').map(Number);
       const dt = new Date(Date.UTC(y, m - 1, d));
-      return new Intl.DateTimeFormat('en-US', {
-        month: 'short',
-        day: 'numeric',
-        timeZone: 'UTC',
-      }).format(dt);
+      return MONTH_DAY_FMT.format(dt);
     }
     return iso;
   }
@@ -309,7 +385,7 @@
   function appendInlineTokens(parent, rawText) {
     const text = stripInternalRefs(rawText);
     const tokenRe =
-      /(`[^`]+`|\[\[[^\]]+\]\]|#\[[^\]]+\]|@\[[^\]]+\]|#[A-Za-z0-9_/-]+|@[A-Za-z0-9_.-]+|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>()]+|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+      /(`[^`]+`|\[\[[^[\]]+\]\]|#\[[^[\]]+\]|@\[[^[\]]+\]|#[A-Za-z0-9_/-]+|@[A-Za-z0-9_.-]+|\[[^[\]]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>()]+|\*\*[^*]+\*\*|\*[^*]+\*)/g;
     let last = 0;
     let m;
     while ((m = tokenRe.exec(text)) !== null) {
@@ -330,7 +406,7 @@
             {
               type: 'button',
               className: 'wikilink-btn',
-              onClick: () => openTargetOrDate(dest),
+              onClick: () => safeRun(openTargetOrDate(dest)),
             },
             [
               el('span', { className: 'wikilink-bracket', textContent: '[[' }),
@@ -348,7 +424,7 @@
             type: 'button',
             className: 'tag-chip',
             textContent: `#${tag}`,
-            onClick: () => openNode(tag),
+            onClick: () => safeRun(openNode(tag)),
           }),
         );
       } else if (tok.startsWith('#')) {
@@ -358,7 +434,7 @@
             type: 'button',
             className: 'tag-chip',
             textContent: tok,
-            onClick: () => openNode(tag),
+            onClick: () => safeRun(openNode(tag)),
           }),
         );
       } else if (tok.startsWith('@')) {
@@ -368,7 +444,7 @@
             type: 'button',
             className: 'mention-chip',
             textContent: tok,
-            onClick: () => openTargetOrDate(who),
+            onClick: () => safeRun(openTargetOrDate(who)),
           }),
         );
       } else if (tok.startsWith('[') && tok.includes('](')) {
@@ -583,16 +659,14 @@
     };
   }
 
-  // ---- Blink Hairline Composer State, Chrome & Omnibar Popovers ----
+  // ---- Composer State, Chrome & Popovers ----
+  let datePreviewSeq = 0;
+
   function formatMonthDay(iso) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(iso || '')) return iso || '';
     const [y, m, d] = iso.split('-').map(Number);
     const dt = new Date(Date.UTC(y, m - 1, d));
-    return new Intl.DateTimeFormat('en-US', {
-      month: 'short',
-      day: 'numeric',
-      timeZone: 'UTC',
-    }).format(dt);
+    return MONTH_DAY_FMT.format(dt);
   }
 
   function isTaskPrefix(trimmed) {
@@ -617,6 +691,7 @@
   }
 
   function clearDatePreview() {
+    datePreviewSeq += 1;
     state.composer.detectedDate = null;
     state.composer.detectedRecurrence = null;
   }
@@ -822,7 +897,7 @@
       }
     } else if (state.view === 'node') {
       leftStatus = `[[${state.nodeTarget || ''}]]`;
-      rightStatus = '↑ edit · tab nest · /today';
+      rightStatus = val === '' ? '/edit · /today' : '^c clear';
     } else if (state.view === 'tasks') {
       leftStatus = 'tasks';
       rightStatus = val === '' ? '/today · ⌘K search' : '↵ capture · ^c clear';
@@ -841,6 +916,8 @@
     state.composer.popoverIdx = 0;
     clearNode(els.composerPopover);
     els.composerPopover.hidden = true;
+    els.captureInput.setAttribute('aria-expanded', 'false');
+    els.captureInput.removeAttribute('aria-activedescendant');
     renderComposerChrome();
   }
 
@@ -849,19 +926,25 @@
     const items = state.composer.popoverItems;
     if (!items || items.length === 0) {
       els.composerPopover.hidden = true;
+      els.captureInput.setAttribute('aria-expanded', 'false');
+      els.captureInput.removeAttribute('aria-activedescendant');
       renderComposerChrome();
       return;
     }
     items.forEach((item, idx) => {
+      const selected = idx === state.composer.popoverIdx;
       els.composerPopover.appendChild(
         el(
           'button',
           {
+            id: `composer-opt-${idx}`,
             type: 'button',
-            className: `popover-item${idx === state.composer.popoverIdx ? ' is-selected' : ''}`,
+            role: 'option',
+            'aria-selected': selected ? 'true' : 'false',
+            className: `popover-item${selected ? ' is-selected' : ''}`,
             onMousedown: (e) => {
               e.preventDefault();
-              applyPopoverSelection(idx, e.type);
+              safeRun(applyPopoverSelection(idx, e.type));
             },
           },
           [
@@ -872,6 +955,8 @@
       );
     });
     els.composerPopover.hidden = false;
+    els.captureInput.setAttribute('aria-expanded', 'true');
+    els.captureInput.setAttribute('aria-activedescendant', `composer-opt-${state.composer.popoverIdx}`);
     renderComposerChrome();
   }
 
@@ -905,55 +990,59 @@
     return state.openTasksCache;
   }
 
+  function insertComposerToken(inserted) {
+    const val = els.captureInput.value;
+    const before = val.slice(0, state.composer.triggerStart);
+    const after = val.slice(els.captureInput.selectionStart ?? val.length);
+    els.captureInput.value = `${before}${inserted}${after}`;
+    const pos = before.length + inserted.length;
+    els.captureInput.setSelectionRange(pos, pos);
+    hideComposerPopover();
+    syncCaptureTextareaHeight();
+    els.captureInput.focus();
+    onComposerInputChange();
+  }
+
+  async function completeTaskByRef(refId, title) {
+    state.mutationInFlight += 1;
+    try {
+      await api('/api/tasks/toggle', {
+        method: 'POST',
+        body: JSON.stringify({ ref_id: refId }),
+      });
+      state.openTasksCache = state.openTasksCache.filter((t) => t.ref_id !== refId);
+      await Promise.all([refreshTaskBadge(), refreshCurrentView({ keepScroll: true })]);
+      await syncFingerprintQuietly();
+      setComposerNotice(`Completed: ${stripInternalRefs(title)}`);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      state.mutationInFlight = Math.max(0, state.mutationInFlight - 1);
+    }
+  }
+
   async function applyPopoverSelection(idx, keyOrEvent) {
     const item = state.composer.popoverItems[idx];
     if (!item) return;
     const kind = state.composer.popoverKind;
-    const val = els.captureInput.value;
 
     if (kind === 'wiki') {
-      const before = val.slice(0, state.composer.triggerStart);
-      const after = val.slice(els.captureInput.selectionStart ?? val.length);
-      const inserted = `[[${item.value}]] `;
-      els.captureInput.value = `${before}${inserted}${after}`;
-      const pos = before.length + inserted.length;
-      els.captureInput.setSelectionRange(pos, pos);
-      hideComposerPopover();
-      syncCaptureTextareaHeight();
-      els.captureInput.focus();
-      onComposerInputChange();
+      insertComposerToken(`[[${item.value}]] `);
       return;
     }
 
     if (kind === 'mention') {
-      const before = val.slice(0, state.composer.triggerStart);
-      const after = val.slice(els.captureInput.selectionStart ?? val.length);
       const inserted = item.isDailyDate
         ? `[[${item.value}]] `
         : item.value.includes(' ')
           ? `@[${item.value}] `
           : `@${item.value} `;
-      els.captureInput.value = `${before}${inserted}${after}`;
-      const pos = before.length + inserted.length;
-      els.captureInput.setSelectionRange(pos, pos);
-      hideComposerPopover();
-      syncCaptureTextareaHeight();
-      els.captureInput.focus();
-      onComposerInputChange();
+      insertComposerToken(inserted);
       return;
     }
 
     if (kind === 'tag') {
-      const before = val.slice(0, state.composer.triggerStart);
-      const after = val.slice(els.captureInput.selectionStart ?? val.length);
-      const inserted = `${item.value} `;
-      els.captureInput.value = `${before}${inserted}${after}`;
-      const pos = before.length + inserted.length;
-      els.captureInput.setSelectionRange(pos, pos);
-      hideComposerPopover();
-      syncCaptureTextareaHeight();
-      els.captureInput.focus();
-      onComposerInputChange();
+      insertComposerToken(`${item.value} `);
       return;
     }
 
@@ -970,16 +1059,20 @@
       syncCaptureTextareaHeight();
       clearDatePreview();
       if (item.isCreate) {
+        state.mutationInFlight += 1;
         try {
           await api('/api/notes', {
             method: 'POST',
             body: JSON.stringify({ title: item.value, body: '' }),
           });
           await refreshMetaAndSidebar();
+          await syncFingerprintQuietly();
           setComposerNotice(`Created [[${item.value}]]`);
         } catch (err) {
           showToast(err.message);
           return;
+        } finally {
+          state.mutationInFlight = Math.max(0, state.mutationInFlight - 1);
         }
       }
       await openNode(item.value);
@@ -991,21 +1084,7 @@
       els.captureInput.value = '';
       syncCaptureTextareaHeight();
       clearDatePreview();
-      state.mutationInFlight += 1;
-      try {
-        await api('/api/tasks/toggle', {
-          method: 'POST',
-          body: JSON.stringify({ ref_id: item.ref_id }),
-        });
-        state.openTasksCache = state.openTasksCache.filter((t) => t.ref_id !== item.ref_id);
-        await Promise.all([refreshTaskBadge(), refreshCurrentView({ keepScroll: true })]);
-        await syncFingerprintQuietly();
-        setComposerNotice(`Completed: ${item.title}`);
-      } catch (err) {
-        showToast(err.message);
-      } finally {
-        state.mutationInFlight = Math.max(0, state.mutationInFlight - 1);
-      }
+      await completeTaskByRef(item.ref_id, item.title);
       return;
     }
 
@@ -1013,13 +1092,6 @@
       hideComposerPopover();
       if (item.value === '/todo') {
         els.captureInput.value = '[ ] ';
-        syncCaptureTextareaHeight();
-        els.captureInput.focus();
-        onComposerInputChange();
-        return;
-      }
-      if (item.args && keyOrEvent === 'Tab') {
-        els.captureInput.value = `${item.value} `;
         syncCaptureTextareaHeight();
         els.captureInput.focus();
         onComposerInputChange();
@@ -1046,11 +1118,12 @@
       syncCaptureTextareaHeight();
       clearDatePreview();
       renderComposerChrome();
-      openDocByRelPath(item.rel_path);
+      await openDocByRelPath(item.rel_path);
     }
   }
 
   let liveSearchTimer = null;
+  let liveSearchSeq = 0;
 
   async function updateComposerAutocomplete() {
     const val = els.captureInput.value;
@@ -1062,10 +1135,12 @@
       const query = val.slice(1).trim();
       state.composer.popoverKind = 'search';
       window.clearTimeout(liveSearchTimer);
+      const seq = ++liveSearchSeq;
       liveSearchTimer = window.setTimeout(async () => {
         if (!els.captureInput.value.startsWith('?')) return;
         try {
           const data = await api(`/api/search?q=${encodeURIComponent(query)}&limit=8`);
+          if (seq !== liveSearchSeq || !els.captureInput.value.startsWith('?')) return;
           state.composer.popoverKind = 'search';
           state.composer.popoverItems = (data.results || []).map((r) => ({
             title: r.display,
@@ -1075,7 +1150,9 @@
           state.composer.popoverIdx = 0;
           renderComposerPopover();
         } catch {
-          hideComposerPopover();
+          if (seq === liveSearchSeq) {
+            hideComposerPopover();
+          }
         }
       }, 65);
       return;
@@ -1281,15 +1358,17 @@
       showToast('Nothing to undo');
       return;
     }
+    const rev = entry.expect_rev || entry.prev_rev || null;
+    const payload = {
+      rel_path: entry.rel_path,
+      content: entry.prev_content,
+      ...(rev ? { expect_rev: rev } : { create_only: true }),
+    };
     state.mutationInFlight += 1;
     try {
       await api('/api/doc', {
         method: 'PUT',
-        body: JSON.stringify({
-          rel_path: entry.rel_path,
-          content: entry.prev_content,
-          expect_rev: entry.expect_rev || entry.prev_rev || 'none',
-        }),
+        body: JSON.stringify(payload),
       });
       await Promise.all([
         refreshMetaAndSidebar(),
@@ -1374,30 +1453,14 @@
         words.every((w) => t.text.toLowerCase().includes(w)),
       );
       if (matches.length === 1) {
-        state.mutationInFlight += 1;
-        try {
-          await api('/api/tasks/toggle', {
-            method: 'POST',
-            body: JSON.stringify({ ref_id: matches[0].ref_id }),
-          });
-          state.openTasksCache = state.openTasksCache.filter(
-            (t) => t.ref_id !== matches[0].ref_id,
-          );
-          await Promise.all([refreshTaskBadge(), refreshCurrentView({ keepScroll: true })]);
-          await syncFingerprintQuietly();
-          setComposerNotice(`Completed: ${stripInternalRefs(matches[0].text)}`);
-        } catch (err) {
-          showToast(err.message);
-        } finally {
-          state.mutationInFlight = Math.max(0, state.mutationInFlight - 1);
-        }
+        await completeTaskByRef(matches[0].ref_id, matches[0].text);
         return true;
       }
       if (matches.length > 0) {
         els.captureInput.value = arg ? `/done ${arg}` : '/done ';
         syncCaptureTextareaHeight();
         els.captureInput.focus();
-        updateComposerAutocomplete();
+        safeRun(updateComposerAutocomplete());
         return true;
       }
       setComposerNotice('No matching open task');
@@ -1465,21 +1528,41 @@
         setDrawerOpen(true);
         return true;
       }
-      await api('/api/notebook', {
-        method: 'POST',
-        body: JSON.stringify({ name: arg, create: true }),
-      });
-      state.fingerprint = null;
-      state.openTasksCache = [];
-      await Promise.all([refreshMetaAndSidebar(), refreshTaskBadge()]);
-      await openDay(state.meta?.today);
+      await switchNotebook(arg, true);
       setComposerNotice(`Notebook: ${arg}`);
       return true;
     }
     return false;
   }
 
-  // ---- Task Row (Optimistic + Things 3 clean) ----
+  async function switchNotebook(name, create = false) {
+    state.mutationInFlight += 1;
+    try {
+      const meta = await api('/api/notebook', {
+        method: 'POST',
+        body: JSON.stringify({ name, create }),
+      });
+      state.notebook = meta.active_notebook || name;
+      state.fingerprint = null;
+      state.undoStack = [];
+      state.navHistory = [];
+      state.navIndex = -1;
+      state.composer.nestingTarget = null;
+      state.composer.editingEntry = null;
+      state.openTasksCache = [];
+      resetEditor();
+      setDrawerOpen(false);
+      await Promise.all([refreshMetaAndSidebar(), refreshTaskBadge()]);
+      await openDay(state.meta?.today);
+      await syncFingerprintQuietly();
+      renderComposerChrome();
+      return meta;
+    } finally {
+      state.mutationInFlight = Math.max(0, state.mutationInFlight - 1);
+    }
+  }
+
+  // ---- Task Row ----
   function renderTaskRow(task, options = {}) {
     const row = el('div', { className: `task-row${task.done ? ' is-done' : ''}` });
 
@@ -1567,7 +1650,7 @@
           type: 'button',
           className: 'source-link',
           textContent: task.rel_path.replace(/\.md$/, ''),
-          onClick: () => openDocByRelPath(task.rel_path),
+          onClick: () => safeRun(openDocByRelPath(task.rel_path)),
         }),
       );
     } else if (
@@ -1590,7 +1673,7 @@
 
   // ---- Plain-Markdown CAS Editor ----
   function renderEditorBlock(relPath, rev, initialContent, onSaved) {
-    if (state.editor.relPath !== relPath) {
+    if (state.editor.relPath !== relPath || (!state.editor.dirty && state.editor.rev !== rev)) {
       state.editor.relPath = relPath;
       state.editor.rev = rev;
       state.editor.draft = initialContent || '';
@@ -1640,7 +1723,7 @@
               className: 'accent-btn',
               textContent: 'Force save mine',
               onClick: () =>
-                saveEditor(relPath, state.editor.conflict?.latest_rev || null, onSaved),
+                safeRun(saveEditor(relPath, state.editor.conflict?.latest_rev || null, onSaved)),
             }),
           ]),
         ]),
@@ -1674,7 +1757,7 @@
       onKeydown: (e) => {
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
           e.preventDefault();
-          saveEditor(relPath, state.editor.rev || 'none', onSaved);
+          safeRun(saveEditor(relPath, state.editor.rev, onSaved));
         }
       },
     });
@@ -1699,7 +1782,7 @@
             type: 'button',
             className: 'accent-btn',
             textContent: 'Save (⌘S)',
-            onClick: () => saveEditor(relPath, state.editor.rev || 'none', onSaved),
+            onClick: () => safeRun(saveEditor(relPath, state.editor.rev, onSaved)),
           }),
         ]),
       ]),
@@ -1709,14 +1792,16 @@
   }
 
   async function saveEditor(relPath, expectRev, onSaved) {
+    const payload = {
+      rel_path: relPath,
+      content: state.editor.draft,
+      ...(expectRev ? { expect_rev: expectRev } : { create_only: true }),
+    };
+    state.mutationInFlight += 1;
     try {
       const res = await api('/api/doc', {
         method: 'PUT',
-        body: JSON.stringify({
-          rel_path: relPath,
-          content: state.editor.draft,
-          expect_rev: expectRev,
-        }),
+        body: JSON.stringify(payload),
       });
       state.editor.rev = res.rev;
       state.editor.dirty = false;
@@ -1725,13 +1810,16 @@
       state.editor.active = false;
       showToast(`Saved ${relPath}`);
       await onSaved();
+      await syncFingerprintQuietly();
     } catch (err) {
       if (err.status === 409) {
         state.editor.conflict = err.data || {};
-        refreshCurrentView({ preserveEditor: true });
+        safeRun(refreshCurrentView({ preserveEditor: true }));
       } else {
         showToast(err.message);
       }
+    } finally {
+      state.mutationInFlight = Math.max(0, state.mutationInFlight - 1);
     }
   }
 
@@ -1785,14 +1873,14 @@
           className: 'quiet-icon-btn',
           'aria-label': 'Previous day',
           textContent: '‹',
-          onClick: () => openDay(shiftDate(data.date, -1)),
+          onClick: () => safeRun(openDay(shiftDate(data.date, -1))),
         }),
         !isToday
           ? el('button', {
               type: 'button',
               className: 'quiet-btn',
               textContent: 'Today',
-              onClick: () => openDay(state.meta?.today),
+              onClick: () => safeRun(openDay(state.meta?.today)),
             })
           : null,
         el('button', {
@@ -1800,7 +1888,7 @@
           className: 'quiet-icon-btn',
           'aria-label': 'Next day',
           textContent: '›',
-          onClick: () => openDay(shiftDate(data.date, 1)),
+          onClick: () => safeRun(openDay(shiftDate(data.date, 1))),
         }),
         el('button', {
           type: 'button',
@@ -1809,7 +1897,7 @@
           onClick: () => {
             if (state.editor.active) resetEditor();
             else state.editor.active = true;
-            loadDayView();
+            safeRun(loadDayView());
           },
         }),
       ]),
@@ -1915,7 +2003,7 @@
               type: 'button',
               className: 'source-link',
               textContent: b.source_label,
-              onClick: () => openDocByRelPath(b.source_rel_path),
+              onClick: () => safeRun(openDocByRelPath(b.source_rel_path)),
             }),
           ]),
         ]);
@@ -1971,7 +2059,7 @@
               textContent: label,
               onClick: () => {
                 state.taskFilter = key;
-                loadTasksView();
+                safeRun(loadTasksView());
               },
             }),
           ),
@@ -1999,43 +2087,22 @@
     await loadPagesView();
   }
 
-  async function loadPagesView() {
+  let pagesFilterTimer = null;
+  let pagesSeq = 0;
+
+  async function fetchAndRenderPagesResults() {
+    const seq = ++pagesSeq;
     const data = await api(`/api/nodes?q=${encodeURIComponent(state.pagesFilter)}&limit=150`);
+    if (seq !== pagesSeq || state.view !== 'pages') return;
     const nodes = data.nodes || [];
 
-    clearNode(els.mainContent);
-    const filterInput = el('input', {
-      type: 'search',
-      className: 'line-input',
-      value: state.pagesFilter,
-      placeholder: 'Filter pages and #tags…',
-      'aria-label': 'Filter pages',
-      onInput: (e) => {
-        state.pagesFilter = e.target.value;
-        loadPagesView();
-      },
-    });
-
-    els.mainContent.appendChild(
-      el('header', { className: 'editorial-header' }, [
-        el('div', { className: 'title-cluster' }, [
-          el('h1', { className: 'page-title', textContent: 'Pages' }),
-          el('span', { className: 'page-date-sub', textContent: `${nodes.length} nodes` }),
-        ]),
-        el('div', { className: 'header-controls' }, [
-          el('button', {
-            type: 'button',
-            className: 'quiet-btn',
-            textContent: '+ New Page',
-            onClick: () => openCreateDialog('page'),
-          }),
-        ]),
-      ]),
-    );
-
-    els.mainContent.appendChild(filterInput);
-
-    const section = el('section', { className: 'stream-section' });
+    const countEl = document.getElementById('pages-view-count');
+    if (countEl) {
+      countEl.textContent = `${nodes.length} nodes`;
+    }
+    const section = document.getElementById('pages-view-results');
+    if (!section) return;
+    clearNode(section);
     if (nodes.length === 0) {
       section.appendChild(el('p', { className: 'empty-note', textContent: 'No matching pages.' }));
     } else {
@@ -2047,7 +2114,7 @@
             {
               type: 'button',
               className: 'page-index-row',
-              onClick: () => openNode(n.title),
+              onClick: () => safeRun(openNode(n.title)),
             },
             [
               el('span', {
@@ -2063,8 +2130,57 @@
       }
       section.appendChild(list);
     }
-    els.mainContent.appendChild(section);
     renderComposerChrome();
+  }
+
+  async function loadPagesView() {
+    const existingInput = document.getElementById('pages-filter-input');
+    const existingResults = document.getElementById('pages-view-results');
+    if (existingInput && existingResults) {
+      if (document.activeElement !== existingInput && existingInput.value !== state.pagesFilter) {
+        existingInput.value = state.pagesFilter;
+      }
+      await fetchAndRenderPagesResults();
+      return;
+    }
+
+    clearNode(els.mainContent);
+    const filterInput = el('input', {
+      id: 'pages-filter-input',
+      type: 'search',
+      className: 'line-input',
+      value: state.pagesFilter,
+      placeholder: 'Filter pages and #tags…',
+      'aria-label': 'Filter pages',
+      onInput: (e) => {
+        state.pagesFilter = e.target.value;
+        window.clearTimeout(pagesFilterTimer);
+        pagesFilterTimer = window.setTimeout(() => {
+          safeRun(fetchAndRenderPagesResults());
+        }, 60);
+      },
+    });
+
+    els.mainContent.appendChild(
+      el('header', { className: 'editorial-header' }, [
+        el('div', { className: 'title-cluster' }, [
+          el('h1', { className: 'page-title', textContent: 'Pages' }),
+          el('span', { id: 'pages-view-count', className: 'page-date-sub', textContent: '' }),
+        ]),
+        el('div', { className: 'header-controls' }, [
+          el('button', {
+            type: 'button',
+            className: 'quiet-btn',
+            textContent: '+ New Page',
+            onClick: () => openCreateDialog('page'),
+          }),
+        ]),
+      ]),
+    );
+
+    els.mainContent.appendChild(filterInput);
+    els.mainContent.appendChild(el('section', { id: 'pages-view-results', className: 'stream-section' }));
+    await fetchAndRenderPagesResults();
   }
 
   async function openNode(target) {
@@ -2091,7 +2207,7 @@
           onClick: () => {
             if (state.editor.active) resetEditor();
             else state.editor.active = true;
-            loadNodeView();
+            safeRun(loadNodeView());
           },
         }),
       );
@@ -2102,6 +2218,7 @@
           className: 'quiet-btn',
           textContent: 'Create Page',
           onClick: async () => {
+            state.mutationInFlight += 1;
             try {
               await api('/api/notes', {
                 method: 'POST',
@@ -2109,9 +2226,12 @@
               });
               await refreshMetaAndSidebar();
               await loadNodeView();
+              await syncFingerprintQuietly();
               showToast(`Created [[${n.title}]]`);
             } catch (err) {
               showToast(err.message);
+            } finally {
+              state.mutationInFlight = Math.max(0, state.mutationInFlight - 1);
             }
           },
         }),
@@ -2169,7 +2289,7 @@
               type: 'button',
               className: 'source-link',
               textContent: b.source_label,
-              onClick: () => openDocByRelPath(b.source_rel_path),
+              onClick: () => safeRun(openDocByRelPath(b.source_rel_path)),
             }),
           ]),
         ]);
@@ -2200,13 +2320,14 @@
               type: 'button',
               className: 'source-link',
               textContent: u.source_label,
-              onClick: () => openDocByRelPath(u.rel_path),
+              onClick: () => safeRun(openDocByRelPath(u.rel_path)),
             }),
             el('button', {
               type: 'button',
               className: 'quiet-btn',
               textContent: `Link [[${n.title}]]`,
               onClick: async () => {
+                state.mutationInFlight += 1;
                 try {
                   await api('/api/node/link-unlinked', {
                     method: 'POST',
@@ -2218,9 +2339,12 @@
                     }),
                   });
                   showToast(`Linked mention in ${u.source_label}`);
-                  await loadNodeView();
+                  await Promise.all([refreshMetaAndSidebar(), loadNodeView()]);
+                  await syncFingerprintQuietly();
                 } catch (err) {
                   showToast(err.message);
+                } finally {
+                  state.mutationInFlight = Math.max(0, state.mutationInFlight - 1);
                 }
               },
             }),
@@ -2269,6 +2393,9 @@
   async function refreshMetaAndSidebar() {
     const meta = await api('/api/meta');
     state.meta = meta;
+    if (!state.notebook) {
+      state.notebook = meta.active_notebook;
+    }
     els.authView.hidden = true;
     els.mainContent.hidden = false;
     els.captureDock.hidden = false;
@@ -2309,7 +2436,7 @@
             className: 'drawer-page-item',
             onClick: () => {
               setDrawerOpen(false);
-              openNode(n.title);
+              safeRun(openNode(n.title));
             },
           },
           [
@@ -2370,8 +2497,15 @@
           state.fingerprint = st.fingerprint;
         }
       }
-    } catch {
-      // ignore transient errors
+    } catch (err) {
+      if (err?.message === 'unauthorized') {
+        stopPolling();
+        els.syncPill.textContent = 'Locked';
+        els.syncPill.classList.add('is-stale');
+      } else {
+        els.syncPill.textContent = 'Offline';
+        els.syncPill.classList.add('is-stale');
+      }
     } finally {
       state.syncInFlight = false;
     }
@@ -2379,6 +2513,7 @@
 
   // ---- Search Modal (Keyboard navigable ↑ / ↓ / Enter) ----
   let searchTimer = null;
+  let searchModalSeq = 0;
 
   function openSearchModal() {
     setDrawerOpen(false);
@@ -2387,7 +2522,7 @@
     }
     els.searchDialogInput.focus();
     els.searchDialogInput.select();
-    runSearchQuery(els.searchDialogInput.value);
+    safeRun(runSearchQuery(els.searchDialogInput.value));
   }
 
   function renderSearchResults() {
@@ -2407,7 +2542,7 @@
             className: `search-hit${idx === state.searchSelectedIdx ? ' is-selected' : ''}`,
             onClick: () => {
               els.searchDialog.close();
-              openDocByRelPath(r.rel_path);
+              safeRun(openDocByRelPath(r.rel_path));
             },
           },
           [
@@ -2423,13 +2558,17 @@
   }
 
   async function runSearchQuery(q) {
+    const seq = ++searchModalSeq;
     try {
       const data = await api(`/api/search?q=${encodeURIComponent(q)}&limit=18`);
+      if (seq !== searchModalSeq || !els.searchDialog.open) return;
       state.searchHits = data.results || [];
       state.searchSelectedIdx = 0;
       renderSearchResults();
     } catch (err) {
-      showToast(err.message);
+      if (err?.message !== 'unauthorized') {
+        showToast(err.message);
+      }
     }
   }
 
@@ -2469,9 +2608,10 @@
       return;
     }
 
-    // 2. Inline Slack-style edit of last note
+    // 2. Inline edit of last note
     if (state.composer.editingEntry) {
       const edit = state.composer.editingEntry;
+      const prevDraft = raw;
       const replacement = `${edit.prefix}${text}`;
       els.captureInput.value = '';
       syncCaptureTextareaHeight();
@@ -2493,6 +2633,10 @@
         await syncFingerprintQuietly();
         setComposerNotice('Updated');
       } catch (err) {
+        state.composer.editingEntry = edit;
+        els.captureInput.value = prevDraft;
+        syncCaptureTextareaHeight();
+        renderComposerChrome();
         showToast(err.message);
       } finally {
         state.mutationInFlight = Math.max(0, state.mutationInFlight - 1);
@@ -2580,6 +2724,7 @@
       await syncFingerprintQuietly();
     } catch (err) {
       els.captureInput.value = text;
+      syncCaptureTextareaHeight();
       onComposerInputChange();
       showToast(err.message);
     } finally {
@@ -2598,9 +2743,9 @@
     btn.addEventListener('click', () => {
       setDrawerOpen(false);
       const v = btn.dataset.view;
-      if (v === 'today') openDay(state.meta?.today);
-      else if (v === 'tasks') openTasksView();
-      else if (v === 'pages') openPagesView();
+      if (v === 'today') safeRun(openDay(state.meta?.today));
+      else if (v === 'tasks') safeRun(openTasksView());
+      else if (v === 'pages') safeRun(openPagesView());
     });
   }
 
@@ -2610,7 +2755,7 @@
 
   els.searchDialogInput.addEventListener('input', () => {
     window.clearTimeout(searchTimer);
-    searchTimer = window.setTimeout(() => runSearchQuery(els.searchDialogInput.value), 80);
+    searchTimer = window.setTimeout(() => safeRun(runSearchQuery(els.searchDialogInput.value)), 80);
   });
 
   els.searchDialogInput.addEventListener('keydown', (e) => {
@@ -2628,7 +2773,7 @@
       e.preventDefault();
       const hit = state.searchHits[state.searchSelectedIdx];
       els.searchDialog.close();
-      openDocByRelPath(hit.rel_path);
+      safeRun(openDocByRelPath(hit.rel_path));
     }
   });
 
@@ -2643,24 +2788,24 @@
     if (!val) return;
     try {
       if (state.pendingCreateMode === 'notebook') {
-        await api('/api/notebook', {
-          method: 'POST',
-          body: JSON.stringify({ name: val, create: true }),
-        });
         els.newItemDialog.close();
-        state.fingerprint = null;
-        await Promise.all([refreshMetaAndSidebar(), refreshTaskBadge()]);
-        await openDay(state.meta?.today);
+        await switchNotebook(val, true);
         showToast(`Notebook: ${val}`);
       } else {
-        await api('/api/notes', {
-          method: 'POST',
-          body: JSON.stringify({ title: val, body: '' }),
-        });
-        els.newItemDialog.close();
-        await refreshMetaAndSidebar();
-        await openNode(val);
-        showToast(`Created [[${val}]]`);
+        state.mutationInFlight += 1;
+        try {
+          await api('/api/notes', {
+            method: 'POST',
+            body: JSON.stringify({ title: val, body: '' }),
+          });
+          els.newItemDialog.close();
+          await refreshMetaAndSidebar();
+          await openNode(val);
+          await syncFingerprintQuietly();
+          showToast(`Created [[${val}]]`);
+        } finally {
+          state.mutationInFlight = Math.max(0, state.mutationInFlight - 1);
+        }
       }
     } catch (err) {
       showToast(err.message);
@@ -2668,16 +2813,10 @@
   });
 
   els.notebookSelect.addEventListener('change', async () => {
+    const selected = els.notebookSelect.value;
     try {
-      await api('/api/notebook', {
-        method: 'POST',
-        body: JSON.stringify({ name: els.notebookSelect.value, create: false }),
-      });
-      state.fingerprint = null;
-      setDrawerOpen(false);
-      await Promise.all([refreshMetaAndSidebar(), refreshTaskBadge()]);
-      await openDay(state.meta?.today);
-      showToast(`Notebook: ${els.notebookSelect.value}`);
+      await switchNotebook(selected, false);
+      showToast(`Notebook: ${selected}`);
     } catch (err) {
       showToast(err.message);
       if (state.meta) els.notebookSelect.value = state.meta.active_notebook;
@@ -2795,24 +2934,34 @@
       (trimmed.startsWith('/') && !trimmed.startsWith('//')) ||
       trimmed.startsWith('?') ||
       trimmed.includes('\n') ||
-      state.composer.literalDates
+      state.composer.literalDates ||
+      Boolean(state.composer.editingEntry)
     ) {
       clearDatePreview();
       renderComposerChrome();
       return;
     }
     window.clearTimeout(previewTimer);
+    const seq = ++datePreviewSeq;
     previewTimer = window.setTimeout(async () => {
       try {
         const res = await api('/api/date-preview', {
           method: 'POST',
           body: JSON.stringify({ text: els.captureInput.value }),
         });
-        if (state.composer.literalDates) return;
+        if (
+          seq !== datePreviewSeq ||
+          state.composer.literalDates ||
+          state.composer.editingEntry
+        ) {
+          return;
+        }
         state.composer.detectedRecurrence = res.recurrence || null;
         state.composer.detectedDate = res.recurrence ? null : (res.date || null);
       } catch {
-        clearDatePreview();
+        if (seq === datePreviewSeq) {
+          clearDatePreview();
+        }
       }
       renderComposerChrome();
     }, 80);
@@ -2859,7 +3008,7 @@
       }
       if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
         e.preventDefault();
-        applyPopoverSelection(state.composer.popoverIdx, e.key);
+        safeRun(applyPopoverSelection(state.composer.popoverIdx, e.key));
         return;
       }
       if (e.key === 'Escape') {
@@ -2903,13 +3052,13 @@
       return;
     }
 
-    // Shift+Enter inserts smart nested bullet (like CLI KeyEvent::Newline); Enter submits
+    // Shift+Enter inserts smart nested bullet; Enter submits
     if (e.key === 'Enter') {
       e.preventDefault();
       if (e.shiftKey) {
         insertNewlineSmart();
       } else {
-        submitComposer();
+        safeRun(submitComposer());
       }
       return;
     }
@@ -2940,7 +3089,7 @@
       return;
     }
 
-    // Slack-style ↑ on empty composer to edit last entry on current day
+    // ↑ on empty composer edits the last entry on the current day
     if (e.key === 'ArrowUp' && els.captureInput.value === '' && !state.composer.editingEntry) {
       if (state.view === 'today' && state.dayData && state.dayData.entries?.length > 0) {
         const noteEntries = state.dayData.entries.filter((ent) => !isStandaloneCheckboxEntry(ent.body));
@@ -3023,18 +3172,39 @@
 
   els.captureForm.addEventListener('submit', (e) => {
     e.preventDefault();
-    submitComposer();
+    safeRun(submitComposer());
   });
 
-  els.authForm.addEventListener('submit', (e) => {
+  els.authForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const tok = els.authTokenInput.value.trim();
-    if (tok) {
-      window.location.href = `/?token=${encodeURIComponent(tok)}`;
+    if (!tok) return;
+    try {
+      await api('/api/auth', {
+        method: 'POST',
+        body: JSON.stringify({ token: tok }),
+      });
+      els.authTokenInput.value = '';
+      await bootstrapSession();
+    } catch (err) {
+      if (err.message === 'unauthorized') {
+        showToast('Invalid session token');
+      } else {
+        showToast(err.message);
+      }
     }
   });
 
-  // Global keyboard shortcuts + Blink-style "type anywhere to capture"
+  function isAnyModalOpen() {
+    return Boolean(
+      els.searchDialog.open ||
+        els.newItemDialog.open ||
+        !els.authView.hidden ||
+        state.drawerOpen,
+    );
+  }
+
+  // Global keyboard shortcuts and type-to-capture
   document.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
@@ -3047,15 +3217,27 @@
       setDrawerOpen(!state.drawerOpen);
       return;
     }
+    const active = document.activeElement;
+    const tag = active?.tagName;
+    const isTyping =
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      Boolean(active?.isContentEditable);
+    const isTypingElsewhere = isTyping && active !== els.captureInput;
+
     if (
       (e.metaKey || e.ctrlKey) &&
       e.key.toLowerCase() === 'z' &&
       !e.shiftKey &&
+      !isTypingElsewhere &&
+      !isAnyModalOpen() &&
       !state.editor.active &&
+      !state.composer.editingEntry &&
       els.captureInput.value === ''
     ) {
       e.preventDefault();
-      executeUndo();
+      safeRun(executeUndo());
       return;
     }
     if (e.key === 'Escape') {
@@ -3065,19 +3247,16 @@
       }
       if (state.editor.active && !state.editor.dirty) {
         resetEditor();
-        refreshCurrentView();
+        safeRun(refreshCurrentView());
         return;
       }
     }
 
-    const active = document.activeElement;
-    const tag = active?.tagName;
-    const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-    if (isTyping || els.searchDialog.open || els.newItemDialog.open || state.drawerOpen) {
+    if (isTyping || isAnyModalOpen()) {
       return;
     }
 
-    // Type anywhere without clicking: any printable key focuses the capture capsule
+    // Type anywhere without clicking: any printable key focuses the capture input
     if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1) {
       els.captureInput.focus();
     }
@@ -3087,21 +3266,27 @@
     pollSync();
   });
 
-  async function init() {
-    setupDialog(els.searchDialog);
-    setupDialog(els.newItemDialog);
+  async function bootstrapSession() {
     try {
       await refreshMetaAndSidebar();
       const [st] = await Promise.all([api('/api/state'), refreshTaskBadge()]);
       state.fingerprint = st.fingerprint;
+      els.syncPill.textContent = 'Synced';
+      els.syncPill.classList.remove('is-stale');
       await openDay(state.meta.today);
-      window.setInterval(pollSync, 2000);
+      startPolling();
       els.captureInput.focus();
     } catch (err) {
       if (err.message !== 'unauthorized') {
         showToast(err.message);
       }
     }
+  }
+
+  async function init() {
+    setupDialog(els.searchDialog);
+    setupDialog(els.newItemDialog);
+    await bootstrapSession();
   }
 
   init();

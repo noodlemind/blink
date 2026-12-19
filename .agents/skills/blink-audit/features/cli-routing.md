@@ -2,8 +2,8 @@
 
 ## Sub-features
 - Bare-word recall vs quoted/`+`/`++` capture (`resolve_route`)
-- `--` end-of-options guard and global `--home` / `--notebook` / `--json` / `--batch` flags
-- `todo` / `task` / `todos` / `tasks` CLI shorthands
+- `--` end-of-options guard and global `--home` / `--notebook` / `--json` / `--batch` / `--port` / `--no-open` flags
+- Registered `COMMANDS` in `blink/src/cli/route.rs`: `block`, `meet`, `recent`, `todo`, `todos`, `task`, `tasks`, `search`, `find`, `version`, `get`, `open`, `note`, `nodes`, `backlinks`, `promote`, `flush`, `doctor`, `reindex`, `bench`, `home`, `doc`, `ext`, `web`, `serve`, `help`
 - `blink open <query>` blocking GUI editor launch (`$VISUAL` / `$EDITOR`) & conflict recovery
 - `blink block` stdin/editor capture & `blink doctor [--verify] [--json]`
 - External extensions (`blink ext <name>`) forwarding `--home` & `--notebook`
@@ -19,7 +19,7 @@
 - `blink/src/cli/ext.rs`
 
 ## How to reach it
-Invoke `blink` with arguments from a shell (`blink "note"`, `blink ++ words`, `blink search query`, `blink open topic`, `blink doctor --verify --json`, `blink ext <name>`).
+Invoke `blink` with arguments from a shell (`blink "note"`, `blink ++ words`, `blink search query`, `blink open topic`, `blink doctor --verify --json`, `blink web`, `blink ext <name>`).
 
 ## Driving it
 ```bash

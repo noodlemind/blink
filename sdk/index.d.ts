@@ -81,7 +81,7 @@ export declare class BlinkError extends Error {
 }
 
 export interface BlinkClientOptions {
-  binary?: string;
+  binary?: string | null;
   home?: string;
   cacheDir?: string;
   notebook?: string;
@@ -110,6 +110,8 @@ export interface SearchOptions extends CommandOptions {
   limit?: number;
   explain?: boolean;
   noIndex?: boolean;
+  where?: WhereFilterInput;
+  prefix?: string;
 }
 
 export interface SearchMatch {
@@ -422,6 +424,7 @@ export interface BlinkDocNamespace {
     target: string,
     options?: DocLinksOptions,
   ): Promise<DocOkEnvelope<DocLinksData>>;
+  graph(options: DocGraphOptions & { format: 'text' }): Promise<string>;
   graph(options?: DocGraphOptions): Promise<DocOkEnvelope<DocGraphData>>;
   path(
     from: string,
@@ -450,6 +453,14 @@ export declare class BlinkClient {
   constructor(options?: BlinkClientOptions);
   version(): Promise<string>;
   capture(text: string, options?: CommandOptions): Promise<NoteRef>;
+  search(
+    query: string,
+    options: SearchOptions & { where: WhereFilterInput },
+  ): Promise<DocSummary[]>;
+  search(
+    query: string,
+    options: SearchOptions & { prefix: string },
+  ): Promise<DocSummary[]>;
   search(query: string, options?: SearchOptions): Promise<SearchMatch[]>;
   doctor(options?: DoctorOptions): Promise<DoctorReport>;
   reindex(options?: CommandOptions): Promise<string>;

@@ -247,10 +247,7 @@ pub fn run_doc_command(engine: &Blink, args: &[String], opts: &CliOptions) -> Re
                         )
                     })?
                     .to_string();
-                let json_rev = v
-                    .get("expect_rev")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                let json_rev = parse_optional_json_str(&v, "expect_rev", cmd, nb)?;
                 let json_create = v
                     .get("create_only")
                     .and_then(Value::as_bool)
@@ -357,10 +354,7 @@ pub fn run_doc_command(engine: &Blink, args: &[String], opts: &CliOptions) -> Re
                     let parsed = parse_json_prop_ops(cmd, nb, ops_val)?;
                     prop_ops.extend(parsed);
                 }
-                let json_rev = v
-                    .get("expect_rev")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                let json_rev = parse_optional_json_str(&v, "expect_rev", cmd, nb)?;
                 let rev =
                     merge_required_rev(cmd, nb, opts.expect_rev.as_deref(), json_rev.as_deref())?;
                 let body = v
@@ -428,8 +422,9 @@ pub fn run_doc_command(engine: &Blink, args: &[String], opts: &CliOptions) -> Re
                 let v: Value = serde_json::from_str(&raw).map_err(|e| {
                     CliError::invalid_input(cmd, nb, format!("invalid stdin JSON: {e}"))
                 })?;
-                let json_rev = v.get("expect_rev").and_then(Value::as_str);
-                let expect_rev = merge_required_rev(cmd, nb, opts.expect_rev.as_deref(), json_rev)?;
+                let json_rev = parse_optional_json_str(&v, "expect_rev", cmd, nb)?;
+                let expect_rev =
+                    merge_required_rev(cmd, nb, opts.expect_rev.as_deref(), json_rev.as_deref())?;
                 let new_path = opts
                     .to
                     .clone()
@@ -538,6 +533,13 @@ pub fn run_doc_command(engine: &Blink, args: &[String], opts: &CliOptions) -> Re
         }
         "list" => {
             let cmd = "doc.list";
+            if !rest.is_empty() {
+                return Err(CliError::usage(
+                    cmd,
+                    nb,
+                    "unexpected extra arguments: usage: blink doc list [--where k=v] [--prefix p] [--limit n]",
+                ));
+            }
             let docs = engine
                 .query_docs(
                     None,
@@ -788,6 +790,13 @@ pub fn run_doc_command(engine: &Blink, args: &[String], opts: &CliOptions) -> Re
             match trail_op {
                 "append" => {
                     let cmd = "doc.trail.append";
+                    if rest.len() > 2 {
+                        return Err(CliError::usage(
+                            cmd,
+                            nb,
+                            "unexpected extra arguments: usage: blink doc trail append <target>",
+                        ));
+                    }
                     let target = rest.get(1).ok_or_else(|| {
                         CliError::usage(cmd, nb, "usage: blink doc trail append <target>")
                     })?;
@@ -853,6 +862,13 @@ pub fn run_doc_command(engine: &Blink, args: &[String], opts: &CliOptions) -> Re
                 }
                 "show" => {
                     let cmd = "doc.trail.show";
+                    if rest.len() > 2 {
+                        return Err(CliError::usage(
+                            cmd,
+                            nb,
+                            "unexpected extra arguments: usage: blink doc trail show [target]",
+                        ));
+                    }
                     let target = rest.get(1).map(String::as_str);
                     let events = engine
                         .show_trail(target)
@@ -880,6 +896,13 @@ pub fn run_doc_command(engine: &Blink, args: &[String], opts: &CliOptions) -> Re
         }
         "notebooks" => {
             let cmd = "doc.notebooks";
+            if !rest.is_empty() {
+                return Err(CliError::usage(
+                    cmd,
+                    nb,
+                    "unexpected extra arguments: usage: blink doc notebooks",
+                ));
+            }
             let list = engine
                 .list_notebooks()
                 .map_err(|e| CliError::io(cmd, nb, e.to_string()))?;
@@ -988,6 +1011,16 @@ pub fn run_batch(home: PathBuf, default_notebook: Option<&str>) -> Result<i32, C
             }
         };
 
+        if req.notebook.as_deref().is_some_and(|n| n.trim().is_empty()) {
+            let err = CliError::invalid_input(
+                &req.op,
+                default_notebook.unwrap_or("active"),
+                "`notebook` cannot be empty",
+            );
+            println!("{}", format_json_err(&err, req.id.as_ref()));
+            worst_exit = pick_worse_exit(worst_exit, err.exit_code());
+            continue;
+        }
         let nb_key = req
             .notebook
             .as_deref()
@@ -1019,7 +1052,9 @@ pub fn run_batch(home: PathBuf, default_notebook: Option<&str>) -> Result<i32, C
                 }
             }
         }
-        let engine = engines.get(&nb_key).expect("inserted above");
+        let Some(engine) = engines.get(&nb_key) else {
+            continue;
+        };
         match exec_batch_op(engine, &req.op, &req.args) {
             Ok((cmd, data)) => {
                 println!(
@@ -1050,12 +1085,12 @@ fn exec_batch_op(engine: &Blink, op: &str, args: &Value) -> Result<(String, Valu
                 .get("content")
                 .and_then(Value::as_str)
                 .ok_or_else(|| CliError::invalid_input(cmd, nb, "put requires `args.content`"))?;
-            let raw_rev = args.get("expect_rev").and_then(Value::as_str);
+            let raw_rev = parse_optional_json_str(args, "expect_rev", cmd, nb)?;
             let create_only = args
                 .get("create_only")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let (exp, create) = resolve_put_rev(cmd, nb, raw_rev, None, create_only)?;
+            let (exp, create) = resolve_put_rev(cmd, nb, raw_rev.as_deref(), None, create_only)?;
             let receipt = engine
                 .put_file(Path::new(path), content, exp.as_deref(), create)
                 .map_err(|e| CliError::from_core(cmd, nb, &e))?;
@@ -1100,11 +1135,7 @@ fn exec_batch_op(engine: &Blink, op: &str, args: &Value) -> Result<(String, Valu
                 .get("target")
                 .and_then(Value::as_str)
                 .ok_or_else(|| CliError::invalid_input(cmd, nb, "amend requires `args.target`"))?;
-            let expect_rev = args
-                .get("expect_rev")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| CliError::usage(cmd, nb, "amend requires `args.expect_rev`"))?;
+            let expect_rev = parse_required_json_str(args, "expect_rev", cmd, nb)?;
             let prop_ops = if let Some(ops_val) = args.get("prop_ops") {
                 parse_json_prop_ops(cmd, nb, ops_val)?
             } else {
@@ -1149,12 +1180,7 @@ fn exec_batch_op(engine: &Blink, op: &str, args: &Value) -> Result<(String, Valu
                     CliError::invalid_input(cmd, nb, "supersede requires `args.old_target`")
                 })?
                 .to_string();
-            let expect_rev = args
-                .get("expect_rev")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| CliError::usage(cmd, nb, "supersede requires `args.expect_rev`"))?
-                .to_string();
+            let expect_rev = parse_required_json_str(args, "expect_rev", cmd, nb)?.to_string();
             let new_path = args
                 .get("new_path")
                 .and_then(Value::as_str)
@@ -1204,11 +1230,7 @@ fn exec_batch_op(engine: &Blink, op: &str, args: &Value) -> Result<(String, Valu
                 .get("target")
                 .and_then(Value::as_str)
                 .ok_or_else(|| CliError::invalid_input(cmd, nb, "retire requires `args.target`"))?;
-            let expect_rev = args
-                .get("expect_rev")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| CliError::usage(cmd, nb, "retire requires `args.expect_rev`"))?;
+            let expect_rev = parse_required_json_str(args, "expect_rev", cmd, nb)?;
             let receipt = engine
                 .retire_doc(
                     target,
@@ -1256,7 +1278,7 @@ fn exec_batch_op(engine: &Blink, op: &str, args: &Value) -> Result<(String, Valu
                     u32::try_from(n).unwrap_or(u32::MAX)
                 }
             };
-            let filters = parse_batch_filters(args.get("where"));
+            let filters = parse_batch_filters(args.get("where"), cmd, nb)?;
             let docs = engine
                 .query_docs(query, &filters, prefix, limit)
                 .map_err(|e| CliError::from_boxed(cmd, nb, e))?;
@@ -1293,7 +1315,7 @@ fn exec_batch_op(engine: &Blink, op: &str, args: &Value) -> Result<(String, Valu
                 .get("prefix")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let where_filters = parse_batch_filters(args.get("where"));
+            let where_filters = parse_batch_filters(args.get("where"), cmd, nb)?;
             let orphans = args
                 .get("orphans")
                 .and_then(Value::as_bool)
@@ -1707,31 +1729,112 @@ fn json_to_yaml_value(v: &Value) -> YamlValue {
     }
 }
 
-fn parse_batch_filters(val: Option<&Value>) -> Vec<(String, String)> {
+fn parse_optional_json_str(
+    val: &Value,
+    field: &str,
+    cmd: &str,
+    nb: &str,
+) -> Result<Option<String>, CliError> {
+    match val.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(CliError::invalid_input(
+            cmd,
+            nb,
+            format!("`{field}` must be a string"),
+        )),
+    }
+}
+
+fn parse_required_json_str<'a>(
+    args: &'a Value,
+    field: &str,
+    cmd: &str,
+    nb: &str,
+) -> Result<&'a str, CliError> {
+    match args.get(field) {
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.as_str()),
+        Some(Value::String(_)) | None | Some(Value::Null) => Err(CliError::usage(
+            cmd,
+            nb,
+            format!("{cmd} requires `args.{field}`"),
+        )),
+        Some(_) => Err(CliError::invalid_input(
+            cmd,
+            nb,
+            format!("`args.{field}` must be a string"),
+        )),
+    }
+}
+
+fn parse_batch_filters(
+    val: Option<&Value>,
+    cmd: &str,
+    nb: &str,
+) -> Result<Vec<(String, String)>, CliError> {
     let Some(v) = val else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     if let Some(obj) = v.as_object() {
         for (k, val) in obj {
+            if k.trim().is_empty() {
+                return Err(CliError::invalid_input(
+                    cmd,
+                    nb,
+                    "`args.where` keys cannot be empty",
+                ));
+            }
             let s = match val {
                 Value::String(s) => s.clone(),
                 Value::Bool(b) => b.to_string(),
                 Value::Number(n) => n.to_string(),
-                _ => continue,
+                _ => {
+                    return Err(CliError::invalid_input(
+                        cmd,
+                        nb,
+                        format!("`args.where.{k}` must be a string, number, or boolean"),
+                    ));
+                }
             };
             out.push((k.clone(), s));
         }
     } else if let Some(arr) = v.as_array() {
         for item in arr {
-            if let Some(raw) = item.as_str() {
-                if let Some((k, val)) = raw.split_once('=') {
-                    out.push((k.trim().to_string(), val.trim().to_string()));
-                }
+            let Some(raw) = item.as_str() else {
+                return Err(CliError::invalid_input(
+                    cmd,
+                    nb,
+                    "`args.where` array entries must be `key=value` strings",
+                ));
+            };
+            let Some((k, val)) = raw.split_once('=') else {
+                return Err(CliError::invalid_input(
+                    cmd,
+                    nb,
+                    format!("`args.where` entry `{raw}` must be `key=value`"),
+                ));
+            };
+            if k.trim().is_empty() {
+                return Err(CliError::invalid_input(
+                    cmd,
+                    nb,
+                    "`args.where` keys cannot be empty",
+                ));
             }
+            out.push((k.trim().to_string(), val.trim().to_string()));
         }
+    } else {
+        return Err(CliError::invalid_input(
+            cmd,
+            nb,
+            "`args.where` must be an object or array of `key=value` strings",
+        ));
     }
-    out
+    Ok(out)
 }
 
 pub fn split_query_and_kv_filters(
@@ -1821,27 +1924,37 @@ fn parse_kinds_arg(args: &Value) -> Vec<String> {
 }
 
 fn parse_direction_arg(args: &Value, cmd: &str, nb: &str) -> Result<GraphDirection, CliError> {
-    match args.get("direction").and_then(Value::as_str) {
-        None => Ok(GraphDirection::Both),
-        Some(raw) => GraphDirection::parse(raw).ok_or_else(|| {
+    match args.get("direction") {
+        None | Some(Value::Null) => Ok(GraphDirection::Both),
+        Some(Value::String(raw)) => GraphDirection::parse(raw).ok_or_else(|| {
             CliError::invalid_input(
                 cmd,
                 nb,
                 format!("invalid `direction` `{raw}` (expected in|out|both)"),
             )
         }),
+        Some(_) => Err(CliError::invalid_input(
+            cmd,
+            nb,
+            "`args.direction` must be a string (in|out|both)",
+        )),
     }
 }
 
 fn parse_format_arg(args: &Value, cmd: &str, nb: &str) -> Result<GraphFormat, CliError> {
-    match args.get("format").and_then(Value::as_str) {
-        None => Ok(GraphFormat::Json),
-        Some(raw) => GraphFormat::parse(raw).ok_or_else(|| {
+    match args.get("format") {
+        None | Some(Value::Null) => Ok(GraphFormat::Json),
+        Some(Value::String(raw)) => GraphFormat::parse(raw).ok_or_else(|| {
             CliError::invalid_input(
                 cmd,
                 nb,
                 format!("invalid `format` `{raw}` (expected json|mermaid|dot|text)"),
             )
         }),
+        Some(_) => Err(CliError::invalid_input(
+            cmd,
+            nb,
+            "`args.format` must be a string (json|mermaid|dot|text)",
+        )),
     }
 }

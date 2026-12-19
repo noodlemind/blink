@@ -51,10 +51,9 @@ fn run() -> i32 {
             Err(_) => return 1,
         }
 
-        let line = match String::from_utf8(std::mem::take(&mut raw_buf)) {
+        let line = match std::str::from_utf8(&raw_buf) {
             Ok(s) => s,
-            Err(e) => {
-                raw_buf = e.into_bytes();
+            Err(_) => {
                 let err_resp = jsonrpc_error(Value::Null, -32700, "invalid UTF-8 JSON-RPC input");
                 let _ = write_json_line(&mut writer, &err_resp);
                 continue;
@@ -74,23 +73,69 @@ fn run() -> i32 {
             }
         };
 
-        let id = msg.get("id").cloned();
-        let Some(method) = msg.get("method").and_then(Value::as_str) else {
-            if let Some(req_id) = id {
-                let _ = write_json_line(
+        let Some(obj) = msg.as_object() else {
+            if write_json_line(
+                &mut writer,
+                &jsonrpc_error(Value::Null, -32600, "JSON-RPC request must be an object"),
+            )
+            .is_err()
+            {
+                return 1;
+            }
+            continue;
+        };
+
+        let raw_id = obj.get("id").cloned();
+        let req_id_for_err = match &raw_id {
+            Some(v) if matches!(v, Value::String(_) | Value::Number(_) | Value::Null) => v.clone(),
+            Some(_) => {
+                if write_json_line(
                     &mut writer,
-                    &jsonrpc_error(req_id, -32600, "missing JSON-RPC `method`"),
-                );
+                    &jsonrpc_error(Value::Null, -32600, "invalid JSON-RPC `id` type"),
+                )
+                .is_err()
+                {
+                    return 1;
+                }
+                continue;
+            }
+            None => Value::Null,
+        };
+
+        if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            if write_json_line(
+                &mut writer,
+                &jsonrpc_error(
+                    req_id_for_err,
+                    -32600,
+                    "missing or invalid `jsonrpc` version (expected \"2.0\")",
+                ),
+            )
+            .is_err()
+            {
+                return 1;
+            }
+            continue;
+        }
+
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            if write_json_line(
+                &mut writer,
+                &jsonrpc_error(req_id_for_err, -32600, "missing JSON-RPC `method`"),
+            )
+            .is_err()
+            {
+                return 1;
             }
             continue;
         };
 
         // Notifications have no `id` and must not emit a response.
-        let Some(req_id) = id else {
+        let Some(req_id) = raw_id else {
             continue;
         };
 
-        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+        let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
         let response = handle_request(
             req_id,
             method,
@@ -132,13 +177,19 @@ fn handle_request(
         "ping" => jsonrpc_ok(id, json!({})),
         "tools/list" => jsonrpc_ok(id, json!({ "tools": tool_definitions() })),
         "tools/call" => {
+            if !params.is_object() {
+                return jsonrpc_error(id, -32602, "`params` must be an object");
+            }
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return jsonrpc_error(id, -32602, "tools/call requires string `params.name`");
             };
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let args = match params.get("arguments") {
+                None => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return jsonrpc_error(id, -32602, "`params.arguments` must be an object");
+                }
+            };
             match call_tool(name, &args, home, default_nb, engines) {
                 Ok(payload) => {
                     let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
@@ -383,15 +434,9 @@ fn call_tool(
         "blink_doc_list" | "blink_doc_search" => {
             let query = args.get("query").and_then(Value::as_str);
             let prefix = args.get("prefix").and_then(Value::as_str);
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
-                .unwrap_or(if name == "blink_doc_list" { 50 } else { 20 });
-            if limit == 0 {
-                return Err(tool_error("E_INVALID_INPUT", nb, "`limit` must be >= 1"));
-            }
-            let filters = parse_filters(args.get("where"));
+            let default_limit = if name == "blink_doc_list" { 50 } else { 20 };
+            let limit = parse_pos_u32(args.get("limit"), "limit", nb, default_limit)?;
+            let filters = parse_filters(args.get("where"), nb)?;
             let docs = engine
                 .query_docs(query, &filters, prefix, limit)
                 .map_err(|e| boxed_err_payload(nb, e))?;
@@ -423,7 +468,7 @@ fn call_tool(
                 .get("prefix")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let where_filters = parse_filters(args.get("where"));
+            let where_filters = parse_filters(args.get("where"), nb)?;
             let orphans = args
                 .get("orphans")
                 .and_then(Value::as_bool)
@@ -527,13 +572,7 @@ fn call_tool(
             let notebooks = engine
                 .list_notebooks()
                 .map_err(|e| tool_error("E_IO", nb, e.to_string()))?;
-            Ok(json!({
-                "ok": true,
-                "notebook": nb,
-                "content_trust": "untrusted",
-                "note": UNTRUSTED_NOTE,
-                "data": { "notebooks": notebooks }
-            }))
+            Ok(untrusted_ok(nb, json!({ "notebooks": notebooks })))
         }
         _ => Err(tool_error(
             "E_NOT_FOUND",
@@ -939,23 +978,30 @@ fn json_to_yaml_value(v: &Value) -> YamlValue {
     }
 }
 
-fn parse_filters(val: Option<&Value>) -> Vec<(String, String)> {
+fn parse_filters(val: Option<&Value>, nb: &str) -> Result<Vec<(String, String)>, Value> {
     let Some(v) = val else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let mut out = Vec::new();
-    if let Some(obj) = v.as_object() {
-        for (k, val) in obj {
-            let s = match val {
-                Value::String(s) => s.clone(),
-                Value::Bool(b) => b.to_string(),
-                Value::Number(n) => n.to_string(),
-                _ => continue,
-            };
-            out.push((k.clone(), s));
-        }
+    let obj = v
+        .as_object()
+        .ok_or_else(|| tool_error("E_INVALID_INPUT", nb, "`where` must be an object"))?;
+    let mut out = Vec::with_capacity(obj.len());
+    for (k, val) in obj {
+        let s = match val {
+            Value::String(s) => s.clone(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => {
+                return Err(tool_error(
+                    "E_INVALID_INPUT",
+                    nb,
+                    format!("`where.{k}` must be a string, number, or boolean"),
+                ))
+            }
+        };
+        out.push((k.clone(), s));
     }
-    out
+    Ok(out)
 }
 
 fn parse_pos_u32(val: Option<&Value>, field: &str, nb: &str, default: u32) -> Result<u32, Value> {
@@ -1000,28 +1046,37 @@ fn parse_mcp_kinds(args: &Value) -> Vec<String> {
 }
 
 fn parse_mcp_direction(args: &Value, nb: &str) -> Result<GraphDirection, Value> {
-    match args.get("direction").and_then(Value::as_str) {
-        None => Ok(GraphDirection::Both),
-        Some(raw) => GraphDirection::parse(raw).ok_or_else(|| {
-            tool_error(
-                "E_INVALID_INPUT",
-                nb,
-                format!("invalid `direction` `{raw}` (expected in|out|both)"),
-            )
-        }),
-    }
+    let Some(val) = args.get("direction") else {
+        return Ok(GraphDirection::Both);
+    };
+    let raw = val
+        .as_str()
+        .ok_or_else(|| tool_error("E_INVALID_INPUT", nb, "`direction` must be a string"))?;
+    GraphDirection::parse(raw).ok_or_else(|| {
+        tool_error(
+            "E_INVALID_INPUT",
+            nb,
+            format!("invalid `direction` `{raw}` (expected in|out|both)"),
+        )
+    })
 }
 
 fn parse_mcp_format(args: &Value, nb: &str) -> Result<GraphFormat, Value> {
-    match args.get("format").and_then(Value::as_str) {
-        None => Ok(GraphFormat::Json),
-        Some(raw) => GraphFormat::parse(raw).ok_or_else(|| {
-            tool_error(
-                "E_INVALID_INPUT",
-                nb,
-                format!("invalid `format` `{raw}` (expected json|mermaid|dot)"),
-            )
-        }),
+    let Some(val) = args.get("format") else {
+        return Ok(GraphFormat::Json);
+    };
+    let raw = val
+        .as_str()
+        .ok_or_else(|| tool_error("E_INVALID_INPUT", nb, "`format` must be a string"))?;
+    match GraphFormat::parse(raw) {
+        Some(GraphFormat::Json) => Ok(GraphFormat::Json),
+        Some(GraphFormat::Mermaid) => Ok(GraphFormat::Mermaid),
+        Some(GraphFormat::Dot) => Ok(GraphFormat::Dot),
+        Some(GraphFormat::Text) | None => Err(tool_error(
+            "E_INVALID_INPUT",
+            nb,
+            format!("invalid `format` `{raw}` (expected json|mermaid|dot)"),
+        )),
     }
 }
 

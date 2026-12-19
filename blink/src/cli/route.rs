@@ -138,13 +138,21 @@ pub fn resolve_route(args: &[String], stdin_tty: bool) -> RouteAction {
             }
             "version" => RouteAction::Version,
             "get" => {
-                let docid = args.get(1).cloned().unwrap_or_default();
-                let context = args
-                    .iter()
-                    .position(|a| a == "--context")
-                    .and_then(|i| args.get(i + 1))
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
+                let mut docid = String::new();
+                let mut context = 0u32;
+                let mut i = 1usize;
+                while i < args.len() {
+                    if args[i] == "--context" {
+                        if let Some(n) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                            context = n;
+                            i += 2;
+                            continue;
+                        }
+                    } else if docid.is_empty() {
+                        docid = args[i].clone();
+                    }
+                    i += 1;
+                }
                 RouteAction::Get { docid, context }
             }
             "open" => RouteAction::Open(args[1..].join(" ")),

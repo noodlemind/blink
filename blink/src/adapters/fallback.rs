@@ -90,6 +90,21 @@ fn enqueue_fallback_inner(paths: &AppPaths, text: &str, raw: bool) -> io::Result
     Ok(())
 }
 
+fn draining_done_path_for(draining_path: &Path) -> PathBuf {
+    let mut name = draining_path.as_os_str().to_os_string();
+    name.push(".done");
+    PathBuf::from(name)
+}
+
+fn load_done_indices(done_path: &Path) -> std::collections::HashSet<usize> {
+    let Ok(raw) = fs::read_to_string(done_path) else {
+        return std::collections::HashSet::new();
+    };
+    raw.lines()
+        .filter_map(|line| line.trim().parse::<usize>().ok())
+        .collect()
+}
+
 pub fn flush_fallback(paths: &AppPaths, capturer: &dyn CapturePort) -> io::Result<u32> {
     let queue_path = paths.fallback_queue();
     if let Some(parent) = queue_path.parent() {
@@ -99,18 +114,25 @@ pub fn flush_fallback(paths: &AppPaths, capturer: &dyn CapturePort) -> io::Resul
     move_legacy_dir_aside(&queue_path)?;
 
     let draining_path = draining_path_for(&queue_path);
+    let done_path = draining_done_path_for(&draining_path);
     let mut merged: Vec<String> = Vec::new();
+    let mut had_done_progress = false;
     if draining_path.is_file() {
+        let done_indices = load_done_indices(&done_path);
+        had_done_progress = !done_indices.is_empty();
         let content = fs::read_to_string(&draining_path)?;
         merged.extend(
             content
                 .lines()
                 .filter(|l| !l.trim().is_empty())
-                .map(str::to_string),
+                .enumerate()
+                .filter(|(idx, _)| !done_indices.contains(idx))
+                .map(|(_, line)| line.to_string()),
         );
     }
     if queue_path.is_file() {
         if merged.is_empty() && !draining_path.exists() {
+            let _ = fs::remove_file(&done_path);
             fs::rename(&queue_path, &draining_path)?;
             let content = fs::read_to_string(&draining_path)?;
             merged.extend(
@@ -128,17 +150,23 @@ pub fn flush_fallback(paths: &AppPaths, capturer: &dyn CapturePort) -> io::Resul
                     .map(str::to_string),
             );
             persist_lines_atomic(&draining_path, &merged)?;
+            let _ = fs::remove_file(&done_path);
             fs::remove_file(&queue_path)?;
         }
+    } else if had_done_progress {
+        persist_lines_atomic(&draining_path, &merged)?;
+        let _ = fs::remove_file(&done_path);
     }
 
     if merged.is_empty() {
+        let _ = fs::remove_file(&done_path);
         let _ = fs::remove_file(&draining_path);
         return Ok(0);
     }
 
     drain_lines(
         &draining_path,
+        &done_path,
         &queue_path,
         &merged,
         &paths.notebook_name,
@@ -168,12 +196,14 @@ fn persist_lines_atomic(target_path: &Path, lines: &[String]) -> io::Result<()> 
 
 fn drain_lines(
     draining_path: &Path,
+    done_path: &Path,
     queue_path: &Path,
     lines: &[String],
     target_notebook: &str,
     capturer: &dyn CapturePort,
 ) -> io::Result<u32> {
     if lines.is_empty() {
+        let _ = fs::remove_file(done_path);
         let _ = fs::remove_file(draining_path);
         return Ok(0);
     }
@@ -182,6 +212,7 @@ fn drain_lines(
     let mut failed: Vec<String> = Vec::new();
     let mut deferred: Vec<String> = Vec::new();
     let mut last_err: Option<io::Error> = None;
+    let mut done_file: Option<fs::File> = None;
 
     for (idx, line) in lines.iter().enumerate() {
         match serde_json::from_str::<FallbackEntry>(line) {
@@ -197,10 +228,13 @@ fn drain_lines(
                 let orig_date = chrono::DateTime::parse_from_rfc3339(&entry.ts)
                     .ok()
                     .map(|dt| dt.with_timezone(&chrono::Local).date_naive());
+                let anchor_date = orig_date.unwrap_or_else(|| chrono::Local::now().date_naive());
+                let expanded =
+                    crate::adapters::dates::expand_natural_date_links(&entry.text, anchor_date);
                 let mut req = if entry.raw {
-                    CaptureRequest::raw(entry.text)
+                    CaptureRequest::raw(expanded)
                 } else {
-                    CaptureRequest::timestamped(entry.text)
+                    CaptureRequest::timestamped(expanded)
                 };
                 if let Some(date) = orig_date {
                     req = req.with_target(CaptureTarget::Date(date));
@@ -208,10 +242,17 @@ fn drain_lines(
                 match capturer.capture(&req) {
                     Ok(_) => {
                         count += 1;
-                        let mut next_state = failed.clone();
-                        next_state.extend(deferred.iter().cloned());
-                        next_state.extend(lines[idx + 1..].iter().cloned());
-                        persist_lines_atomic(draining_path, &next_state)?;
+                        let df = match done_file.as_mut() {
+                            Some(f) => f,
+                            None => done_file.insert(
+                                OpenOptions::new()
+                                    .create(true)
+                                    .append(true)
+                                    .open(done_path)?,
+                            ),
+                        };
+                        writeln!(df, "{idx}")?;
+                        df.flush()?;
                     }
                     Err(err) => {
                         failed.push(line.clone());
@@ -219,16 +260,25 @@ fn drain_lines(
                     }
                 }
             }
-            Err(_) => {
+            Err(err) => {
                 failed.push(line.clone());
+                last_err.get_or_insert_with(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("corrupt fallback queue entry: {err}"),
+                    )
+                });
             }
         }
     }
+
+    drop(done_file);
 
     if let Some(err) = last_err {
         let mut remaining = failed;
         remaining.extend(deferred);
         persist_lines_atomic(draining_path, &remaining)?;
+        let _ = fs::remove_file(done_path);
         return Err(err);
     }
 
@@ -236,12 +286,14 @@ fn drain_lines(
         let mut remaining = failed;
         remaining.extend(deferred);
         persist_lines_atomic(draining_path, &remaining)?;
+        let _ = fs::remove_file(done_path);
         return Ok(count);
     }
 
     if !deferred.is_empty() {
         persist_lines_atomic(queue_path, &deferred)?;
     }
+    let _ = fs::remove_file(done_path);
     let _ = fs::remove_file(draining_path);
     Ok(count)
 }
@@ -269,8 +321,17 @@ pub fn read_fallback_lines(path: &Path) -> io::Result<Vec<FallbackEntry>> {
             if line.trim().is_empty() {
                 continue;
             }
-            if let Ok(entry) = serde_json::from_str(&line) {
-                entries.push(entry);
+            match serde_json::from_str::<FallbackEntry>(&line) {
+                Ok(entry) => entries.push(entry),
+                Err(err) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "corrupt fallback queue entry in {}: {err}",
+                            candidate.display()
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -426,5 +487,40 @@ mod tests {
         assert!(!text_a.contains("belongs to notebook B"));
         assert!(text_b.contains("belongs to notebook B"));
         assert!(!text_b.contains("belongs to notebook A"));
+    }
+
+    #[test]
+    fn flush_skips_entries_recorded_in_draining_done_without_duplication() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_home(dir.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+
+        enqueue_fallback(&paths, "first already flushed").unwrap();
+        enqueue_fallback(&paths, "second pending").unwrap();
+
+        let queue_path = paths.fallback_queue();
+        let draining_path = draining_path_for(&queue_path);
+        let done_path = draining_done_path_for(&draining_path);
+        fs::rename(&queue_path, &draining_path).unwrap();
+        {
+            let mut done = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&done_path)
+                .unwrap();
+            writeln!(done, "0").unwrap();
+        }
+
+        let sub = MarkdownSubstrate::new(paths.notebook_paths().clone());
+        let flushed = flush_fallback(&paths, &sub).unwrap();
+        assert_eq!(flushed, 1);
+
+        let today = paths
+            .active_notebook
+            .join(format!("{}.md", chrono::Local::now().format("%Y-%m-%d")));
+        let text = fs::read_to_string(today).unwrap();
+        assert!(!text.contains("first already flushed"));
+        assert!(text.contains("second pending"));
+        assert!(!done_path.exists());
     }
 }

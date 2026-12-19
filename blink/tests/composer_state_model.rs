@@ -6,7 +6,7 @@ use blink::adapters::graph::{NodeKind, NodeSummary};
 use blink::adapters::meeting::{MeetingSection, MeetingSuggestion, MeetingSuggestionKind};
 use blink::cli::composer::{
     ComposerCallbacks, ComposerMode, ComposerOutcome, ComposerState, FrameRenderer, KeyEvent,
-    LinkPickerKind, SearchItemKind, SearchPopupItem, TodoSuggestion,
+    LinkPickerKind, ScopeKind, SearchItemKind, SearchPopupItem, TodoSuggestion,
 };
 
 struct Rng(u64);
@@ -244,6 +244,8 @@ fn composer_state_machine_fuzzer_enforces_mode_cursor_date_and_picker_invariants
         "[] todo tomorrow",
         "sync tomorrow 10:00 /meet",
         "café — naïve 🚀",
+        "café — naïve 🚀 tomorrow",
+        "日本語タスク next week",
         "\\nmultiline",
     ];
     let keys = [
@@ -251,6 +253,8 @@ fn composer_state_machine_fuzzer_enforces_mode_cursor_date_and_picker_invariants
         KeyEvent::Right,
         KeyEvent::WordLeft,
         KeyEvent::WordRight,
+        KeyEvent::AltLeft,
+        KeyEvent::AltRight,
         KeyEvent::Home,
         KeyEvent::End,
         KeyEvent::Up,
@@ -258,10 +262,16 @@ fn composer_state_machine_fuzzer_enforces_mode_cursor_date_and_picker_invariants
         KeyEvent::Backspace,
         KeyEvent::Delete,
         KeyEvent::DeleteWordRight,
+        KeyEvent::CtrlC,
+        KeyEvent::CtrlD,
+        KeyEvent::CtrlE,
+        KeyEvent::CtrlG,
         KeyEvent::CtrlZ,
         KeyEvent::CtrlU,
         KeyEvent::CtrlW,
         KeyEvent::CtrlK,
+        KeyEvent::CtrlR,
+        KeyEvent::CtrlS,
         KeyEvent::Tab,
         KeyEvent::BackTab,
         KeyEvent::Esc,
@@ -275,7 +285,7 @@ fn composer_state_machine_fuzzer_enforces_mode_cursor_date_and_picker_invariants
         let steps = 20 + rng.gen_range(30);
 
         for _ in 0..steps {
-            match rng.gen_range(12) {
+            match rng.gen_range(15) {
                 0 => {
                     state.set_mode(ComposerMode::Node {
                         title: "Architecture".into(),
@@ -308,27 +318,41 @@ fn composer_state_machine_fuzzer_enforces_mode_cursor_date_and_picker_invariants
                     });
                 }
                 4 => {
-                    let _ = state.open_page_picker(&mut cb);
+                    state.set_mode(ComposerMode::Scope {
+                        kind: ScopeKind::Tasks,
+                        total_count: 3,
+                        visible_count: 2,
+                    });
                 }
                 5 => {
-                    let _ = state.open_done_picker(&mut cb);
+                    state.enter_scope_defer("a1b2c3d4".into(), "Ship release".into());
                 }
                 6 => {
+                    let _ = state.open_page_picker(&mut cb);
+                }
+                7 => {
+                    let _ = state.open_done_picker(&mut cb);
+                }
+                8 => {
                     let items = cb.meet_suggestions("");
                     let _ = state.open_meet_picker(items);
                 }
-                7 => {
+                9 => {
                     state.open_live_search();
                 }
-                8 => {
+                10 => {
                     state.enter_inline_edit("edit".into(), "draft tomorrow".into(), false, &mut cb);
                 }
-                9 | 10 => {
+                11 | 12 => {
                     let s = *rng.choose(&snippets);
-                    if rng.gen_range(3) == 0 {
-                        let _ = state.apply_key(KeyEvent::Paste(s.to_string()), &mut cb);
-                    } else {
-                        type_str(&mut state, &mut cb, s);
+                    match rng.gen_range(3) {
+                        0 => {
+                            let _ = state.apply_key(KeyEvent::Paste(s.to_string()), &mut cb);
+                        }
+                        1 => {
+                            let _ = state.apply_key(KeyEvent::TypeBurst(s.to_string()), &mut cb);
+                        }
+                        _ => type_str(&mut state, &mut cb, s),
                     }
                 }
                 _ => {
@@ -345,4 +369,54 @@ fn composer_state_machine_fuzzer_enforces_mode_cursor_date_and_picker_invariants
         verify_today_recovery_invariants(&mut state, &mut cb, case_idx);
         assert_state_and_render_invariants(&state, 80, 24);
     }
+}
+
+#[test]
+fn composer_handles_multibyte_date_spans_scope_defer_ctrl_r_and_wide_char_wrap_rows() {
+    let mut state = ComposerState::new("Dec 10".into());
+    let mut cb = FuzzCb;
+
+    // Multi-byte UTF-8 before natural date span must render without slice boundary panics.
+    type_str(&mut state, &mut cb, "café — naïve 🚀 tomorrow");
+    assert!(state.task_date.is_some());
+    assert_state_and_render_invariants(&state, 32, 12);
+
+    // Scope defer lifecycle via enter_scope_defer and Ctrl+G exit.
+    state.set_mode(ComposerMode::Scope {
+        kind: ScopeKind::Tasks,
+        total_count: 1,
+        visible_count: 1,
+    });
+    state.enter_scope_defer("deadbeef".into(), "Ship".into());
+    assert!(state.is_deferring());
+    type_str(&mut state, &mut cb, "next week");
+    assert_eq!(
+        state.apply_key(KeyEvent::CtrlG, &mut cb),
+        ComposerOutcome::OpenEditor("next week".into())
+    );
+    assert!(!state.is_deferring());
+
+    // Ctrl+R in Today mode is a safe Continue/no-op when not in Tasks scope.
+    state.set_mode(ComposerMode::Today {
+        date: "Dec 10".into(),
+    });
+    assert_eq!(
+        state.apply_key(KeyEvent::CtrlR, &mut cb),
+        ComposerOutcome::Continue
+    );
+
+    // Wide CJK char at column `width - 1` (width=32, prompt_cols=4 -> 27 ASCII + "中")
+    // wraps "中" to row 1 cols 0..2, so cursor moves up 2 rows from bottom status bar (CSI 2A)
+    // and horizontally right 2 columns (CSI 2C).
+    state.set_draft(format!("{}中", "a".repeat(27)));
+    let mut renderer = FrameRenderer::with_color(false);
+    let mut out = Vec::new();
+    renderer
+        .render_with_height(&mut out, &state, 32, 24)
+        .unwrap();
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(
+        rendered.contains("\x1b[2A\r\x1b[2C"),
+        "expected wide-char wrap cursor positioning at row+1 col 2, got: {rendered:?}"
+    );
 }

@@ -1,6 +1,6 @@
 //! Core Blink facade — delegates kernel operations to `blink-core` and composes adapters.
 
-mod doc;
+pub(crate) mod doc;
 pub mod types;
 
 use std::collections::{HashMap, HashSet};
@@ -15,8 +15,9 @@ use blink_core::markdown::{
     unwrap_node_target,
 };
 use blink_core::{
-    CapturePort, CaptureRecord, CaptureRequest, CaptureTarget, CoreError, FindHit, FindPort,
-    FindQuery, MarkdownSubstrate, MutatePort, Mutation, MutationReceipt, ReadPort, ReadRequest,
+    CaptureMode, CapturePort, CaptureRecord, CaptureRequest, CaptureTarget, CoreError, FindHit,
+    FindPort, FindQuery, MarkdownSubstrate, MutatePort, Mutation, MutationReceipt, ReadPort,
+    ReadRequest,
 };
 
 use crate::adapters::checkbox::{self, create_checkbox_ref, hide_checkbox_ref};
@@ -158,6 +159,35 @@ impl Blink {
         self.capture_for_date_inner(date, text.to_string(), true)
     }
 
+    pub fn capture_with_pre_snapshot(
+        &self,
+        target: CaptureTarget,
+        raw_mode: bool,
+        text: &str,
+        literal_dates: bool,
+    ) -> io::Result<(Option<String>, NoteRef)> {
+        let body = if literal_dates {
+            text.to_string()
+        } else {
+            dates::expand_natural_date_links(text, chrono::Local::now().date_naive())
+        };
+        let req = CaptureRequest {
+            text: body,
+            target,
+            mode: if raw_mode {
+                CaptureMode::Raw
+            } else {
+                CaptureMode::Timestamped
+            },
+        };
+        let (pre_snapshot, rec) = self
+            .substrate
+            .capture_with_pre_snapshot(&req)
+            .map_err(core_to_io_error)?;
+        self.invalidate_sync();
+        Ok((pre_snapshot, map_capture_record(rec)))
+    }
+
     fn capture_for_date_inner(
         &self,
         date: chrono::NaiveDate,
@@ -259,8 +289,22 @@ impl Blink {
             Ok(note) => CaptureOutcome::Saved(note),
             Err(error) => {
                 blink_core::trace::emit("capture.fallback", None, &error.to_string());
-                let _ = enqueue_fallback(&self.paths, text);
-                CaptureOutcome::Spooled { error }
+                match enqueue_fallback(&self.paths, text) {
+                    Ok(()) => CaptureOutcome::Spooled { error },
+                    Err(spool_err) => {
+                        blink_core::trace::emit(
+                            "capture.fallback_failed",
+                            None,
+                            &spool_err.to_string(),
+                        );
+                        CaptureOutcome::Spooled {
+                            error: io::Error::new(
+                                spool_err.kind(),
+                                format!("{error}; fallback spool failed: {spool_err}"),
+                            ),
+                        }
+                    }
+                }
             }
         }
     }
@@ -273,8 +317,22 @@ impl Blink {
             Ok(note) => CaptureOutcome::Saved(note),
             Err(error) => {
                 blink_core::trace::emit("capture.fallback_raw", None, &error.to_string());
-                let _ = enqueue_fallback_raw(&self.paths, text);
-                CaptureOutcome::Spooled { error }
+                match enqueue_fallback_raw(&self.paths, text) {
+                    Ok(()) => CaptureOutcome::Spooled { error },
+                    Err(spool_err) => {
+                        blink_core::trace::emit(
+                            "capture.fallback_raw_failed",
+                            None,
+                            &spool_err.to_string(),
+                        );
+                        CaptureOutcome::Spooled {
+                            error: io::Error::new(
+                                spool_err.kind(),
+                                format!("{error}; fallback spool failed: {spool_err}"),
+                            ),
+                        }
+                    }
+                }
             }
         }
     }
@@ -384,14 +442,16 @@ impl Blink {
     pub fn get(&self, docid: &str, context: u32) -> Result<GetResult, Box<dyn std::error::Error>> {
         #[cfg(feature = "sqlite-index")]
         if context == 0 {
-            if let Ok(Some(hit)) = self.index.get_by_docid(&self.substrate, docid) {
+            if let Ok(Some((hit, rel_path, stable_id, rev))) =
+                self.index.get_by_docid_with_meta(&self.substrate, docid)
+            {
                 return Ok(GetResult {
                     docid: hit.docid,
                     body: hit.body,
                     path: Some(hit.path),
-                    rel_path: None,
-                    stable_id: None,
-                    rev: None,
+                    rel_path: Some(rel_path),
+                    stable_id,
+                    rev: Some(rev),
                 });
             }
         }
@@ -1097,7 +1157,8 @@ impl Blink {
                     .filepath
             }
         };
-        let aliases = graph::add_alias_to_note_file(&note_path, clean_alias)?;
+        let aliases =
+            graph::add_alias_to_note_file(self.substrate.paths(), &note_path, clean_alias)?;
         self.refresh_paths(std::slice::from_ref(&note_path));
         Ok((view.node.title, aliases))
     }
@@ -1195,7 +1256,7 @@ fn suggestions_from_indexed_meetings(
             bucket1.push(row);
         } else if row.date == today {
             active_keys.insert(row.match_key.clone());
-            if row.m.notes_count == 0 && !row.m.ended {
+            if row.m.notes_count == 0 {
                 bucket1.push(row);
             } else {
                 bucket2.push(row);

@@ -101,11 +101,7 @@ pub fn print_checkboxes(items: &[CheckboxItem], json: bool, verbose: bool) {
     }
 }
 
-pub fn print_ambiguous_checkboxes(items: &[CheckboxItem], json: bool) {
-    if json {
-        println!("{}", checkboxes_to_json(items));
-        return;
-    }
+pub fn print_ambiguous_checkboxes(items: &[CheckboxItem]) {
     for item in items {
         println!("#{} {}", item.ref_id, item.text);
     }
@@ -179,8 +175,8 @@ pub fn print_advanced_help() {
          blink home [path]       show or set notes directory (--reset clears)\n  \
          blink web [--port N] [--no-open]  start local web companion UI (alias: serve)\n  \
          blink ext <name>        run external blink-<name> binary\n  \
-         blink doc <op>          structured document & lifecycle commands (put/get/amend/supersede/retire/list/search/links/trail/notebooks)\n  \
+         blink doc <op>          structured document & lifecycle commands (put/get/amend/supersede/retire/list/search/links/graph/path/trail/notebooks/batch)\n  \
          blink bench             performance benchmarks\n\n\
-         flags: --home <path> --notebook <name|path> --port <N> --no-open --version --json --batch --verify --where <k=v> --expect-rev <rev> --explain --open --no-index --days -q"
+         flags: --home <path> --notebook <name|path> --port <N> --no-open --version --json --batch --verify --where <k=v> --prefix <p> --limit <N> --depth <N> --direction <in|out|both> --kind <k> --format <fmt> --orphans --dangling --cycles --backlinks --context <N> --expect-rev <rev> --stdin --no-update-old --to <path> --op-id <id> --op <op> --actor <name> --reason <text> --set <k=v> --add <k=v> --remove <k=v> --unset <k> --reset --explain --open --no-index --days <N> -v/--verbose -q/--quiet"
     );
 }

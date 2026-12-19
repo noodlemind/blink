@@ -42,13 +42,20 @@ pub fn rotate_daily_files(paths: &AppPaths, days: u32) -> std::io::Result<u32> {
     let archive_dir = notebook.join("archive");
     fs::create_dir_all(&archive_dir)?;
 
-    let cutoff = Local::now().date_naive() - chrono::Duration::days(days as i64);
+    let Some(cutoff) = chrono::TimeDelta::try_days(i64::from(days))
+        .and_then(|delta| Local::now().date_naive().checked_sub_signed(delta))
+    else {
+        return Ok(0);
+    };
     let mut moved = 0u32;
 
     for entry in fs::read_dir(notebook)? {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             continue;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {

@@ -5,6 +5,7 @@ use yaml_rust2::parser::{Event, EventReceiver, Parser};
 use yaml_rust2::scanner::TScalarStyle;
 
 use crate::error::CoreError;
+use crate::trace::push_json_escaped;
 
 /// Dynamic YAML value tree preserving arbitrary Obsidian / agent-harness frontmatter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,11 +55,6 @@ impl YamlValue {
         }
     }
 
-    /// Scalar type tag for an individual indexed item.
-    pub fn scalar_type_str(&self) -> &'static str {
-        self.value_type_str()
-    }
-
     /// Extract scalar strings (either a single scalar or flattened top-level list items).
     pub fn scalar_strings(&self) -> Vec<(String, &'static str)> {
         match self {
@@ -69,7 +65,7 @@ impl YamlValue {
             Self::String(s) => vec![(s.clone(), self.value_type_str())],
             Self::Seq(items) => items
                 .iter()
-                .filter_map(|item| item.as_scalar_string().map(|s| (s, item.scalar_type_str())))
+                .filter_map(|item| item.as_scalar_string().map(|s| (s, item.value_type_str())))
                 .collect(),
             Self::Map(_) => Vec::new(),
         }
@@ -103,13 +99,13 @@ impl YamlValue {
                             let _ = write!(out, "{formatted}.0");
                         }
                     } else {
-                        write_json_string(s, out);
+                        push_json_escaped(out, s);
                     }
                 } else {
-                    write_json_string(s, out);
+                    push_json_escaped(out, s);
                 }
             }
-            Self::String(s) => write_json_string(s, out),
+            Self::String(s) => push_json_escaped(out, s),
             Self::Seq(items) => {
                 out.push('[');
                 for (i, item) in items.iter().enumerate() {
@@ -126,7 +122,7 @@ impl YamlValue {
                     if i > 0 {
                         out.push(',');
                     }
-                    write_json_string(k, out);
+                    push_json_escaped(out, k);
                     out.push(':');
                     v.write_json(out);
                 }
@@ -429,11 +425,10 @@ impl EventReceiver for YamlTreeBuilder {
             Event::MappingEnd => {
                 if let Some(ContainerFrame::Map {
                     entries,
-                    pending_key,
+                    pending_key: _,
                     anchor,
                 }) = self.stack.pop()
                 {
-                    let _ = pending_key;
                     let val = YamlValue::Map(entries);
                     self.record_anchor(anchor, &val);
                     self.attach_value(val);
@@ -462,6 +457,33 @@ impl EventReceiver for YamlTreeBuilder {
                     .get(&anchor)
                     .cloned()
                     .unwrap_or(YamlValue::Null);
+                if matches!(
+                    self.stack.last(),
+                    Some(ContainerFrame::Map {
+                        pending_key: None,
+                        ..
+                    })
+                ) {
+                    let key_opt = if let Some(key_str) = val.as_scalar_string() {
+                        Some(key_str)
+                    } else if matches!(val, YamlValue::Null) {
+                        Some("null".to_string())
+                    } else {
+                        None
+                    };
+                    if let Some(key_str) = key_opt {
+                        if self.bump_nodes(1) {
+                            if let Some(ContainerFrame::Map { pending_key, .. }) =
+                                self.stack.last_mut()
+                            {
+                                *pending_key = Some(key_str);
+                            }
+                        }
+                    } else {
+                        self.non_scalar_key = true;
+                    }
+                    return;
+                }
                 let cost = count_yaml_nodes(&val);
                 if self.bump_nodes(cost) {
                     self.attach_value(val);
@@ -645,7 +667,7 @@ fn needs_yaml_quoting(s: &str) -> bool {
 }
 
 /// Format `key: <value>` lines (supports scalars, lists, and maps).
-pub fn format_yaml_property_lines(key: &str, val: &YamlValue, nl: &str) -> Vec<String> {
+pub fn format_yaml_property_lines(key: &str, val: &YamlValue) -> Vec<String> {
     let encoded_key = encode_yaml_key(key);
     match val {
         YamlValue::Seq(items) => {
@@ -656,7 +678,6 @@ pub fn format_yaml_property_lines(key: &str, val: &YamlValue, nl: &str) -> Vec<S
             for item in items {
                 append_yaml_seq_item(item, 2, &mut lines);
             }
-            let _ = nl;
             lines
         }
         YamlValue::Map(entries) => {
@@ -778,6 +799,7 @@ fn validate_prop_key(key: &str) -> Result<(), CoreError> {
     if key.is_empty()
         || key != key.trim()
         || key.contains(['\n', '\r', '\t', ':', '#', ' '])
+        || key.chars().any(char::is_control)
         || key == "---"
         || key == "..."
     {
@@ -814,7 +836,7 @@ pub fn patch_frontmatter(content: &str, ops: &[PropOp]) -> Result<String, CoreEr
         let mut parsed = ParsedFrontmatter::default();
         let mut lines: Vec<String> = Vec::new();
         for op in ops {
-            apply_op_to_lines(&mut lines, &mut parsed, op, nl)?;
+            apply_op_to_lines(&mut lines, &mut parsed, op)?;
         }
         if lines.is_empty() {
             return Ok(content.to_string());
@@ -868,7 +890,7 @@ pub fn patch_frontmatter(content: &str, ops: &[PropOp]) -> Result<String, CoreEr
     };
 
     for op in ops {
-        apply_op_to_lines(&mut lines, &mut parsed, op, nl)?;
+        apply_op_to_lines(&mut lines, &mut parsed, op)?;
     }
 
     let mut out = String::with_capacity(content.len() + 64);
@@ -891,11 +913,10 @@ fn apply_op_to_lines(
     lines: &mut Vec<String>,
     parsed: &mut ParsedFrontmatter,
     op: &PropOp,
-    nl: &str,
 ) -> Result<(), CoreError> {
     match op {
         PropOp::Set { key, value } => {
-            let new_lines = format_yaml_property_lines(key, value, nl);
+            let new_lines = format_yaml_property_lines(key, value);
             replace_or_insert_key_span(lines, key, new_lines);
             set_parsed_entry(parsed, key, value.clone());
         }
@@ -934,7 +955,7 @@ fn apply_op_to_lines(
                     YamlValue::Seq(items)
                 }
             };
-            let new_lines = format_yaml_property_lines(key, &merged, nl);
+            let new_lines = format_yaml_property_lines(key, &merged);
             replace_or_insert_key_span(lines, key, new_lines);
             set_parsed_entry(parsed, key, merged);
         }
@@ -948,7 +969,7 @@ fn apply_op_to_lines(
                         .filter(|item| !values.contains(item))
                         .collect();
                     let next = YamlValue::Seq(filtered);
-                    let new_lines = format_yaml_property_lines(key, &next, nl);
+                    let new_lines = format_yaml_property_lines(key, &next);
                     replace_or_insert_key_span(lines, key, new_lines);
                     set_parsed_entry(parsed, key, next);
                 }
@@ -960,7 +981,7 @@ fn apply_op_to_lines(
                 Some(scalar) => {
                     if values.contains(&scalar) {
                         let next = YamlValue::Seq(Vec::new());
-                        let new_lines = format_yaml_property_lines(key, &next, nl);
+                        let new_lines = format_yaml_property_lines(key, &next);
                         replace_or_insert_key_span(lines, key, new_lines);
                         set_parsed_entry(parsed, key, next);
                     }
@@ -968,7 +989,8 @@ fn apply_op_to_lines(
             }
         }
         PropOp::Unset { key } => {
-            if let Some((start, end)) = find_key_span(lines, key) {
+            let spans = find_all_key_spans(lines, key);
+            for (start, end) in spans.into_iter().rev() {
                 lines.drain(start..end);
             }
             parsed.entries.retain(|(k, _)| k != key);
@@ -986,181 +1008,465 @@ fn set_parsed_entry(parsed: &mut ParsedFrontmatter, key: &str, val: YamlValue) {
 }
 
 fn replace_or_insert_key_span(lines: &mut Vec<String>, key: &str, new_lines: Vec<String>) {
-    if let Some((start, end)) = find_key_span(lines, key) {
-        lines.splice(start..end, new_lines);
-    } else {
+    let spans = find_all_key_spans(lines, key);
+    if spans.is_empty() {
         lines.extend(new_lines);
+    } else {
+        for &(start, end) in spans[1..].iter().rev() {
+            lines.drain(start..end);
+        }
+        let (first_start, first_end) = spans[0];
+        lines.splice(first_start..first_end, new_lines);
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct QuoteScanState {
-    in_double: bool,
-    in_single: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ScalarMode {
+    #[default]
+    None,
+    DoubleQuote,
+    SingleQuote,
+    BlockScalar {
+        min_indent: usize,
+    },
 }
 
-impl QuoteScanState {
-    fn is_open(self) -> bool {
-        self.in_double || self.in_single
+#[derive(Debug, Default, Clone, Copy)]
+struct YamlSpanScanner {
+    mode: ScalarMode,
+    flow_depth: usize,
+}
+
+impl YamlSpanScanner {
+    fn scan_value_start(&mut self, rest: &str, line_indent: usize) {
+        let s = skip_yaml_properties(rest);
+        if s.is_empty() || s.starts_with('#') {
+            return;
+        }
+        if let Some(min_offset) = parse_block_scalar_header(s) {
+            self.mode = ScalarMode::BlockScalar {
+                min_indent: line_indent + min_offset,
+            };
+            return;
+        }
+        if let Some(after_quote) = s.strip_prefix('"') {
+            self.mode = ScalarMode::DoubleQuote;
+            self.advance_flow_and_quotes(after_quote, false);
+        } else if let Some(after_quote) = s.strip_prefix('\'') {
+            self.mode = ScalarMode::SingleQuote;
+            self.advance_flow_and_quotes(after_quote, false);
+        } else if s.starts_with('[') || s.starts_with('{') {
+            self.advance_flow_and_quotes(s, true);
+        }
     }
 
-    fn advance(&mut self, text: &str) {
-        let mut chars = text.chars().peekable();
-        let mut prev: Option<char> = None;
-        while let Some(ch) = chars.next() {
-            if self.in_double {
-                if ch == '\\' {
-                    let _ = chars.next();
-                } else if ch == '"' {
-                    self.in_double = false;
+    fn scan_indented_or_seq_line(&mut self, line: &str) {
+        let line_indent = line.bytes().take_while(|&b| b == b' ').count();
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return;
+        }
+        if trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t") {
+            let after_dash = trimmed[1..].trim_start_matches([' ', '\t']);
+            if let Some((_, rest)) = parse_mapping_key(after_dash, false) {
+                self.scan_value_start(rest, line_indent);
+            } else {
+                self.scan_value_start(after_dash, line_indent);
+            }
+            return;
+        }
+        if line_indent > 0 {
+            if let Some((_, rest)) = parse_mapping_key(trimmed, false) {
+                self.scan_value_start(rest, line_indent);
+            }
+        }
+    }
+
+    fn advance_in_quote(&mut self, text: &str) {
+        self.advance_flow_and_quotes(text, false);
+    }
+
+    fn advance_in_flow(&mut self, text: &str) {
+        self.advance_flow_and_quotes(text, true);
+    }
+
+    fn advance_flow_and_quotes(&mut self, text: &str, start_at_token: bool) {
+        let mut rest = text;
+        let mut at_token_start = start_at_token;
+        loop {
+            match self.mode {
+                ScalarMode::DoubleQuote => {
+                    let mut chars = rest.char_indices();
+                    let mut closed_at = None;
+                    while let Some((idx, ch)) = chars.next() {
+                        if ch == '\\' {
+                            let _ = chars.next();
+                        } else if ch == '"' {
+                            closed_at = Some(idx + 1);
+                            break;
+                        }
+                    }
+                    let Some(next_pos) = closed_at else {
+                        return;
+                    };
+                    self.mode = ScalarMode::None;
+                    if self.flow_depth == 0 {
+                        return;
+                    }
+                    rest = &rest[next_pos..];
+                    at_token_start = false;
                 }
-            } else if self.in_single {
-                if ch == '\'' {
-                    if chars.peek() == Some(&'\'') {
-                        let _ = chars.next();
-                    } else {
-                        self.in_single = false;
+                ScalarMode::SingleQuote => {
+                    let mut chars = rest.char_indices().peekable();
+                    let mut closed_at = None;
+                    while let Some((idx, ch)) = chars.next() {
+                        if ch == '\'' {
+                            if chars.peek().is_some_and(|&(_, next_ch)| next_ch == '\'') {
+                                let _ = chars.next();
+                            } else {
+                                closed_at = Some(idx + 1);
+                                break;
+                            }
+                        }
+                    }
+                    let Some(next_pos) = closed_at else {
+                        return;
+                    };
+                    self.mode = ScalarMode::None;
+                    if self.flow_depth == 0 {
+                        return;
+                    }
+                    rest = &rest[next_pos..];
+                    at_token_start = false;
+                }
+                ScalarMode::None | ScalarMode::BlockScalar { .. } => {}
+            }
+
+            let bytes = rest.as_bytes();
+            let mut idx = 0usize;
+            let mut entered_quote = false;
+            while idx < bytes.len() {
+                match bytes[idx] {
+                    b' ' | b'\t' => {
+                        idx += 1;
+                    }
+                    b'#' => {
+                        let prev_ws = idx == 0 || matches!(bytes[idx - 1], b' ' | b'\t');
+                        if prev_ws {
+                            return;
+                        }
+                        at_token_start = false;
+                        idx += 1;
+                    }
+                    b'[' | b'{' => {
+                        self.flow_depth += 1;
+                        at_token_start = true;
+                        idx += 1;
+                    }
+                    b']' | b'}' => {
+                        self.flow_depth = self.flow_depth.saturating_sub(1);
+                        at_token_start = false;
+                        idx += 1;
+                        if self.flow_depth == 0 {
+                            return;
+                        }
+                    }
+                    b',' => {
+                        at_token_start = true;
+                        idx += 1;
+                    }
+                    b':' => {
+                        let next_is_sep = bytes.get(idx + 1).is_none_or(|&nb| {
+                            matches!(
+                                nb,
+                                b' ' | b'\t' | b',' | b']' | b'}' | b'"' | b'\'' | b'[' | b'{'
+                            )
+                        });
+                        if next_is_sep {
+                            at_token_start = true;
+                        }
+                        idx += 1;
+                    }
+                    b'&' | b'!' if at_token_start => {
+                        idx += 1;
+                        while idx < bytes.len()
+                            && !matches!(
+                                bytes[idx],
+                                b' ' | b'\t' | b'[' | b']' | b'{' | b'}' | b','
+                            )
+                        {
+                            idx += 1;
+                        }
+                    }
+                    b'"' if at_token_start => {
+                        self.mode = ScalarMode::DoubleQuote;
+                        rest = &rest[idx + 1..];
+                        entered_quote = true;
+                        break;
+                    }
+                    b'\'' if at_token_start => {
+                        self.mode = ScalarMode::SingleQuote;
+                        rest = &rest[idx + 1..];
+                        entered_quote = true;
+                        break;
+                    }
+                    _ => {
+                        at_token_start = false;
+                        let ch_len = rest[idx..].chars().next().map_or(1, char::len_utf8);
+                        idx += ch_len;
                     }
                 }
-            } else {
-                let can_open_quote =
-                    prev.is_none() || matches!(prev, Some(' ' | '\t' | '[' | '{' | ',' | ':'));
-                match ch {
-                    '#' if prev.is_none() || matches!(prev, Some(' ' | '\t')) => break,
-                    '"' if can_open_quote => self.in_double = true,
-                    '\'' if can_open_quote => self.in_single = true,
-                    _ => {}
-                }
             }
-            prev = Some(ch);
+            if !entered_quote {
+                return;
+            }
         }
     }
 }
 
-fn find_key_span(lines: &[String], target_key: &str) -> Option<(usize, usize)> {
-    let mut start = None;
-    let mut quote_state = QuoteScanState::default();
-    let mut idx = 0;
-
-    while idx < lines.len() {
-        let line = &lines[idx];
-        if !quote_state.is_open() {
-            if let Some((key, rest)) = parse_top_level_key(line) {
-                if key == target_key {
-                    start = Some(idx);
-                    quote_state.advance(rest);
-                    idx += 1;
-                    break;
-                }
-                quote_state.advance(rest);
-            } else {
-                quote_state.advance(line);
-            }
+fn skip_yaml_properties(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start_matches([' ', '\t']);
+        if s.starts_with('&') || s.starts_with('!') {
+            let len = s[1..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '{' | '}' | ','))
+                .map_or(s.len(), |i| 1 + i);
+            s = &s[len..];
         } else {
-            quote_state.advance(line);
+            return s;
         }
-        idx += 1;
     }
+}
 
-    let start_idx = start?;
-    let mut end_idx = lines.len();
-    while idx < lines.len() {
-        let line = &lines[idx];
-        if !quote_state.is_open() && (parse_top_level_key(line).is_some() || line.starts_with('#'))
-        {
-            end_idx = idx;
+fn parse_block_scalar_header(s: &str) -> Option<usize> {
+    let mut chars = s.chars();
+    let first = chars.next()?;
+    if !matches!(first, '|' | '>') {
+        return None;
+    }
+    let mut seen_chomp = false;
+    let mut explicit_indent: Option<usize> = None;
+    let mut consumed = 1usize;
+
+    for ch in chars {
+        if matches!(ch, '+' | '-') && !seen_chomp {
+            seen_chomp = true;
+            consumed += ch.len_utf8();
+        } else if ('1'..='9').contains(&ch) && explicit_indent.is_none() {
+            explicit_indent = Some((ch as u8 - b'0') as usize);
+            consumed += ch.len_utf8();
+        } else {
             break;
         }
-        quote_state.advance(line);
-        idx += 1;
     }
-    // Preserve trailing blank lines that separate sections inside frontmatter.
-    while end_idx > start_idx + 1 && lines[end_idx - 1].trim().is_empty() {
-        end_idx -= 1;
+
+    let rest = &s[consumed..];
+    if rest.is_empty() {
+        return Some(explicit_indent.unwrap_or(1));
     }
-    Some((start_idx, end_idx))
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let after_ws = rest.trim_start_matches([' ', '\t']);
+    if after_ws.is_empty() || after_ws.starts_with('#') {
+        Some(explicit_indent.unwrap_or(1))
+    } else {
+        None
+    }
+}
+
+fn trim_trailing_blank_lines(lines: &[String], start: usize, mut end: usize) -> usize {
+    while end > start + 1 && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    end
+}
+
+fn find_all_key_spans(lines: &[String], target_key: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut active_span_start: Option<usize> = None;
+    let mut scanner = YamlSpanScanner::default();
+
+    for (idx, line) in lines.iter().enumerate() {
+        if let ScalarMode::BlockScalar { min_indent } = scanner.mode {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let indent = line.bytes().take_while(|&b| b == b' ').count();
+            if indent >= min_indent {
+                continue;
+            }
+            scanner.mode = ScalarMode::None;
+        }
+
+        if matches!(
+            scanner.mode,
+            ScalarMode::DoubleQuote | ScalarMode::SingleQuote
+        ) {
+            scanner.advance_in_quote(line);
+            continue;
+        }
+
+        if scanner.flow_depth > 0 {
+            scanner.advance_in_flow(line);
+            continue;
+        }
+
+        if let Some((key, rest)) = parse_top_level_key(line) {
+            if let Some(start) = active_span_start.take() {
+                spans.push((start, trim_trailing_blank_lines(lines, start, idx)));
+            }
+            if key == target_key {
+                active_span_start = Some(idx);
+            }
+            scanner.scan_value_start(rest, 0);
+        } else if active_span_start.is_some() && line.starts_with('#') {
+            let next_content = lines[idx + 1..]
+                .iter()
+                .find(|l| !l.trim().is_empty() && !l.starts_with('#'));
+            let continues_block =
+                next_content.is_some_and(|next| parse_top_level_key(next).is_none());
+            if !continues_block {
+                if let Some(start) = active_span_start.take() {
+                    spans.push((start, trim_trailing_blank_lines(lines, start, idx)));
+                }
+            }
+        } else {
+            scanner.scan_indented_or_seq_line(line);
+        }
+    }
+
+    if let Some(start) = active_span_start {
+        spans.push((start, trim_trailing_blank_lines(lines, start, lines.len())));
+    }
+
+    spans
 }
 
 fn parse_top_level_key(line: &str) -> Option<(String, &str)> {
-    if line.starts_with(' ')
-        || line.starts_with('\t')
-        || line.starts_with('#')
+    parse_mapping_key(line, true)
+}
+
+fn parse_mapping_key(line: &str, require_col0: bool) -> Option<(String, &str)> {
+    if require_col0 && (line.starts_with(' ') || line.starts_with('\t')) {
+        return None;
+    }
+    if line.starts_with('#')
         || line == "-"
         || line.starts_with("- ")
         || line.starts_with("-\t")
+        || line == "?"
+        || line.starts_with("? ")
+        || line.starts_with("?\t")
         || line.trim().is_empty()
     {
         return None;
     }
     let bytes = line.as_bytes();
     if bytes[0] == b'"' {
-        let mut i = 1;
-        let mut unescaped = String::new();
-        let mut closed = false;
-        let slice = &line[1..];
-        let mut chars = slice.char_indices();
-        while let Some((idx, ch)) = chars.next() {
-            if ch == '\\' {
-                if let Some((n_idx, n_ch)) = chars.next() {
-                    let actual = match n_ch {
-                        'n' => '\n',
-                        'r' => '\r',
-                        't' => '\t',
-                        other => other,
-                    };
-                    unescaped.push(actual);
-                    i = 1 + n_idx + n_ch.len_utf8();
-                } else {
-                    return None;
-                }
-            } else if ch == '"' {
-                i = 1 + idx + 1;
-                closed = true;
-                break;
-            } else {
-                unescaped.push(ch);
-            }
-        }
-        if !closed {
+        let (unescaped, end_idx) = parse_double_quoted_key(line)?;
+        let after = line[end_idx..].trim_start_matches([' ', '\t']);
+        let rest = after.strip_prefix(':')?;
+        if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
             return None;
         }
-        let after = line[i..].trim_start();
-        let rest = after.strip_prefix(':')?;
         return Some((unescaped, rest));
     }
     if bytes[0] == b'\'' {
-        let mut i = 1;
-        let mut unescaped = String::new();
-        let mut closed = false;
-        let mut chars = line[1..].char_indices().peekable();
-        while let Some((idx, ch)) = chars.next() {
-            if ch == '\'' {
-                if chars.peek().is_some_and(|&(_, next_ch)| next_ch == '\'') {
-                    let (n_idx, _) = chars.next()?;
-                    unescaped.push('\'');
-                    i = 1 + n_idx + 1;
-                } else {
-                    i = 1 + idx + 1;
-                    closed = true;
-                    break;
-                }
-            } else {
-                unescaped.push(ch);
-            }
-        }
-        if !closed {
+        let (unescaped, end_idx) = parse_single_quoted_key(line)?;
+        let after = line[end_idx..].trim_start_matches([' ', '\t']);
+        let rest = after.strip_prefix(':')?;
+        if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
             return None;
         }
-        let after = line[i..].trim_start();
-        let rest = after.strip_prefix(':')?;
         return Some((unescaped, rest));
     }
-    let (raw_key, rest) = line.split_once(':')?;
-    let trimmed = raw_key.trim();
+
+    // YAML 1.2 plain mapping key: `:` must be followed by `' '`, `'\t'`, or EOL,
+    // and any `#` preceded by whitespace before `:` begins a comment instead.
+    let mut colon_idx = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' && i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
+            break;
+        }
+        if b == b':'
+            && bytes
+                .get(i + 1)
+                .is_none_or(|&next| matches!(next, b' ' | b'\t'))
+        {
+            colon_idx = Some(i);
+            break;
+        }
+    }
+    let idx = colon_idx?;
+    let trimmed = line[..idx].trim_end_matches([' ', '\t']);
     if trimmed.is_empty() {
         return None;
     }
-    Some((trimmed.to_string(), rest))
+    Some((trimmed.to_string(), &line[idx + 1..]))
+}
+
+fn parse_double_quoted_key(line: &str) -> Option<(String, usize)> {
+    let mut unescaped = String::new();
+    let mut chars = line[1..].char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            let (_, esc) = chars.next()?;
+            match esc {
+                'n' => unescaped.push('\n'),
+                'r' => unescaped.push('\r'),
+                't' => unescaped.push('\t'),
+                '0' => unescaped.push('\0'),
+                'b' => unescaped.push('\u{0008}'),
+                'f' => unescaped.push('\u{000C}'),
+                'a' => unescaped.push('\u{0007}'),
+                'e' => unescaped.push('\u{001B}'),
+                'v' => unescaped.push('\u{000B}'),
+                ' ' => unescaped.push(' '),
+                '_' => unescaped.push('\u{00A0}'),
+                'N' => unescaped.push('\u{0085}'),
+                'L' => unescaped.push('\u{2028}'),
+                'P' => unescaped.push('\u{2029}'),
+                'x' => unescaped.push(parse_hex_escape(&mut chars, 2)?),
+                'u' => unescaped.push(parse_hex_escape(&mut chars, 4)?),
+                'U' => unescaped.push(parse_hex_escape(&mut chars, 8)?),
+                other => unescaped.push(other),
+            }
+        } else if ch == '"' {
+            return Some((unescaped, 1 + idx + 1));
+        } else {
+            unescaped.push(ch);
+        }
+    }
+    None
+}
+
+fn parse_hex_escape(chars: &mut std::str::CharIndices<'_>, digits: usize) -> Option<char> {
+    let mut hex = String::with_capacity(digits);
+    for _ in 0..digits {
+        let (_, ch) = chars.next()?;
+        hex.push(ch);
+    }
+    let code = u32::from_str_radix(&hex, 16).ok()?;
+    char::from_u32(code)
+}
+
+fn parse_single_quoted_key(line: &str) -> Option<(String, usize)> {
+    let mut unescaped = String::new();
+    let mut chars = line[1..].char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\'' {
+            if chars.peek().is_some_and(|&(_, next_ch)| next_ch == '\'') {
+                let _ = chars.next()?;
+                unescaped.push('\'');
+            } else {
+                return Some((unescaped, 1 + idx + 1));
+            }
+        } else {
+            unescaped.push(ch);
+        }
+    }
+    None
 }
 
 fn looks_like_iso_date(s: &str) -> bool {
@@ -1224,20 +1530,87 @@ fn is_valid_json_number(s: &str) -> bool {
     i == bytes.len()
 }
 
-fn write_json_string(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_top_level_key_enforces_yaml_1_2_colon_rule() {
+        assert_eq!(parse_top_level_key("https://example.com"), None);
+        assert_eq!(parse_top_level_key("foo:bar"), None);
+        assert_eq!(parse_top_level_key("\"a\":b"), None);
+        assert_eq!(parse_top_level_key("'a':b"), None);
+        assert_eq!(
+            parse_top_level_key("http://example.com: value"),
+            Some(("http://example.com".to_string(), " value"))
+        );
+        assert_eq!(
+            parse_top_level_key("empty_val:"),
+            Some(("empty_val".to_string(), ""))
+        );
     }
-    out.push('"');
+
+    #[test]
+    fn find_all_key_spans_handles_flow_col0_items_and_block_scalars() {
+        let lines: Vec<String> = [
+            "links: [",
+            "https://example.com,",
+            "foo:bar,",
+            "]",
+            "body: |2",
+            "    # inside block",
+            "    \"unclosed quote",
+            "status: active",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+        assert_eq!(find_all_key_spans(&lines, "links"), vec![(0, 4)]);
+        assert_eq!(find_all_key_spans(&lines, "body"), vec![(4, 7)]);
+        assert_eq!(find_all_key_spans(&lines, "status"), vec![(7, 8)]);
+        assert_eq!(find_all_key_spans(&lines, "https"), vec![]);
+    }
+
+    #[test]
+    fn yaml_parser_allows_scalar_aliases_as_keys_and_rejects_non_scalar_alias_keys() {
+        let ok_doc = "---\nk: &k my_key\n*k : 42\n---\n";
+        let parsed = parse_yaml_frontmatter_strict(ok_doc).unwrap();
+        assert_eq!(parsed.get("my_key"), Some(&YamlValue::Int(42)));
+
+        let bad_doc = "---\ns: &s [1, 2]\n? *s\n: 42\n---\n";
+        let err = parse_yaml_frontmatter_strict(bad_doc).unwrap_err();
+        assert!(matches!(err, CoreError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn patch_frontmatter_preserves_json_flow_colons_and_15k_quoted_flow_items_without_overflow() {
+        let doc = "---\nkeep: {\"k\":\"[\"}\nstatus: active\nowner: alice\n---\n\nBody\n";
+        let patched = patch_frontmatter(
+            doc,
+            &[PropOp::Set {
+                key: "keep".into(),
+                value: YamlValue::String("updated".into()),
+            }],
+        )
+        .unwrap();
+        assert!(patched.contains("status: active"), "{patched}");
+        assert!(patched.contains("owner: alice"), "{patched}");
+
+        let items = (0..15_000)
+            .map(|i| format!("\"item{i}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let big_doc = format!("---\nitems: [{items}]\nstatus: draft\n---\n\nBody\n");
+        let big_patched = patch_frontmatter(
+            &big_doc,
+            &[PropOp::Set {
+                key: "status".into(),
+                value: YamlValue::String("active".into()),
+            }],
+        )
+        .unwrap();
+        assert!(big_patched.contains("status: active"));
+        assert!(big_patched.contains("item14999"));
+    }
 }

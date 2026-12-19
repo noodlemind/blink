@@ -5,7 +5,7 @@ Guidance for agents working in this repository.
 ## Essential Commands
 
 - **Factory gate (run before committing)**: `npm run check` — runs `fmt:check`, `clippy` (workspace all-features + `blink --no-default-features`), `scripts/check-architecture.js`, Node tests, `cargo test --workspace`, and `cargo test -p blink --no-default-features`
-- **Audit routine**: `npm run audit` (`--quick` skips `check` & release build) — runs docs/pkg/feature-map drift audit, live multi-notebook `doctor --verify`, real PTY TUI journeys, and bench gate (`.agents/skills/blink-audit/SKILL.md`)
+- **Audit routine**: `npm run audit` (`--quick` skips `check` & release build) — runs docs/pkg/feature-map drift audit, live multi-notebook `doctor --verify`, `blink web` smoke, real PTY TUI journeys, and bench gate (`.agents/skills/blink-audit/SKILL.md`)
 - **Build**: `cargo build --release --workspace` — release binary at `target/release/blink` (workspace default member is `blink`)
 - **Test**: `cargo test --workspace` — workspace tests. `npm test` runs Node tests and then `cargo test --workspace`
 - **Single Rust test**: `cargo test --lib -p blink cli::route` or `cargo test --test integration capture_and_recall`
@@ -46,6 +46,7 @@ Decomposed into `types.rs`, `parsers.rs`, `store.rs`, and `lib.rs`. Implements t
 - `src/engine/` — `Blink` facade (`mod.rs`, `doc.rs`, `types.rs`): `capture`, `recall`, `get`, `recent`, `doctor`, `doctor_verify`, `reindex`, structured doc/graph/trail/WAL ops, sessions, notes. No user I/O.
 - `src/adapters/` — checkboxes, natural dates, sessions, graph, `doc_graph`, typed WAL state machine (`wal.rs`), ripgrep fallback, archive, maintenance.
 - `src/cli/` — routing (`route.rs`), formatted output (`output.rs`), editor open (`open.rs`), block capture (`block.rs`), meet (`prompt.rs`), interactive composer (`composer.rs` + `composer/{render,scope,tty}.rs`) and REPL (`repl.rs` + `repl/{commands,editor,meeting,scope,state}.rs`).
+- `src/web/` — local loopback browser companion (`mod.rs`, `http.rs`, `api.rs`, `security.rs`, `assets/`). No direct SQLite access; talks only to `Blink` facade.
 
 Capture writes the file before any index work. The CLI calls `Blink`; it does not open SQLite itself.
 
@@ -63,6 +64,7 @@ Capture writes the file before any index work. The CLI calls `Blink`; it does no
 | `blink block` | `$VISUAL` / `$EDITOR`, or stdin when piped |
 | `blink meet [title]` | line session; EOF saves a non-empty buffer |
 | `blink open <query>` | top match in `$VISUAL` then `$EDITOR` (conflict-guarded writeback) |
+| `blink web` / `blink serve` | foreground loopback browser companion (`--port <N>`, `--no-open`) |
 | `todo` / `task` / `todos` / `tasks` | list, add, or `done` |
 | `doc <op>` | structured document API: `put`, `get`, `amend`, `supersede`, `retire`, `list`, `search`, `links`, `graph`, `path`, `trail`, `notebooks`, `batch` |
 | `--notebook <name\|path>` / `BLINK_NOTEBOOK` | target a named/hierarchical notebook (e.g. `project/repo`) or path |
@@ -107,6 +109,6 @@ Rust tests that touch the store must set `BLINK_HOME` to a temp directory. In ad
 - **Property-based**: `crates/blink-core/tests/properties.rs` (YAML frontmatter round-trip/byte preservation & domain/path fuzzing) and `blink/tests/route_properties.rs` (CLI flag/routing fuzzing).
 - **Differential**: `blink/tests/differential.rs` (incremental vs full rebuild equivalence + SQLite vs Markdown fallback parity across `--no-default-features`).
 - **Golden contracts**: `blink/tests/golden_contracts.rs` (`blink/tests/snapshots/*.json`) and `crates/blink-mcp/tests/mcp_golden.rs` (`crates/blink-mcp/tests/snapshots/*.json`; update intentionally with `UPDATE_SNAPSHOTS=1`).
-- **Formal & crash recovery**: `blink/tests/wal_model.rs` (exhaustive BFS model checker for `supersede` WAL invariants) and crash-point fault-injection tests in `blink/src/engine/doc.rs`.
+- **Formal & crash recovery**: `blink/tests/wal_model.rs` (exhaustive BFS model checker for `supersede` WAL invariants), `blink/tests/composer_state_model.rs` (BFS TUI state model), `blink/tests/web_model.rs` (BFS web companion model) + `blink/tests/web_server.rs`, and crash-point fault-injection tests in `blink/src/engine/doc.rs`.
 
 Node tests live in `test/` and load helpers from `scripts/` (`scripts/check-architecture.js` validates workspace crate dependency rules cleanly) with zero install-time lifecycle scripts.

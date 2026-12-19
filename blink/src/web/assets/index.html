@@ -35,7 +35,7 @@
   </header>
 
   <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
-  <aside id="nav-drawer" class="nav-drawer" aria-label="Workspace navigation" hidden>
+  <aside id="nav-drawer" class="nav-drawer" role="dialog" aria-modal="true" aria-label="Workspace navigation" hidden>
     <div class="drawer-top">
       <div class="drawer-head">
         <span class="drawer-brand"><span class="brand-caret" aria-hidden="true">›</span> blink <span id="version-badge" class="version-tag"></span></span>
@@ -87,9 +87,10 @@
   <div id="auth-view" class="auth-view" hidden>
     <div class="auth-panel">
       <h1>Session token required</h1>
-      <p>Paste the token from the URL printed by <code>blink web</code>, or reopen the tokenized URL.</p>
+      <p>Paste the unlock token printed by <code>blink web</code>.</p>
       <form id="auth-form" class="auth-form">
-        <input id="auth-token-input" class="line-input" type="password" placeholder="Paste session token" required>
+        <label for="auth-token-input" class="sr-only">Session token</label>
+        <input id="auth-token-input" class="line-input" type="password" placeholder="Paste session token" aria-label="Session token" required>
         <button type="submit" class="accent-btn">Unlock</button>
       </form>
     </div>
@@ -109,6 +110,10 @@
             id="capture-input"
             class="capture-input"
             rows="1"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded="false"
+            aria-controls="composer-popover"
             autocomplete="off"
             spellcheck="true"
             placeholder="Write a thought, [] task, ? search, or /…"
@@ -128,11 +133,13 @@
     <div class="dialog-top">
       <h1 id="search-dialog-title" class="sr-only">Search notes</h1>
       <span class="search-glyph" aria-hidden="true">⌕</span>
+      <label for="search-dialog-input" class="sr-only">Search notes</label>
       <input
         id="search-dialog-input"
         class="search-dialog-input"
         type="search"
         placeholder="Jump to page, task, or #tag…"
+        aria-label="Search notes"
         autocomplete="off"
         autofocus
       >

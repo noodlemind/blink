@@ -604,3 +604,123 @@ fn multi_notebook_isolation_and_structured_doc_roundtrip() {
         .iter()
         .any(|n| n.name == "team/core" && n.registered));
 }
+
+#[test]
+fn non_tty_recall_never_silently_captures_and_cli_flags_behave_cleanly() {
+    use std::process::{Command, Stdio};
+
+    let home = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_blink");
+
+    // 1. `blink search nonexistent </dev/null` must NOT capture and must leave store empty.
+    let search_out = Command::new(bin)
+        .args(["search", "nonexistent"])
+        .env("BLINK_HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(search_out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&search_out.stdout).trim(),
+        "no matches"
+    );
+
+    // 2. `blink +idea </dev/null` (`+idea` is a search, not `+ idea`) must NOT capture either.
+    let plus_out = Command::new(bin)
+        .args(["+idea"])
+        .env("BLINK_HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(plus_out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&plus_out.stdout).trim(),
+        "no matches"
+    );
+
+    let active_dir = home.path().join("notebooks").join("active");
+    if active_dir.exists() {
+        let md_files: Vec<_> = std::fs::read_dir(&active_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+            .collect();
+        assert!(
+            md_files.is_empty(),
+            "non-tty recall mutated vault: {md_files:?}"
+        );
+    }
+
+    // 3. Invalid typed flags fail in non-JSON mode with exit code 2 (E_USAGE).
+    let bad_days = Command::new(bin)
+        .args(["todo", "--days", "abc"])
+        .env("BLINK_HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(bad_days.status.code(), Some(2));
+
+    let bad_port = Command::new(bin)
+        .args(["web", "--port", "abc"])
+        .env("BLINK_HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(bad_port.status.code(), Some(2));
+
+    let bad_limit = Command::new(bin)
+        .args(["todo", "--limit", "0"])
+        .env("BLINK_HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(bad_limit.status.code(), Some(2));
+
+    // 4. `blink home --reset --json` succeeds cleanly.
+    let home_reset = Command::new(bin)
+        .args(["home", "--reset", "--json"])
+        .env("BLINK_HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(home_reset.status.code(), Some(0));
+    let reset_json: serde_json::Value = serde_json::from_slice(&home_reset.stdout).unwrap();
+    assert_eq!(reset_json["reset"], true);
+
+    // 5. `blink search --where` / `--prefix` with empty bare query and `blink get --context 2 #id`.
+    let eng = Blink::with_home(home.path().to_path_buf());
+    eng.put_file(
+        std::path::Path::new("plans/p1.md"),
+        "---\nid: plan/1\ntitle: Plan One\nstatus: active\n---\n\nbody\n",
+        None,
+        true,
+    )
+    .unwrap();
+    let note = eng.capture("first line\nsecond line\nthird line").unwrap();
+
+    let where_search = Command::new(bin)
+        .args(["search", "--where", "status=active", "--json"])
+        .env("BLINK_HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(where_search.status.code(), Some(0));
+    let where_json: serde_json::Value = serde_json::from_slice(&where_search.stdout).unwrap();
+    assert_eq!(where_json["data"]["results"].as_array().unwrap().len(), 1);
+
+    let get_ctx = Command::new(bin)
+        .args([
+            "get",
+            "--context",
+            "2",
+            &format!("#{}", note.docid),
+            "--json",
+        ])
+        .env("BLINK_HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(get_ctx.status.code(), Some(0));
+    let get_json: serde_json::Value = serde_json::from_slice(&get_ctx.stdout).unwrap();
+    assert_eq!(get_json["docid"], note.docid);
+}

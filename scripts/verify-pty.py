@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import datetime
 import fcntl
 import hashlib
@@ -36,19 +37,61 @@ def strip_ansi(text: str) -> str:
 class PtySession:
     def __init__(self, binary: str, env: dict[str, str], rows: int = 30, cols: int = 100) -> None:
         self.master_fd, slave_fd = pty.openpty()
-        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-        self.proc = subprocess.Popen(
-            [binary],
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            env=env,
-            start_new_session=True,
-            close_fds=True,
-        )
-        os.close(slave_fd)
+        self.proc = None
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            self.proc = subprocess.Popen(
+                [binary],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=env,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except Exception:
+            try:
+                os.close(self.master_fd)
+            except OSError:
+                pass
+            raise
+        finally:
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._pending_text = ""
         self.raw_log = ""
         self.clean_log = ""
+
+    def _append_decoded(self, decoded: str, final: bool = False) -> None:
+        if not decoded and not (final and self._pending_text):
+            return
+        self.raw_log += decoded
+        buf = self._pending_text + decoded
+        if final:
+            self._pending_text = ""
+            self.clean_log += strip_ansi(buf)
+            return
+
+        hold_from = len(buf)
+        last_osc = buf.rfind("\x1b]")
+        if last_osc != -1:
+            osc_tail = buf[last_osc:]
+            if "\x07" not in osc_tail and "\x1b\\" not in osc_tail:
+                hold_from = last_osc
+        if hold_from == len(buf):
+            last_esc = buf.rfind("\x1b")
+            if last_esc != -1 and not ANSI_RE.match(buf[last_esc:]):
+                hold_from = last_esc
+        if hold_from > 0 and buf[hold_from - 1] == "\r":
+            hold_from -= 1
+
+        complete = buf[:hold_from]
+        self._pending_text = buf[hold_from:]
+        if complete:
+            self.clean_log += strip_ansi(complete)
 
     def _drain(self, timeout_s: float) -> bool:
         ready, _, _ = select.select([self.master_fd], [], [], timeout_s)
@@ -59,14 +102,13 @@ class PtySession:
         except OSError:
             return False
         if not chunk:
+            self._append_decoded(self.decoder.decode(b"", final=True), final=True)
             return False
-        decoded = chunk.decode("utf-8", errors="replace")
-        self.raw_log += decoded
-        self.clean_log = strip_ansi(self.raw_log)
+        decoded = self.decoder.decode(chunk, final=False)
+        self._append_decoded(decoded, final=False)
         return True
 
     def mark(self) -> int:
-        # Drain any pending bytes briefly so mark reflects post-action output cleanly.
         while self._drain(0.01):
             pass
         return len(self.clean_log)
@@ -95,6 +137,7 @@ class PtySession:
             if ret is not None:
                 while self._drain(0.02):
                     pass
+                self._append_decoded(self.decoder.decode(b"", final=True), final=True)
                 return ret
             self._drain(0.05)
         self.proc.kill()
@@ -105,7 +148,7 @@ class PtySession:
             os.close(self.master_fd)
         except OSError:
             pass
-        if self.proc.poll() is None:
+        if self.proc is not None and self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait(timeout=2)
 
@@ -146,14 +189,7 @@ def find_forbidden_non_md_files(notebook_dir: str) -> list[str]:
         return bad
     for root, _, files in os.walk(notebook_dir):
         for name in files:
-            if (
-                name.endswith(".sqlite")
-                or name.endswith(".sqlite-wal")
-                or name.endswith(".sqlite-shm")
-                or name.endswith(".offset")
-                or name == ".blink.lock"
-                or name == "ops_wal.json"
-            ):
+            if not name.endswith(".md"):
                 bad.append(os.path.join(root, name))
     return bad
 
@@ -191,7 +227,6 @@ def run_journeys(binary: str) -> dict:
         session.wait_for(["today ·"], timeout_s=5.0, label="initial composer")
         scenarios.append({"name": "startup_composer", "ok": True, "ms": round((time.monotonic() - t0) * 1000)})
 
-        # Scenario 1: /today truncation hint & /today all expansion
         t1 = time.monotonic()
         pos = session.mark()
         session.send("/today\r")
@@ -212,7 +247,6 @@ def run_journeys(binary: str) -> dict:
         assert "(+2 more carryover" not in all_out, "/today all should not truncate carryover"
         scenarios.append({"name": "today_and_today_all", "ok": True, "ms": round((time.monotonic() - t1) * 1000)})
 
-        # Scenario 2: Jump to page -> return to /today -> live natural-language date + Esc literal
         t2 = time.monotonic()
         pos = session.mark()
         session.send("/note Architecture\r")
@@ -240,7 +274,6 @@ def run_journeys(binary: str) -> dict:
         session.wait_for(["review today"], start_pos=pos_lit, label="literal note saved")
         scenarios.append({"name": "page_return_natural_dates_and_esc", "ok": True, "ms": round((time.monotonic() - t2) * 1000)})
 
-        # Scenario 3: /page live auto-suggest & open
         t3 = time.monotonic()
         pos = session.mark()
         session.send("/page Arc")
@@ -250,7 +283,6 @@ def run_journeys(binary: str) -> dict:
         session.wait_for(["[[Architecture]]"], start_pos=pos_open, label="/page Enter opens Architecture")
         scenarios.append({"name": "page_live_autosuggest_and_open", "ok": True, "ms": round((time.monotonic() - t3) * 1000)})
 
-        # Scenario 4: /nb dashboard & live notebook switch
         t4 = time.monotonic()
         pos = session.mark()
         session.send("/nb\r")
@@ -272,7 +304,6 @@ def run_journeys(binary: str) -> dict:
         assert exit_code == 0, f"Expected exit code 0 on /quit, got {exit_code}"
         scenarios.append({"name": "notebooks_dashboard_and_switch", "ok": True, "ms": round((time.monotonic() - t4) * 1000)})
 
-        # Scenario 5: On-disk sync & isolation checks
         t5 = time.monotonic()
         today_active = os.path.join(active_dir, f"{today.isoformat()}.md")
         with open(today_active, "r", encoding="utf-8") as fh:
@@ -302,6 +333,14 @@ def run_journeys(binary: str) -> dict:
         shutil.rmtree(temp_root, ignore_errors=True)
 
 
+def write_report(report_path: str, payload: dict) -> None:
+    parent = os.path.dirname(os.path.abspath(report_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(report_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify Blink interactive TUI via real PTY")
     parser.add_argument("--binary", help="Path to blink binary")
@@ -315,14 +354,12 @@ def main() -> int:
     except Exception as exc:
         err_payload = {"ok": False, "error": str(exc)}
         if args.report:
-            with open(args.report, "w", encoding="utf-8") as fh:
-                json.dump(err_payload, fh, indent=2)
+            write_report(args.report, err_payload)
         print(f"PTY verification failed: {exc}", file=sys.stderr)
         return 1
 
     if args.report:
-        with open(args.report, "w", encoding="utf-8") as fh:
-            json.dump(result, fh, indent=2)
+        write_report(args.report, result)
     summary = ", ".join(f"{s['name']}({s['ms']}ms)" for s in result["scenarios"])
     print(f"PTY verification passed ({len(result['scenarios'])} scenarios): {summary}")
     return 0

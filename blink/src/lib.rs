@@ -3,7 +3,7 @@
 //! - [`core`] — thin kernel substrate and four ports (`blink-core`)
 //! - [`adapters`] — optional feature adapters (graph/Zettels, checkboxes, fallback spool, sessions, maintenance)
 //! - [`engine`] — application facade composing core ports and adapters
-//! - [`cli`] — terminal interaction layer (Open-Right Rail REPL + subcommands)
+//! - [`cli`] — terminal interaction layer (interactive TUI/REPL + subcommands)
 //! - [`bench`] — optional performance harness (`--features bench`)
 
 pub use blink_core as core;

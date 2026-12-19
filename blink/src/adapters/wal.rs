@@ -315,7 +315,15 @@ pub fn find_wal_entry<'a>(entries: &'a [WalEntry], op_id: &str) -> Option<&'a Wa
 }
 
 pub fn upsert_wal_entry(cache_dir: &Path, entry: WalEntry) -> io::Result<()> {
+    let creating = !cache_dir.exists();
     fs::create_dir_all(cache_dir)?;
+    if creating {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
     let mut entries = load_wal(cache_dir)?;
     if let Some(existing) = entries.iter_mut().find(|e| e.op_id() == entry.op_id()) {
         *existing = entry;

@@ -82,10 +82,10 @@ impl Blink {
         prop_ops: Vec<PropOp>,
         replace_body: Option<String>,
     ) -> Result<MutationReceipt, CoreError> {
+        let lock = FileLock::acquire(&self.substrate.paths().lock_file())?;
         let path = self.resolve_doc_path(target)?;
         let display_rel = self.substrate.paths().rel_path(&path)?;
         reject_trail_mutation_path(&display_rel)?;
-        let lock = FileLock::acquire(&self.substrate.paths().lock_file())?;
         let existing_bytes = read_file_contained(&self.substrate.paths().notebook_dir, &path)?;
         let actual = compute_rev(&existing_bytes);
         if actual != expect_rev {
@@ -133,7 +133,9 @@ impl Blink {
         }
         #[cfg(feature = "sqlite-index")]
         if let Ok(Some(p)) = self.index.resolve_stable_id(&self.substrate, trimmed) {
-            return Ok(p);
+            if p.exists() {
+                return Ok(p);
+            }
         }
         if let Ok(res) = self.substrate.read(&ReadRequest::stable_id(trimmed)) {
             return Ok(res.path);
@@ -159,7 +161,9 @@ impl Blink {
         }
         #[cfg(feature = "sqlite-index")]
         if let Ok(Some(p)) = self.index.resolve_stable_id(&self.substrate, trimmed) {
-            return self.substrate.read(&ReadRequest::file(p));
+            if let Ok(res) = self.substrate.read(&ReadRequest::file(p)) {
+                return Ok(res);
+            }
         }
         if let Ok(res) = self.substrate.read(&ReadRequest::stable_id(trimmed)) {
             return Ok(res);
@@ -344,12 +348,17 @@ impl Blink {
                 }
                 let fm = parse_yaml_frontmatter(&res.body);
                 let matched_filters = filters.iter().all(|(k, v)| {
+                    let key = k.trim();
+                    if key.is_empty() {
+                        return true;
+                    }
+                    let val = v.trim();
                     fm.entries.iter().any(|(ek, ev)| {
-                        ek.eq_ignore_ascii_case(k.trim())
+                        ek.eq_ignore_ascii_case(key)
                             && ev.scalar_strings().iter().any(|(sv, vt)| {
-                                sv == v.trim()
+                                sv == val
                                     || ((*vt == "text" || *vt == "bool")
-                                        && sv.eq_ignore_ascii_case(v.trim()))
+                                        && sv.eq_ignore_ascii_case(val))
                             })
                     })
                 });
@@ -655,7 +664,13 @@ impl Blink {
 
         let nb_root = self.paths.notebooks_root();
         if nb_root.exists() {
-            collect_notebooks_under(&nb_root, &nb_root, &self.paths.notebook_name, &mut by_name)?;
+            collect_notebooks_under(
+                &nb_root,
+                &nb_root,
+                &self.paths.notebook_name,
+                false,
+                &mut by_name,
+            )?;
         }
 
         let registry = crate::adapters::config::load_registry(&self.paths.registry_path())?;
@@ -794,6 +809,11 @@ impl Blink {
                     if let Some(op_id) = &req.op_id {
                         if let Ok(wal_entries) = wal::load_wal(cache_dir) {
                             if let Some(existing) = wal::find_wal_entry(&wal_entries, op_id) {
+                                if !self.wal_entry_matches_missing_old_request(existing, &req) {
+                                    return Err(CoreError::Conflict(format!(
+                                        "op_id `{op_id}` does not match original supersede parameters"
+                                    )));
+                                }
                                 if matches!(
                                     existing.phase,
                                     WalPhase::Prepared { .. } | WalPhase::NewWritten { .. }
@@ -990,13 +1010,22 @@ impl Blink {
                 #[cfg(test)]
                 maybe_inject_crash(CrashPoint::AfterWalPrepared)?;
 
-                let put_receipt = self.substrate.put_file_with_lock(
+                let put_receipt = match self.substrate.put_file_with_lock(
                     &lock,
                     &validated_new,
                     &final_new_content,
                     None,
                     true,
-                )?;
+                ) {
+                    Ok(rec) => rec,
+                    Err(err) => {
+                        blink_core::trace::emit("wal.aborted", None, &err.to_string());
+                        if let Ok(aborted) = wal_entry.into_aborted(Some(err.to_string())) {
+                            let _ = wal::upsert_wal_entry(cache_dir, aborted);
+                        }
+                        return Err(err);
+                    }
+                };
                 paths_to_refresh.push(put_receipt.path.clone());
                 #[cfg(test)]
                 maybe_inject_crash(CrashPoint::AfterNewWrittenBeforeWal)?;
@@ -1015,7 +1044,7 @@ impl Blink {
                         .stable_id
                         .clone()
                         .unwrap_or_else(|| new_rel.clone());
-                    let amend = self.substrate.amend_file_with_lock(
+                    let amend = match self.substrate.amend_file_with_lock(
                         &lock,
                         &old_doc.path,
                         &req.expect_rev,
@@ -1030,7 +1059,16 @@ impl Blink {
                             },
                         ],
                         None,
-                    )?;
+                    ) {
+                        Ok(rec) => rec,
+                        Err(err) => {
+                            blink_core::trace::emit("wal.aborted", None, &err.to_string());
+                            if let Ok(aborted) = wal_entry.into_aborted(Some(err.to_string())) {
+                                let _ = wal::upsert_wal_entry(cache_dir, aborted);
+                            }
+                            return Err(err);
+                        }
+                    };
                     paths_to_refresh.push(amend.path.clone());
                     amend.new_rev
                 } else {
@@ -1039,6 +1077,8 @@ impl Blink {
                 #[cfg(test)]
                 maybe_inject_crash(CrashPoint::AfterOldAmended)?;
 
+                // Both new and old documents may already be updated on disk under NewWritten;
+                // preserve the WAL entry so doctor --verify flags it and retry completes recovery.
                 let trail_ev = trail::append_event_with_lock(
                     self.substrate.paths(),
                     &lock,
@@ -1254,9 +1294,88 @@ impl Blink {
             trail_path,
         })
     }
+    fn wal_entry_matches_missing_old_request(
+        &self,
+        existing: &WalEntry,
+        req: &SupersedeRequest,
+    ) -> bool {
+        if existing.meta.old_expect_rev != req.expect_rev
+            || existing.meta.update_old != req.update_old
+        {
+            return false;
+        }
+        let Ok(validated_new) = self.substrate.paths().validate_notebook_path(&req.new_path) else {
+            return false;
+        };
+        let Ok(new_rel) = self.substrate.paths().rel_path(&validated_new) else {
+            return false;
+        };
+        if existing.meta.new_rel != new_rel {
+            return false;
+        }
+
+        let target_trimmed = req.old_target.trim();
+        let target_rel = self
+            .substrate
+            .paths()
+            .validate_notebook_path(Path::new(target_trimmed))
+            .and_then(|p| self.substrate.paths().rel_path(&p))
+            .ok();
+        let old_rel_exact = target_trimmed == existing.meta.old_rel
+            || target_rel.as_deref() == Some(existing.meta.old_rel.as_str());
+        if !old_rel_exact && target_trimmed.ends_with(".md") {
+            return false;
+        }
+
+        let Ok(parsed_new) = parse_yaml_frontmatter_strict(&req.new_content) else {
+            return false;
+        };
+        if parsed_new.get("supersedes").is_some() {
+            let expected_rev = compute_rev(req.new_content.as_bytes());
+            if existing
+                .meta
+                .new_content_rev
+                .as_deref()
+                .is_some_and(|r| r != expected_rev)
+            {
+                return false;
+            }
+            if !old_rel_exact {
+                return parsed_new
+                    .get("supersedes")
+                    .and_then(|v| v.as_scalar_string())
+                    .is_some_and(|s| s.trim() == target_trimmed);
+            }
+            return true;
+        }
+
+        let matches_candidate_ref = |candidate_ref: &str| -> bool {
+            let Ok(patched) = patch_frontmatter(
+                &req.new_content,
+                &[PropOp::Set {
+                    key: "supersedes".into(),
+                    value: YamlValue::String(candidate_ref.to_string()),
+                }],
+            ) else {
+                return false;
+            };
+            let rev = compute_rev(patched.as_bytes());
+            existing
+                .meta
+                .new_content_rev
+                .as_deref()
+                .is_none_or(|r| r == rev)
+        };
+
+        if old_rel_exact {
+            matches_candidate_ref(&existing.meta.old_rel)
+        } else {
+            matches_candidate_ref(target_trimmed)
+        }
+    }
 }
 
-fn is_sealed_frontmatter(fm: &ParsedFrontmatter) -> bool {
+pub(crate) fn is_sealed_frontmatter(fm: &ParsedFrontmatter) -> bool {
     let sealed_truthy = match fm.get("sealed") {
         Some(YamlValue::Bool(b)) => *b,
         Some(YamlValue::Int(n)) => *n == 1,
@@ -1322,43 +1441,53 @@ fn score_fts_parity(title: &str, body: &str, fm_text: &str, raw_query: &str) -> 
         s
     };
 
-    if trimmed.to_uppercase().contains(" OR ") {
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let has_or = tokens.contains(&"OR")
+        || (tokens.len() > 1 && tokens.iter().any(|t| t.eq_ignore_ascii_case("OR")));
+
+    let mut pos_tokens: Vec<&str> = Vec::new();
+    let mut neg_terms: Vec<&str> = Vec::new();
+    for &tok in &tokens {
+        if has_or && tok.eq_ignore_ascii_case("OR") {
+            continue;
+        }
+        if let Some(neg) = tok.strip_prefix('-').filter(|s| !s.is_empty()) {
+            neg_terms.push(neg);
+        } else {
+            pos_tokens.push(tok);
+        }
+    }
+
+    if pos_tokens.is_empty() {
+        return None;
+    }
+
+    for neg in neg_terms {
+        if term_score(neg, false) > 0.0 {
+            return None;
+        }
+    }
+
+    if has_or {
         let mut best = 0.0f64;
-        for part in trimmed
-            .split_whitespace()
-            .filter(|p| !p.eq_ignore_ascii_case("OR"))
-        {
+        for part in pos_tokens {
             let allow_prefix = part.chars().last().is_some_and(|c| c.is_alphanumeric());
             best = best.max(term_score(part, allow_prefix));
         }
         return if best > 0.0 { Some(best) } else { None };
     }
 
-    if trimmed.contains(" -") {
+    if pos_tokens.len() < tokens.len() {
         let mut total = 0.0f64;
-        let mut has_pos = false;
-        for tok in trimmed.split_whitespace() {
-            if let Some(neg) = tok.strip_prefix('-').filter(|s| !s.is_empty()) {
-                if term_score(neg, false) > 0.0 {
-                    return None;
-                }
-            } else {
-                has_pos = true;
-                let allow_prefix = tok.chars().last().is_some_and(|c| c.is_alphanumeric());
-                let s = term_score(tok, allow_prefix);
-                if s <= 0.0 {
-                    return None;
-                }
-                total += s;
+        for tok in pos_tokens {
+            let allow_prefix = tok.chars().last().is_some_and(|c| c.is_alphanumeric());
+            let s = term_score(tok, allow_prefix);
+            if s <= 0.0 {
+                return None;
             }
+            total += s;
         }
-        return if has_pos && total > 0.0 {
-            Some(total)
-        } else if !has_pos {
-            Some(0.0)
-        } else {
-            None
-        };
+        return if total > 0.0 { Some(total) } else { None };
     }
 
     let allow_prefix = trimmed.chars().last().is_some_and(|c| c.is_alphanumeric());
@@ -1461,10 +1590,12 @@ fn collect_notebooks_under(
     root: &Path,
     dir: &Path,
     active_name: &str,
+    inside_notebook: bool,
     out: &mut std::collections::BTreeMap<String, NotebookEntry>,
 ) -> io::Result<()> {
     let entries = fs::read_dir(dir)?;
-    let mut has_notebook_content = false;
+    let mut has_notebook_marker = false;
+    let mut has_plain_md = false;
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -1479,18 +1610,27 @@ fn collect_notebooks_under(
             continue;
         }
         let path = entry.path();
-        if ft.is_file() && path.extension().is_some_and(|e| e == "md") {
-            has_notebook_content = true;
+        if ft.is_file()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
+            if blink_core::markdown::file_date(&path).is_some() {
+                has_notebook_marker = true;
+            } else {
+                has_plain_md = true;
+            }
         } else if ft.is_dir() {
             if matches!(name_s.as_ref(), "notes" | "archive" | "trails") {
-                has_notebook_content = true;
+                has_notebook_marker = true;
             } else {
                 subdirs.push(path);
             }
         }
     }
 
-    if dir != root && has_notebook_content {
+    let mut is_notebook = false;
+    if dir != root {
         if let Ok(rel) = dir.strip_prefix(root) {
             let label = rel
                 .components()
@@ -1500,7 +1640,13 @@ fn collect_notebooks_under(
                 })
                 .collect::<Vec<_>>()
                 .join("/");
-            if !label.is_empty() {
+            let qualifies = if inside_notebook {
+                has_notebook_marker || label == active_name
+            } else {
+                has_notebook_marker || has_plain_md || label == active_name
+            };
+            if !label.is_empty() && qualifies {
+                is_notebook = true;
                 out.insert(
                     label.clone(),
                     NotebookEntry {
@@ -1515,7 +1661,7 @@ fn collect_notebooks_under(
     }
 
     for sub in subdirs {
-        collect_notebooks_under(root, &sub, active_name, out)?;
+        collect_notebooks_under(root, &sub, active_name, inside_notebook || is_notebook, out)?;
     }
     Ok(())
 }
@@ -1876,6 +2022,123 @@ mod tests {
             verify2.ok,
             "WAL stranded after NewWritten NotFound: {:?}",
             verify2.issues
+        );
+
+        // 4. Prepared + deleted old file + mismatched op_id parameters -> returns Conflict without aborting live WAL.
+        let p4_put = engine
+            .put_file(
+                Path::new("plans/p4.md"),
+                "---\nid: p/four\ntitle: Four\nstatus: active\n---\n\nBody.\n",
+                None,
+                true,
+            )
+            .unwrap();
+        let p4_rev = p4_put.new_rev.unwrap();
+        arm_crash(CrashPoint::AfterWalPrepared);
+        let crashed_p4 = engine.supersede_doc(SupersedeRequest {
+            old_target: "p/four".into(),
+            expect_rev: p4_rev.clone(),
+            new_path: "plans/p4-next.md".into(),
+            new_content: "---\nid: p/four-next\ntitle: Four Next\n---\n\nBody.\n".into(),
+            update_old: true,
+            op_id: Some("op-p4-mismatch".into()),
+            reason: None,
+            actor: None,
+        });
+        disarm_crash();
+        assert!(matches!(crashed_p4, Err(CoreError::Io(_))));
+        fs::remove_file(dir.path().join("notebooks/active/plans/p4.md")).unwrap();
+        let mismatch_err = engine
+            .supersede_doc(SupersedeRequest {
+                old_target: "plans/p4.md".into(),
+                expect_rev: p4_rev,
+                new_path: "plans/different-target.md".into(),
+                new_content: "---\nid: p/four-other\ntitle: Other\n---\n\nBody.\n".into(),
+                update_old: true,
+                op_id: Some("op-p4-mismatch".into()),
+                reason: None,
+                actor: None,
+            })
+            .unwrap_err();
+        assert!(matches!(mismatch_err, CoreError::Conflict(_)));
+        let wal_entries = wal::load_wal(engine.paths().cache_dir()).unwrap();
+        let entry = wal::find_wal_entry(&wal_entries, "op-p4-mismatch").unwrap();
+        assert!(
+            matches!(entry.phase, wal::WalPhase::Prepared { .. }),
+            "mismatched retry must not abort live Prepared WAL entry: {:?}",
+            entry.phase
+        );
+
+        // 5. Trail failure after NewWritten keeps WAL in NewWritten so retry completes cleanly,
+        // and hierarchical child notebooks (`project` + `project/sub`) are both discovered.
+        let p5_put = engine
+            .put_file(
+                Path::new("plans/p5.md"),
+                "---\nid: p/five\ntitle: Five\nstatus: active\n---\n\nBody.\n",
+                None,
+                true,
+            )
+            .unwrap();
+        let p5_rev = p5_put.new_rev.unwrap();
+        let trails_blocker = dir.path().join("notebooks/active/trails");
+        if trails_blocker.exists() {
+            fs::remove_dir_all(&trails_blocker).unwrap();
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&trails_blocker)
+            .unwrap();
+        let trail_err = engine.supersede_doc(SupersedeRequest {
+            old_target: "p/five".into(),
+            expect_rev: p5_rev.clone(),
+            new_path: "plans/p5-next.md".into(),
+            new_content: "---\nid: p/five-next\ntitle: Five Next\n---\n\nBody.\n".into(),
+            update_old: true,
+            op_id: Some("op-p5-trail-fail".into()),
+            reason: None,
+            actor: None,
+        });
+        assert!(trail_err.is_err());
+        let wal_entries = wal::load_wal(engine.paths().cache_dir()).unwrap();
+        let entry5 = wal::find_wal_entry(&wal_entries, "op-p5-trail-fail").unwrap();
+        assert!(matches!(entry5.phase, wal::WalPhase::NewWritten { .. }));
+        fs::remove_file(&trails_blocker).unwrap();
+        let recovered5 = engine
+            .supersede_doc(SupersedeRequest {
+                old_target: "p/five".into(),
+                expect_rev: p5_rev,
+                new_path: "plans/p5-next.md".into(),
+                new_content: "---\nid: p/five-next\ntitle: Five Next\n---\n\nBody.\n".into(),
+                update_old: true,
+                op_id: Some("op-p5-trail-fail".into()),
+                reason: None,
+                actor: None,
+            })
+            .unwrap();
+        assert_eq!(recovered5.new_rel_path, "plans/p5-next.md");
+
+        let proj =
+            Blink::with_home_and_notebook(dir.path().to_path_buf(), Some("project")).unwrap();
+        proj.capture("parent notebook note").unwrap();
+        let proj_sub =
+            Blink::with_home_and_notebook(dir.path().to_path_buf(), Some("project/sub")).unwrap();
+        proj_sub.capture("child notebook note").unwrap();
+        let nb_names: Vec<String> = engine
+            .list_notebooks()
+            .unwrap()
+            .into_iter()
+            .map(|n| n.name)
+            .collect();
+        assert!(nb_names.contains(&"project".to_string()), "{nb_names:?}");
+        assert!(
+            nb_names.contains(&"project/sub".to_string()),
+            "{nb_names:?}"
+        );
+        assert!(
+            !nb_names.contains(&"active/plans".to_string()),
+            "{nb_names:?}"
         );
     }
 }

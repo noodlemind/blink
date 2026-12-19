@@ -26,17 +26,18 @@ npm run audit
 
 Stages executed:
 1. **`factory-check`** (`npm run check`): `cargo fmt --all -- --check`, `clippy -D warnings` (workspace all-features + `--no-default-features`), `scripts/check-architecture.js`, Node unit tests (`resolve-binary`, `check-binaries`, `check-architecture`, `audit-docs-and-pkg`), Rust workspace tests (property fuzzers, TUI `composer_state_model`, differential, golden contracts, `wal_model` BFS, fault injection), and `--no-default-features` tests.
-2. **`docs-and-pkg`** (`node scripts/audit-docs-and-pkg.js`): audits `README.md` npm link safety, `docs/*.md` accuracy vs live `SCHEMA_VERSION` and disk paths, manifest version parity, and `SLASH_COMMANDS` + file/section coverage across `.agents/skills/blink-audit/features/*.md`.
+2. **`docs-and-pkg`** (`node scripts/audit-docs-and-pkg.js`): audits `README.md` npm link safety, `docs/*.md` accuracy vs live `SCHEMA_VERSION` and disk paths, manifest version parity (including `.release-please-manifest.json`), and `SLASH_COMMANDS`, `MEET_SLASH_COMMANDS`, `COMMANDS`, plus file/section coverage across `.agents/skills/blink-audit/features/*.md`.
 3. **`release-build`**: builds `target/release/blink`.
 4. **`live-store-invariants`**: runs real multi-notebook `blink ++`, `doc put`/`amend`/`trail append`/`supersede`/`graph`, and `BLINK_TRACE=1 blink doctor --verify` in an isolated temp home, asserting JSON envelopes, JSONL trace output, and strictly `.md`-only notebook trees.
-5. **`pty-tui-journeys`** (`python3 scripts/verify-pty.py`): drives a real interactive PTY across `/today` vs `/today all`, page jump -> `/today` -> natural-language dates + `Esc` literal, `/page` live auto-suggest, `/nb` settings dashboard + live notebook switch, and disk isolation.
-6. **`bench-gate`** (`npm run check:bench`): enforces capture/recall/startup latency budgets.
+5. **`web-companion-smoke`**: starts `blink web --port 0 --no-open`, verifies loopback binding, auth enforcement (`401` unauthenticated vs `Bearer` token), `POST /api/capture` + `GET /api/day`, and clean `SIGINT` shutdown.
+6. **`pty-tui-journeys`** (`python3 scripts/verify-pty.py`): drives a real interactive PTY across `/today` vs `/today all`, page jump -> `/today` -> natural-language dates + `Esc` literal, `/page` live auto-suggest, `/nb` settings dashboard + live notebook switch, and disk isolation.
+7. **`bench-gate`** (`npm run check:bench`): enforces capture/recall/startup latency and quality budgets.
 
 ---
 
 ## Loop 2: Maintain (`maintain-verification-skill` pattern)
 
-A feature map rots the moment code changes. Periodically run parallel read-only `research` subagents — one per feature spec under `.agents/skills/blink-audit/features/` (`cli-routing.md`, `tui-repl.md`, `kernel-and-sync.md`, `index-and-doc-api.md`, `packaging-and-docs.md`) — comparing:
+A feature map rots the moment code changes. Periodically run parallel read-only `research` subagents — one per feature spec under `.agents/skills/blink-audit/features/` (`cli-routing.md`, `tui-repl.md`, `web-companion.md`, `kernel-and-sync.md`, `index-and-doc-api.md`, `packaging-and-docs.md`) — comparing:
 - Every file, command, flag, and keybinding listed in the spec against current source code.
 - Whether recent changes introduced new features, modes, or gotchas not yet covered by `scripts/verify-pty.py`, `blink/tests/composer_state_model.rs`, or `scripts/audit-docs-and-pkg.js`.
 - Update the affected `features/*.md` spec and harness whenever drift is found.

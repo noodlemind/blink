@@ -108,13 +108,16 @@ pub fn append_event_with_lock(
         return Err(CoreError::InvalidInput("trail op cannot be empty".into()));
     }
 
-    if let Some(op_id) = input
-        .op_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(existing) = find_event_by_op_id(paths, &target, op_id)? {
+    let clean_opt = |v: Option<String>| -> Option<String> {
+        v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    };
+    let actor = clean_opt(input.actor);
+    let prev_rev = clean_opt(input.prev_rev);
+    let new_rev = clean_opt(input.new_rev);
+    let op_id = clean_opt(input.op_id);
+
+    if let Some(ref oid) = op_id {
+        if let Some(existing) = find_event_by_op_id(paths, &target, oid)? {
             return Ok(existing);
         }
     }
@@ -138,48 +141,28 @@ pub fn append_event_with_lock(
         "at: {}\n",
         encode_yaml_scalar(&YamlValue::String(at.clone()))
     ));
-    if let Some(actor) = input
-        .actor
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(ref actor_s) = actor {
         fm.push_str(&format!(
             "actor: {}\n",
-            encode_yaml_scalar(&YamlValue::String(actor.to_string()))
+            encode_yaml_scalar(&YamlValue::String(actor_s.clone()))
         ));
     }
-    if let Some(prev) = input
-        .prev_rev
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(ref prev_s) = prev_rev {
         fm.push_str(&format!(
             "prev_rev: {}\n",
-            encode_yaml_scalar(&YamlValue::String(prev.to_string()))
+            encode_yaml_scalar(&YamlValue::String(prev_s.clone()))
         ));
     }
-    if let Some(new_r) = input
-        .new_rev
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(ref new_r) = new_rev {
         fm.push_str(&format!(
             "new_rev: {}\n",
-            encode_yaml_scalar(&YamlValue::String(new_r.to_string()))
+            encode_yaml_scalar(&YamlValue::String(new_r.clone()))
         ));
     }
-    if let Some(op_id) = input
-        .op_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(ref oid) = op_id {
         fm.push_str(&format!(
             "op_id: {}\n",
-            encode_yaml_scalar(&YamlValue::String(op_id.to_string()))
+            encode_yaml_scalar(&YamlValue::String(oid.clone()))
         ));
     }
     fm.push_str("---\n");
@@ -208,10 +191,10 @@ pub fn append_event_with_lock(
                     target,
                     op,
                     at,
-                    actor: input.actor.filter(|s| !s.trim().is_empty()),
-                    prev_rev: input.prev_rev.filter(|s| !s.trim().is_empty()),
-                    new_rev: input.new_rev.filter(|s| !s.trim().is_empty()),
-                    op_id: input.op_id.filter(|s| !s.trim().is_empty()),
+                    actor,
+                    prev_rev,
+                    new_rev,
+                    op_id,
                     note: clean_note,
                 });
             }

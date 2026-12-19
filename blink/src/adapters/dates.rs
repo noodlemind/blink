@@ -144,12 +144,15 @@ fn next_calendar_week_monday(today: NaiveDate) -> Option<NaiveDate> {
 }
 
 fn add_calendar_months(today: NaiveDate, months: i64) -> Option<NaiveDate> {
-    let total_months = (today.year() as i64) * 12 + (today.month0() as i64) + months;
+    let total_months = i64::from(today.year())
+        .checked_mul(12)?
+        .checked_add(i64::from(today.month0()))?
+        .checked_add(months)?;
     if total_months < 0 {
         return None;
     }
-    let y = (total_months / 12) as i32;
-    let m = ((total_months % 12) + 1) as u32;
+    let y = i32::try_from(total_months / 12).ok()?;
+    let m = u32::try_from((total_months % 12) + 1).ok()?;
     let day = today.day().min(days_in_month(y, m));
     NaiveDate::from_ymd_opt(y, m, day)
 }
@@ -213,9 +216,9 @@ fn parse_in_duration_expr(trimmed: &str, today: NaiveDate) -> Option<NaiveDate> 
         return None;
     }
     if unit.eq_ignore_ascii_case("day") || unit.eq_ignore_ascii_case("days") {
-        today.checked_add_signed(Duration::days(count))
+        today.checked_add_signed(chrono::TimeDelta::try_days(count)?)
     } else if unit.eq_ignore_ascii_case("week") || unit.eq_ignore_ascii_case("weeks") {
-        today.checked_add_signed(Duration::days(count.checked_mul(7)?))
+        today.checked_add_signed(chrono::TimeDelta::try_days(count.checked_mul(7)?)?)
     } else if unit.eq_ignore_ascii_case("month") || unit.eq_ignore_ascii_case("months") {
         add_calendar_months(today, count)
     } else if unit.eq_ignore_ascii_case("year") || unit.eq_ignore_ascii_case("years") {
@@ -241,7 +244,11 @@ fn parse_relative_offset(trimmed: &str, today: NaiveDate) -> Option<NaiveDate> {
     }
     let count: i64 = num_part.parse().ok()?;
     if unit == b'm' {
-        let months = if first == b'+' { count } else { -count };
+        let months = if first == b'+' {
+            count
+        } else {
+            count.checked_neg()?
+        };
         return add_calendar_months(today, months);
     }
     let days = if unit == b'w' {
@@ -249,10 +256,11 @@ fn parse_relative_offset(trimmed: &str, today: NaiveDate) -> Option<NaiveDate> {
     } else {
         count
     };
+    let delta = chrono::TimeDelta::try_days(days)?;
     if first == b'+' {
-        today.checked_add_signed(Duration::days(days))
+        today.checked_add_signed(delta)
     } else {
-        today.checked_sub_signed(Duration::days(days))
+        today.checked_sub_signed(delta)
     }
 }
 
@@ -390,9 +398,11 @@ fn parse_day_number(raw: &str) -> Option<u32> {
     let stripped = ["st", "nd", "rd", "th"]
         .into_iter()
         .find_map(|sfx| {
-            raw.len()
-                .checked_sub(sfx.len())
-                .and_then(|pos| raw[pos..].eq_ignore_ascii_case(sfx).then_some(&raw[..pos]))
+            let pos = raw.len().checked_sub(sfx.len())?;
+            let tail = raw.get(pos..)?;
+            tail.eq_ignore_ascii_case(sfx)
+                .then(|| raw.get(..pos))
+                .flatten()
         })
         .unwrap_or(raw);
     if stripped.is_empty() || !stripped.bytes().all(|b| b.is_ascii_digit()) {
@@ -491,6 +501,14 @@ fn expand_inline_date_tokens(seg: &str, today: NaiveDate) -> String {
     let mut i = 0usize;
 
     while i < bytes.len() {
+        if seg[i..].starts_with("[[") {
+            if let Some(rel_close) = seg[i + 2..].find("]]") {
+                let end = i + 2 + rel_close + 2;
+                out.push_str(&seg[i..end]);
+                i = end;
+                continue;
+            }
+        }
         let b = bytes[i];
         if (b == b'/' || b == b'@') && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
             if b == b'/' {
@@ -1544,7 +1562,7 @@ pub(crate) fn parse_time_token(tok: &str, ampm_tok: Option<&str>) -> Option<Stri
     let (h_str, m_str) = match core.split_once(':') {
         Some((h, m)) => (h, m),
         None => {
-            // Bare numbers without `am`/`pm` (like `at 9`) shouldn't greedily parse unless unambiguous or am/pm present.
+            // Bare numbers without `am`/`pm` (like `at 9`) require an explicit `HH:MM` colon.
             ampm?;
             (core, "00")
         }
@@ -1977,7 +1995,7 @@ mod tests {
         );
         assert!(detect_task_date("[] Call Bob [[2026-12-05]] at 3pm", friday).is_none());
 
-        // New boundaries, offsets, and spelled-out numbers
+        // Boundaries, offsets, and spelled-out numbers
         assert_eq!(parse_date_expr("eod", friday), Some(friday));
         assert_eq!(parse_date_expr("end of day", friday), Some(friday));
         assert_eq!(parse_date_expr("tonight", friday), Some(friday));
@@ -2015,7 +2033,7 @@ mod tests {
             NaiveDate::from_ymd_opt(2026, 12, 25)
         );
 
-        // Richer recurrence
+        // Multi-unit and interval recurrence
         let bi = detect_recurrence("[] Payroll biweekly", friday).unwrap();
         assert_eq!(bi.rule, RecurrenceRule::EveryNWeeks(2, None));
         assert_eq!(
@@ -2052,7 +2070,7 @@ mod tests {
             NaiveDate::from_ymd_opt(2025, 2, 28).unwrap()
         );
 
-        // Recurrence + explicit date clobbering fix
+        // Explicit date alongside recurrence overrides first occurrence
         assert_eq!(
             apply_task_scheduling("[] Weekly sync tomorrow", friday),
             "[] Weekly sync [[2026-12-05]]"

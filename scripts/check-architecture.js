@@ -80,29 +80,73 @@ function listRustFiles(dirPath) {
 }
 
 export function parseCargoTomlDeps(tomlText) {
-  const deps = new Set();
-  let inDepSection = false;
+  const depPackages = new Map();
+  let sectionMode = 'none';
+  let subtableAlias = null;
+
   for (const rawLine of tomlText.split(/\r?\n/)) {
     const line = rawLine.replace(/#.*$/, '').trim();
     if (!line) continue;
+
+    if (/^\[\[/.test(line)) {
+      sectionMode = 'none';
+      subtableAlias = null;
+      continue;
+    }
+
     const section = line.match(/^\[(.+)\]$/);
     if (section) {
       const name = section[1].trim();
-      inDepSection =
-        name === 'dependencies' ||
-        name === 'dev-dependencies' ||
-        name === 'build-dependencies' ||
-        /\.dependencies$/.test(name);
+      const subtableMatch = name.match(
+        /^(?:.+\.)?(?:dev-|build-)?dependencies\.([A-Za-z0-9_-]+)$/,
+      );
+      if (subtableMatch) {
+        sectionMode = 'subtable';
+        subtableAlias = subtableMatch[1];
+        if (!depPackages.has(subtableAlias)) {
+          depPackages.set(subtableAlias, null);
+        }
+      } else if (/^(?:.+\.)?(?:dev-|build-)?dependencies$/.test(name)) {
+        sectionMode = 'table';
+        subtableAlias = null;
+      } else {
+        sectionMode = 'none';
+        subtableAlias = null;
+      }
       continue;
     }
-    if (!inDepSection) continue;
-    const keyMatch = line.match(/^([A-Za-z0-9_-]+)\s*=/);
+
+    if (sectionMode === 'subtable' && subtableAlias) {
+      const pkgMatch = line.match(/^package\s*=\s*["']([^"']+)["']/);
+      if (pkgMatch) {
+        depPackages.set(subtableAlias, pkgMatch[1]);
+      }
+      continue;
+    }
+
+    if (sectionMode !== 'table') continue;
+    const keyMatch = line.match(/^([A-Za-z0-9_-]+)(?:\.([A-Za-z0-9_.-]+))?\s*=\s*(.+)$/);
     if (!keyMatch) continue;
     const alias = keyMatch[1];
-    const pkgMatch = line.match(/\bpackage\s*=\s*["']([^"']+)["']/);
-    deps.add(pkgMatch ? pkgMatch[1] : alias);
+    const subKey = keyMatch[2] || null;
+    const rhs = keyMatch[3];
+    if (!depPackages.has(alias)) {
+      depPackages.set(alias, null);
+    }
+    if (subKey === 'package') {
+      const pkgMatch = rhs.match(/^["']([^"']+)["']/);
+      if (pkgMatch) {
+        depPackages.set(alias, pkgMatch[1]);
+      }
+    } else if (!subKey) {
+      const pkgMatch = rhs.match(/\bpackage\s*=\s*["']([^"']+)["']/);
+      if (pkgMatch) {
+        depPackages.set(alias, pkgMatch[1]);
+      }
+    }
   }
-  return Array.from(deps);
+
+  return Array.from(depPackages.entries()).map(([alias, pkg]) => pkg || alias);
 }
 
 export function loadWorkspaceDepsFromManifests(repoRoot) {

@@ -128,6 +128,8 @@ pub(super) enum UndoEntry {
 pub(super) struct ReplState {
     pub(super) today_date: String,
     pub(super) focus: ReplFocus,
+    pub(super) home_override: Option<PathBuf>,
+    pub(super) notebook_override: Option<String>,
     pub(super) last_docids: Vec<String>,
     pub(super) last_todos: Vec<String>,
     pub(super) last_unlinked: Vec<UnlinkedHit>,
@@ -150,6 +152,8 @@ impl ReplState {
         ReplState {
             today_date,
             focus: ReplFocus::Today,
+            home_override: None,
+            notebook_override: None,
             last_docids: Vec::new(),
             last_todos: Vec::new(),
             last_unlinked: Vec::new(),

@@ -31,7 +31,7 @@ pub fn run_add(
 
 pub fn run_list(engine: &Blink, opts: &CliOptions) -> Result<(), Box<dyn std::error::Error>> {
     let list_opts = CheckboxListOptions {
-        limit: 50,
+        limit: opts.limit.unwrap_or(50),
         days: opts.days.unwrap_or(30),
     };
     let items = engine.list_open_checkboxes(list_opts)?;
@@ -55,7 +55,7 @@ pub fn run_done(
             // the command did not reveal.
             if let crate::engine::CompleteError::Ambiguous(items) = &err {
                 if !opts.json {
-                    print_ambiguous_checkboxes(items, false);
+                    print_ambiguous_checkboxes(items);
                 }
             }
             Err(err.into())

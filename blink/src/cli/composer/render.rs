@@ -11,6 +11,43 @@ use super::{
     MAX_MENU_ITEMS,
 };
 
+#[derive(Clone, Copy)]
+struct AnsiPalette {
+    dim: &'static str,
+    bold: &'static str,
+    cyan: &'static str,
+    green: &'static str,
+    yellow: &'static str,
+    rev: &'static str,
+    reset: &'static str,
+}
+
+impl AnsiPalette {
+    fn for_color(use_color: bool) -> Self {
+        if use_color {
+            Self {
+                dim: "\x1b[2m",
+                bold: "\x1b[1m",
+                cyan: "\x1b[36m",
+                green: "\x1b[32m",
+                yellow: "\x1b[33m",
+                rev: "\x1b[7m",
+                reset: "\x1b[0m",
+            }
+        } else {
+            Self {
+                dim: "",
+                bold: "",
+                cyan: "",
+                green: "",
+                yellow: "",
+                rev: "",
+                reset: "",
+            }
+        }
+    }
+}
+
 pub struct FrameRenderer {
     use_color: bool,
     emit_osc133: bool,
@@ -99,13 +136,16 @@ impl FrameRenderer {
             }
         }
 
-        let (dim, bold, cyan, green, yellow, rev, reset) = if self.use_color {
-            (
-                "\x1b[2m", "\x1b[1m", "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[7m", "\x1b[0m",
-            )
-        } else {
-            ("", "", "", "", "", "", "")
-        };
+        let palette = AnsiPalette::for_color(self.use_color);
+        let AnsiPalette {
+            dim,
+            bold,
+            cyan,
+            green,
+            yellow,
+            rev,
+            reset,
+        } = palette;
 
         let explicit_search = state.is_explicit_search();
         let trimmed = state.buffer.trim_start();
@@ -309,7 +349,12 @@ impl FrameRenderer {
                     .map(|r| (r.start, r.end))
                     .or_else(|| state.task_date.as_ref().map(|d| (d.start, d.end)));
                 if let Some((h_start, h_end)) = highlight_span {
-                    if h_end <= visible_text.len() && self.use_color {
+                    if self.use_color
+                        && h_start <= h_end
+                        && h_end <= visible_text.len()
+                        && visible_text.is_char_boundary(h_start)
+                        && visible_text.is_char_boundary(h_end)
+                    {
                         frame.push_str(&visible_text[..h_start]);
                         frame.push_str(cyan);
                         frame.push_str("\x1b[4m");
@@ -326,8 +371,8 @@ impl FrameRenderer {
                 frame.push_str(visible_text);
             }
 
-            let visible_cols = display_width(visible_text);
-            let mut ghost_len = 0usize;
+            let visible_end_col = advance_wrapped_cols(prompt_cols, visible_text, width);
+            let mut used_cols = visible_end_col;
             if idx == 0 && !explicit_search && visible_text.len() == line.len() {
                 let ghost_suffix = if state.cursor == state.buffer.len() && state.buffer.len() >= 2
                 {
@@ -339,8 +384,8 @@ impl FrameRenderer {
                 };
                 if let Some(ghost) = ghost_suffix {
                     let ghost_cols = display_width(ghost);
-                    if state.scope.is_none() || prompt_cols + visible_cols + ghost_cols < width {
-                        ghost_len = ghost_cols;
+                    if state.scope.is_none() || visible_end_col + ghost_cols < width {
+                        used_cols = advance_wrapped_cols(visible_end_col, ghost, width);
                         frame.push_str(dim);
                         frame.push_str(ghost);
                         frame.push_str(reset);
@@ -350,17 +395,16 @@ impl FrameRenderer {
 
             if cursor_in_line {
                 let raw_rel = &state.buffer[line_start_offset + hidden_bytes..state.cursor];
-                let rel_cols = if idx == 0 && explicit_search {
-                    display_width(raw_rel.strip_prefix('?').unwrap_or(raw_rel))
+                let rel_str = if idx == 0 && explicit_search {
+                    raw_rel.strip_prefix('?').unwrap_or(raw_rel)
                 } else {
-                    display_width(raw_rel)
+                    raw_rel
                 };
-                let abs_col = prompt_cols + rel_cols;
+                let abs_col = advance_wrapped_cols(prompt_cols, rel_str, width);
                 target_cursor_row = total_rows + (abs_col / width);
                 target_cursor_col = abs_col % width;
             }
 
-            let used_cols = prompt_cols + visible_cols + ghost_len;
             let tag_cols = display_width(&right_tag);
             let mut row_filled_width = used_cols > 0 && used_cols.is_multiple_of(width);
             if idx == 0 && !right_tag.is_empty() && used_cols + tag_cols + 3 <= width {
@@ -589,7 +633,7 @@ impl FrameRenderer {
                 } else {
                     format!("  [ ] {}   {}", item.text, item.date_label)
                 };
-                append_menu_row(&mut frame, &row_text, width, is_sel, dim, cyan, rev, reset);
+                append_menu_row(&mut frame, &row_text, width, is_sel, palette);
                 total_rows += 1;
             }
         } else if meet_open {
@@ -610,7 +654,7 @@ impl FrameRenderer {
                         item.date_label, item.display_title, item.meta
                     )
                 };
-                append_menu_row(&mut frame, &row_text, width, is_sel, dim, cyan, rev, reset);
+                append_menu_row(&mut frame, &row_text, width, is_sel, palette);
                 total_rows += 1;
             }
         } else if picker_open {
@@ -665,7 +709,7 @@ impl FrameRenderer {
                     _ => format!("[[{}]]", item.title),
                 };
                 let row_text = format!("  {prefix}{token}   {meta}");
-                append_menu_row(&mut frame, &row_text, width, is_sel, dim, cyan, rev, reset);
+                append_menu_row(&mut frame, &row_text, width, is_sel, palette);
                 total_rows += 1;
             }
         } else if slash_open {
@@ -691,7 +735,7 @@ impl FrameRenderer {
                     format!("{} {}", spec.name, spec.usage)
                 };
                 let row_text = format!("  {:<22} {}", left, spec.description);
-                append_menu_row(&mut frame, &row_text, width, is_sel, dim, cyan, rev, reset);
+                append_menu_row(&mut frame, &row_text, width, is_sel, palette);
                 total_rows += 1;
             }
         } else if matches_visible {
@@ -707,7 +751,7 @@ impl FrameRenderer {
                 } else {
                     format!("  {icon} {}  {}", item.label, item.preview)
                 };
-                append_menu_row(&mut frame, &row_text, width, is_sel, dim, cyan, rev, reset);
+                append_menu_row(&mut frame, &row_text, width, is_sel, palette);
                 total_rows += 1;
             }
         } else if let Some(scope) = scope {
@@ -755,7 +799,7 @@ impl FrameRenderer {
                 if blink_core::NotebookName::parse(trimmed).is_ok() {
                     frame.push('\n');
                     let create_row = format!("  + create & switch to \"{trimmed}\"   Enter");
-                    append_menu_row(&mut frame, &create_row, width, true, dim, cyan, rev, reset);
+                    append_menu_row(&mut frame, &create_row, width, true, palette);
                     total_rows += 1;
                 }
             }
@@ -847,16 +891,12 @@ impl FrameRenderer {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn append_menu_row(
     frame: &mut String,
     row_text: &str,
     width: usize,
     is_sel: bool,
-    dim: &str,
-    cyan: &str,
-    rev: &str,
-    reset: &str,
+    palette: AnsiPalette,
 ) {
     let (clipped, cols) = clip_to_display_width(row_text, width);
     if is_sel {
@@ -864,15 +904,30 @@ fn append_menu_row(
             .chars()
             .next()
             .map_or("", |c| &clipped[c.len_utf8()..]);
-        frame.push_str(&format!("{rev}{cyan}\u{25b8}{reset}{rev}{rest}{reset}"));
+        frame.push_str(&format!(
+            "{}{}\u{25b8}{}{}{rest}{}",
+            palette.rev, palette.cyan, palette.reset, palette.rev, palette.reset
+        ));
     } else {
-        frame.push_str(dim);
+        frame.push_str(palette.dim);
         frame.push_str(clipped);
-        frame.push_str(reset);
+        frame.push_str(palette.reset);
     }
     if cols < width {
         frame.push_str("\x1b[K");
     }
+}
+
+fn advance_wrapped_cols(start_col: usize, text: &str, width: usize) -> usize {
+    let mut col = start_col;
+    for ch in text.chars() {
+        let cw = char_display_width(ch);
+        if cw == 2 && width > 1 && (col % width) == width - 1 {
+            col += 1;
+        }
+        col += cw;
+    }
+    col
 }
 
 pub fn char_display_width(ch: char) -> usize {
