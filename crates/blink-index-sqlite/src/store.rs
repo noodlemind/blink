@@ -1165,7 +1165,7 @@ pub fn sanitize_fts_query(input: &str) -> String {
     }
 
     if pos_tokens.is_empty() {
-        return "\"\"".to_string();
+        return format_fts_term(trimmed);
     }
 
     let joiner = if has_or { " OR " } else { " AND " };

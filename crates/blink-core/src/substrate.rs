@@ -1827,7 +1827,7 @@ impl TextMatcher {
             };
         }
 
-        if !excluded.is_empty() {
+        if !excluded.is_empty() && !positive.is_empty() {
             let required = positive.into_iter().map(str::to_lowercase).collect();
             return Self::AndNot { required, excluded };
         }
@@ -1957,9 +1957,9 @@ mod tests {
         assert!(lead_neg.score("t", "rust compiler").is_some());
         assert!(lead_neg.score("t", "rust sports").is_none());
 
-        let only_neg = TextMatcher::parse("-sports");
-        assert!(only_neg.score("t", "rust compiler").is_some());
-        assert!(only_neg.score("t", "rust sports").is_none());
+        let only_neg = TextMatcher::parse("-flag");
+        assert!(only_neg.score("t", "check -flag here").is_some());
+        assert!(only_neg.score("t", "rust compiler").is_none());
 
         let or_neg = TextMatcher::parse("kubernetes\tOR\tcompiler\t-legacy");
         assert!(or_neg.score("t", "kubernetes guide").is_some());

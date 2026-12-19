@@ -171,11 +171,20 @@ pub(crate) fn resolve_editor_command(unix_default: &str) -> String {
 pub(crate) fn split_editor_command(command: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
-    let mut chars = command.chars().peekable();
     let mut quote: Option<char> = None;
     let mut started = false;
+    #[cfg(not(windows))]
+    let mut escaped = false;
 
-    while let Some(ch) = chars.next() {
+    for ch in command.chars() {
+        #[cfg(not(windows))]
+        if escaped {
+            current.push(ch);
+            started = true;
+            escaped = false;
+            continue;
+        }
+
         if let Some(active) = quote {
             if ch == active {
                 quote = None;
@@ -199,10 +208,7 @@ pub(crate) fn split_editor_command(command: &str) -> Vec<String> {
                 }
                 #[cfg(not(windows))]
                 {
-                    if let Some(next) = chars.next() {
-                        current.push(next);
-                        started = true;
-                    }
+                    escaped = true;
                 }
             }
             c if c.is_whitespace() => {
@@ -367,6 +373,16 @@ mod tests {
         assert_eq!(
             split_editor_command(r#""C:\Program Files\Code.exe" --wait"#),
             vec![r"C:\Program Files\Code.exe", "--wait"]
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            split_editor_command(r"/Applications/My\ Editor.app/bin/edit --wait"),
+            vec!["/Applications/My Editor.app/bin/edit", "--wait"]
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            split_editor_command(r"C:\Editors\nvim.exe --wait"),
+            vec![r"C:\Editors\nvim.exe", "--wait"]
         );
         assert!(split_editor_command("   ").is_empty());
     }

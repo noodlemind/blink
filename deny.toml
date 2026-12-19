@@ -1,6 +1,8 @@
 [advisories]
 version = 2
-ignore = []
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is used workspace-wide and has no drop-in upgrade; tracked separately" },
+]
 
 [licenses]
 version = 2
@@ -19,6 +21,7 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

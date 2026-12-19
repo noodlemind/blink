@@ -52,25 +52,31 @@ pub fn search(
             Ok(results)
         }
         Ok(out) if out.status.code() == Some(1) => Ok(Vec::new()),
-        _ => {
-            let hits = finder.find(&FindQuery::text(query, limit))?;
-            Ok(hits
-                .into_iter()
-                .map(|hit| {
-                    let first = hide_checkbox_ref(hit.body.lines().next().unwrap_or(&hit.title));
-                    SearchResult {
-                        display: first,
-                        docid: hit.docid,
-                        path: hit.path.to_string_lossy().to_string(),
-                        line_start: hit.line_start,
-                        line_end: hit.line_end,
-                        score: hit.score,
-                        body: hit.body,
-                    }
-                })
-                .collect())
-        }
+        _ => search_with_finder(finder, query, limit),
     }
+}
+
+fn search_with_finder(
+    finder: &dyn FindPort,
+    query: &str,
+    limit: u32,
+) -> Result<Vec<SearchResult>, Box<dyn std::error::Error>> {
+    let hits = finder.find(&FindQuery::text(query, limit))?;
+    Ok(hits
+        .into_iter()
+        .map(|hit| {
+            let first = hide_checkbox_ref(hit.body.lines().next().unwrap_or(&hit.title));
+            SearchResult {
+                display: first,
+                docid: hit.docid,
+                path: hit.path.to_string_lossy().to_string(),
+                line_start: hit.line_start,
+                line_end: hit.line_end,
+                score: hit.score,
+                body: hit.body,
+            }
+        })
+        .collect())
 }
 
 fn enrich_rg_result(result: &mut SearchResult, cache: &mut HashMap<String, (bool, Vec<Entry>)>) {
@@ -147,7 +153,15 @@ mod tests {
         assert_eq!(hits[0].docid, rec.docid);
         assert!(hits[0].body.contains("[[Alpha]]"));
 
+        let fallback_hits = search_with_finder(&sub, "-flag", 10).unwrap();
+        assert_eq!(fallback_hits.len(), 1);
+        assert_eq!(fallback_hits[0].docid, rec.docid);
+        assert!(fallback_hits[0].body.contains("[[Alpha]]"));
+
         let empty = search(&sub.paths().notebook_dir, &sub, "no-such-term-xyz", 10).unwrap();
         assert!(empty.is_empty());
+
+        let fallback_empty = search_with_finder(&sub, "no-such-term-xyz", 10).unwrap();
+        assert!(fallback_empty.is_empty());
     }
 }

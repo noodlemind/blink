@@ -1627,7 +1627,7 @@ mod tests {
             "(\"standup\" OR \"standup\"*) OR (\"kubernetes\" OR \"kubernetes\"*)"
         );
         assert_eq!(sanitize_fts_query("OR OR OR"), "\"\"");
-        assert_eq!(sanitize_fts_query("-neg"), "\"\"");
+        assert_eq!(sanitize_fts_query("-neg"), "(\"-neg\" OR \"-neg\"*)");
         assert_eq!(
             sanitize_fts_query("-neg alpha"),
             "(\"alpha\" OR \"alpha\"*) NOT \"neg\""
