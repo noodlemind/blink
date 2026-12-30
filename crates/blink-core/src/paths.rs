@@ -206,19 +206,18 @@ pub fn sidecar_path(filepath: &Path) -> PathBuf {
 }
 
 fn explicit_cache_root() -> Option<PathBuf> {
-    if let Ok(custom) = env::var("BLINK_CACHE_DIR") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return Some(expand_tilde(trimmed));
-        }
-    }
-    if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return Some(expand_tilde(trimmed).join("blink"));
-        }
-    }
-    None
+    cache_root_from(|key| env::var(key).ok())
+}
+
+/// The lookup is a parameter so tests need not change variables that every test running
+/// in the same process reads.
+fn cache_root_from(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let path = |key| {
+        let value = var(key)?;
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| expand_tilde(trimmed))
+    };
+    path("BLINK_CACHE_DIR").or_else(|| path("XDG_CACHE_HOME").map(|xdg| xdg.join("blink")))
 }
 
 fn platform_cache_root() -> Option<PathBuf> {
@@ -659,49 +658,25 @@ mod tests {
     }
 
     #[test]
-    fn cache_root_precedence_and_isolation_work() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_blink_cache = env::var_os("BLINK_CACHE_DIR");
-        let prev_xdg_cache = env::var_os("XDG_CACHE_HOME");
-
-        let custom_cache = tempfile::tempdir().unwrap();
-        let xdg_cache = tempfile::tempdir().unwrap();
-        let nb = tempfile::tempdir().unwrap();
-
-        env::remove_var("BLINK_CACHE_DIR");
-        env::set_var("XDG_CACHE_HOME", xdg_cache.path());
-        assert_eq!(resolve_cache_root(), xdg_cache.path().join("blink"));
-        assert!(notebook_cache_dir(nb.path()).starts_with(xdg_cache.path().join("blink")));
-
-        env::set_var("BLINK_CACHE_DIR", custom_cache.path());
-        assert_eq!(resolve_cache_root(), custom_cache.path());
-        assert!(notebook_cache_dir(nb.path()).starts_with(custom_cache.path()));
-
-        env::remove_var("BLINK_CACHE_DIR");
-        env::remove_var("XDG_CACHE_HOME");
-        assert_eq!(
-            resolve_cache_root(),
-            platform_cache_root().unwrap_or_else(temp_cache_root)
-        );
-
-        match prev_blink_cache {
-            Some(v) => env::set_var("BLINK_CACHE_DIR", v),
-            None => env::remove_var("BLINK_CACHE_DIR"),
-        }
-        match prev_xdg_cache {
-            Some(v) => env::set_var("XDG_CACHE_HOME", v),
-            None => env::remove_var("XDG_CACHE_HOME"),
-        }
+    fn cache_root_precedence_works() {
+        let root = |blink: Option<&str>, xdg: Option<&str>| {
+            cache_root_from(|key| match key {
+                "BLINK_CACHE_DIR" => blink.map(str::to_string),
+                "XDG_CACHE_HOME" => xdg.map(str::to_string),
+                other => panic!("unexpected variable {other}"),
+            })
+        };
+        let custom = Some(PathBuf::from("custom"));
+        assert_eq!(root(Some("custom"), Some("xdg")), custom);
+        assert_eq!(root(Some(" custom "), None), custom);
+        let xdg = Some(PathBuf::from("xdg").join("blink"));
+        assert_eq!(root(None, Some("xdg")), xdg);
+        assert_eq!(root(Some("  "), Some("xdg")), xdg);
+        assert_eq!(root(None, None), None);
     }
 
     #[test]
     fn cache_dir_is_stable_across_creation_symlinks_and_distinct_for_same_basename() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_blink_cache = env::var_os("BLINK_CACHE_DIR");
-        let prev_xdg_cache = env::var_os("XDG_CACHE_HOME");
-        env::remove_var("BLINK_CACHE_DIR");
-        env::remove_var("XDG_CACHE_HOME");
-
         let root = tempfile::tempdir().unwrap();
         let nb_uncreated = root.path().join("one").join("active");
         let before = notebook_cache_dir(&nb_uncreated);
@@ -750,22 +725,15 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let base_cache = temp_cache_root();
-            assert!(paths.cache_dir().starts_with(&base_cache));
+            if explicit_cache_root().is_none() {
+                assert!(paths.cache_dir().starts_with(&base_cache));
+            }
             let mode = std::fs::metadata(&base_cache).unwrap().permissions().mode();
             assert_eq!(
                 mode & 0o077,
                 0,
                 "temp cache root must not be group/world accessible"
             );
-        }
-
-        match prev_blink_cache {
-            Some(v) => env::set_var("BLINK_CACHE_DIR", v),
-            None => env::remove_var("BLINK_CACHE_DIR"),
-        }
-        match prev_xdg_cache {
-            Some(v) => env::set_var("XDG_CACHE_HOME", v),
-            None => env::remove_var("XDG_CACHE_HOME"),
         }
     }
 
