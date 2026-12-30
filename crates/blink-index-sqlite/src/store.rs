@@ -1251,7 +1251,11 @@ pub fn sanitize_fts_query(input: &str) -> String {
 /// side. BM25 alone does not put those first: it favours short text and title matches.
 pub(crate) fn side_by_side_query(input: &str) -> Option<String> {
     let trimmed = input.trim();
-    let is_operator = |t: &str| t.eq_ignore_ascii_case("OR") || t.starts_with('-');
+    let is_operator = |t: &str| {
+        t.eq_ignore_ascii_case("OR")
+            || t.strip_prefix('-')
+                .is_some_and(|word| !word.is_empty() && !word.starts_with('-'))
+    };
     let words = trimmed
         .split_whitespace()
         .filter(|t| t.chars().any(char::is_alphanumeric))

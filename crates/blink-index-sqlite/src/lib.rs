@@ -1646,6 +1646,17 @@ mod tests {
     }
 
     #[test]
+    fn only_plain_words_have_a_side_by_side_form() {
+        use crate::store::side_by_side_query;
+        for plain in ["a b", "a - b", "a --b"] {
+            assert!(side_by_side_query(plain).is_some(), "{plain}");
+        }
+        for other in ["a", "a -", "a OR b", "a -b", "\"a b\"", ""] {
+            assert!(side_by_side_query(other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
     fn sanitize_or() {
         assert_eq!(
             sanitize_fts_query("standup OR kubernetes"),
