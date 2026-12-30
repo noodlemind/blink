@@ -755,7 +755,32 @@ fn note_search_finds_all_words_in_any_order_indexed_or_not() {
         assert_eq!(find("postgres invoice"), 0, "no_index={no_index}");
         assert_eq!(find("\"over postgres\""), 0, "no_index={no_index}");
         assert_eq!(find("\"postgres over\""), 1, "no_index={no_index}");
+        assert_eq!(find("\"postgres\""), 1, "no_index={no_index}");
+        assert_eq!(find("\"postgres ov\""), 0, "no_index={no_index}");
+        assert_eq!(find("\"use OR postgres\""), 0, "no_index={no_index}");
         assert_eq!(find("\"dynamo\" OR \"invoice\""), 2, "no_index={no_index}");
+    }
+}
+
+#[test]
+fn words_side_by_side_rank_first_indexed_or_not() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = Blink::with_home(home.path().to_path_buf());
+    engine.capture("postgres billing moves friday").unwrap();
+    engine.capture("billing before the postgres move").unwrap();
+    for no_index in [false, true] {
+        let options = RecallOptions {
+            limit: 1,
+            no_index,
+            ..Default::default()
+        };
+        let hits = engine.recall("postgres billing", options).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(
+            hits[0].body.contains("postgres billing"),
+            "no_index={no_index}: {}",
+            hits[0].body
+        );
     }
 }
 

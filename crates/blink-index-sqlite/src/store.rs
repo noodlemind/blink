@@ -1154,14 +1154,14 @@ pub(crate) fn map_node_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<
 ///
 /// Several words match text containing all of them, in any order. The exact phrase is an
 /// extra alternative, so BM25 ranks text with the words side by side first. Double quotes
-/// ask for the phrase alone, `OR` for any word, and `-word` excludes one.
+/// ask for exactly those words side by side, `OR` for any word, and `-word` excludes one.
 pub fn sanitize_fts_query(input: &str) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return "\"\"".to_string();
     }
     if let Some(phrase) = blink_core::substrate::quoted_phrase(trimmed) {
-        return format_fts_term(phrase);
+        return format!("\"{phrase}\"");
     }
 
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();

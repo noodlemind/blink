@@ -914,7 +914,12 @@ fn dispatch(
             print_matches(&results, opts.json, opts.verbose || opts.explain);
             if results.is_empty() && !opts.json {
                 // Hints go to stderr so scripts reading stdout see only results.
-                if let Some(better) = engine.suggest_query(&query).filter(|_| !opts.no_index) {
+                let suggestion = if opts.no_index {
+                    None
+                } else {
+                    engine.suggest_query(&query)
+                };
+                if let Some(better) = suggestion {
                     eprintln!("did you mean: blink search {better}");
                 } else if stdin_tty {
                     eprintln!("(searched your notes; to save this instead: blink ++ {query})");

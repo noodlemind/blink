@@ -1627,7 +1627,7 @@ mod tests {
             sanitize_fts_query("b & a"),
             format!("(\"b & a\" OR \"b & a\"*) OR {both}")
         );
-        assert_eq!(sanitize_fts_query("\"b a\""), "(\"b a\" OR \"b a\"*)");
+        assert_eq!(sanitize_fts_query("\"b a\""), "\"b a\"");
         assert_eq!(sanitize_fts_query("b"), "(\"b\" OR \"b\"*)");
         // Quotes around separate terms are not one phrase.
         assert_eq!(

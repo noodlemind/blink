@@ -1315,6 +1315,13 @@ fn settle_view<'a>(
             || change.update == ViewUpdate::Show
             || (lines.len() > 1 && !(refresh && change.mutated)));
     if has_view {
+        if !change.navigated && matches!(state.focus, ReplFocus::Scope(_)) {
+            // An open panel would cover the output; /back returns to it.
+            state.push_nav_before(&NavLocation::Today);
+            state.focus = ReplFocus::Today;
+            composer.scope = None;
+            composer.set_mode(state.to_composer_mode());
+        }
         let day = change.navigated || lines[0].starts_with('\u{25c7}');
         screen.show(output, at_end && day);
         return Ok(());

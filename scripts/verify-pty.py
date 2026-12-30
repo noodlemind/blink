@@ -392,6 +392,9 @@ def run_full_screen_journey(binary: str) -> dict:
             ("/tdoay\r", "did you mean /today?"),
             ("a new thought\r", "saved to today"),
             ("/tasks\r", "esc exit"),
+            ("/help\r", "natural gestures"),
+            ("/back\r", "esc exit"),
+            ("\x1b", "/ commands"),
         ]:
             pos = session.mark()
             session.send(keys)
