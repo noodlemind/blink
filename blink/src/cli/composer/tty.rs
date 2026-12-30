@@ -44,10 +44,11 @@ pub(super) mod tty_vt {
         }
     }
 
-    /// Alternate screen plus wheel reporting. Without the latter, terminals turn the wheel
-    /// into arrow keys here, and Up on an empty prompt opens the last note for editing.
-    const ENTER_FULL_SCREEN: &[u8] = b"\x1b[?1049h\x1b[2J\x1b[H\x1b[?1000h\x1b[?1006h";
-    pub(super) const LEAVE_FULL_SCREEN: &[u8] = b"\x1b[?1006l\x1b[?1000l\x1b[?1049l";
+    /// Alternate screen plus mouse reporting (clicks, drags, wheel). Without the latter,
+    /// terminals turn the wheel into arrow keys here, and Up on an empty prompt opens the
+    /// last note for editing.
+    const ENTER_FULL_SCREEN: &[u8] = b"\x1b[?1049h\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h";
+    pub(super) const LEAVE_FULL_SCREEN: &[u8] = b"\x1b[?1006l\x1b[?1002l\x1b[?1049l";
 
     /// True while the alternate screen is showing, so it is left exactly once.
     pub(super) static FULL_SCREEN_SHOWN: AtomicBool = AtomicBool::new(false);
@@ -162,6 +163,28 @@ pub(super) mod tty_vt {
         }
     }
 
+    /// Decodes an SGR mouse report, `<button;column;row` ending in `M` (press or drag) or
+    /// `m` (release). Other buttons and modified clicks are left alone.
+    fn decode_mouse(report: &str) -> Option<KeyEvent> {
+        let pressed = report.ends_with('M');
+        let mut fields = report
+            .strip_prefix('<')?
+            .strip_suffix(['M', 'm'])?
+            .splitn(3, ';')
+            .map(|n| n.parse::<usize>().ok());
+        let button = fields.next()??;
+        let col = fields.next()??.checked_sub(1)?;
+        let row = fields.next()??.checked_sub(1)?;
+        match (button, pressed) {
+            (0, true) => Some(KeyEvent::MouseDown(col, row)),
+            (0, false) => Some(KeyEvent::MouseUp(col, row)),
+            (32, true) => Some(KeyEvent::MouseDrag(col, row)),
+            (64, true) => Some(KeyEvent::ScrollUp),
+            (65, true) => Some(KeyEvent::ScrollDown),
+            _ => None,
+        }
+    }
+
     fn decode_csi<FT>(read_timeout: &mut FT) -> io::Result<Option<KeyEvent>>
     where
         FT: FnMut(i32) -> io::Result<Option<u8>>,
@@ -193,8 +216,7 @@ pub(super) mod tty_vt {
             "5~" => KeyEvent::PageUp,
             "6~" => KeyEvent::PageDown,
             "Z" => KeyEvent::BackTab,
-            wheel if wheel.starts_with("<64;") && wheel.ends_with('M') => KeyEvent::ScrollUp,
-            wheel if wheel.starts_with("<65;") && wheel.ends_with('M') => KeyEvent::ScrollDown,
+            mouse if mouse.starts_with('<') => return Ok(decode_mouse(mouse)),
             "1;2A" => KeyEvent::ShiftUp,
             "1;2B" => KeyEvent::ShiftDown,
             "1;3A" => KeyEvent::AltUp,

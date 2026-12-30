@@ -1,5 +1,7 @@
 pub mod app;
 pub mod block;
+#[cfg(any(unix, windows))]
+pub(crate) mod clipboard;
 pub mod composer;
 pub mod doc;
 pub mod doctor;

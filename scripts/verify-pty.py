@@ -363,6 +363,17 @@ def run_full_screen_journey(binary: str) -> dict:
     }
     env.pop("BLINK_NOTEBOOK", None)
     env.pop("BLINK_INLINE", None)
+    # Stand-in clipboard tools, so a run never touches the real clipboard.
+    bin_dir = os.path.join(temp_root, "bin")
+    copied = os.path.join(temp_root, "copied.txt")
+    os.makedirs(bin_dir)
+    for tool in ("pbcopy", "wl-copy", "xclip"):
+        path = os.path.join(bin_dir, tool)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(f'#!/bin/sh\ncat > "{copied}"\n')
+        os.chmod(path, 0o755)
+    env["PATH"] = bin_dir + os.pathsep + env["PATH"]
+    env.setdefault("DISPLAY", ":0")
     session = PtySession(binary, env)
     try:
         session.wait_for(
@@ -385,6 +396,17 @@ def run_full_screen_journey(binary: str) -> dict:
             pos = session.mark()
             session.send(keys)
             session.wait_for([expected], start_pos=pos, label=f"after {keys!r}")
+        pos = session.mark()
+        session.send("/today\r")
+        session.wait_for(["a new thought"], start_pos=pos, label="today before selecting")
+        row = max(int(m) for m in re.findall(r"\x1b\[(\d+);1H(?:(?!\x1b\[\d+;1H).)*?a new thought", session.raw_log))
+        pos = session.mark()
+        session.send(f"\x1b[<0;1;{row}M\x1b[<32;40;{row}M\x1b[<32;90;{row}M\x1b[<0;90;{row}m")
+        session.wait_for(["copied"], start_pos=pos, label="drag to copy")
+        with open(copied, encoding="utf-8") as fh:
+            assert "a new thought" in fh.read(), "Dragging must copy the selected text"
+        assert "\x1b]52;c;" in session.raw_log, "Copy must also reach the terminal's clipboard"
+
         rows = set(CURSOR_RE.findall(session.raw_log[raw_from:]))
         assert rows == {"28"}, f"Input line moved between rows {sorted(rows)}"
 

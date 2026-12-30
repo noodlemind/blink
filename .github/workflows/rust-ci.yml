@@ -44,6 +44,11 @@ jobs:
       - name: Verify Windows binary is self-contained
         if: runner.os == 'Windows'
         run: node scripts/check-windows-runtime.js target/release/blink.exe
+      - name: Full-screen journey in a Windows console
+        if: runner.os == 'Windows'
+        run: |
+          python -m pip install --disable-pip-version-check pywinpty==3.1.2
+          python scripts/verify-windows-console.py target/release/blink.exe
 
   deny:
     runs-on: ubuntu-latest

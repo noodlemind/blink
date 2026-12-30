@@ -21,6 +21,33 @@ struct View {
     /// Rows a page key moves, from the last draw.
     page: usize,
     max_offset: usize,
+    /// Rows on the terminal now, which is what the mouse selects from.
+    drawn: Vec<String>,
+    selection: Option<Selection>,
+}
+
+/// Screen cells between where the button went down and where the pointer is, inclusive.
+#[derive(Clone, Copy)]
+struct Selection {
+    anchor: (usize, usize),
+    head: (usize, usize),
+}
+
+impl Selection {
+    /// Selected columns of `row`, as a half-open range.
+    fn columns(&self, row: usize) -> Option<(usize, usize)> {
+        let (from, to) = if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        };
+        if !(from.0..=to.0).contains(&row) {
+            return None;
+        }
+        let start = if row == from.0 { from.1 } else { 0 };
+        let end = if row == to.0 { to.1 + 1 } else { usize::MAX };
+        Some((start, end))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,6 +120,50 @@ impl Screen {
         self.scroll_lines(pages * page as isize);
     }
 
+    pub fn start_selection(&mut self, col: usize, row: usize) {
+        if let Some(view) = &mut self.full {
+            view.selection = Some(Selection {
+                anchor: (row, col),
+                head: (row, col),
+            });
+        }
+    }
+
+    pub fn extend_selection(&mut self, col: usize, row: usize) {
+        if let Some(selection) = self.full.as_mut().and_then(|v| v.selection.as_mut()) {
+            selection.head = (row, col);
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        if let Some(view) = &mut self.full {
+            view.selection = None;
+        }
+    }
+
+    /// Text under the selection. A click without a drag selects nothing.
+    pub fn selected_text(&self, cols: usize) -> Option<String> {
+        let view = self.full.as_ref()?;
+        let selection = view.selection.filter(|s| s.anchor != s.head)?;
+        let mut text = String::new();
+        let mut joined = true;
+        for (row, line) in view.drawn.iter().enumerate() {
+            let Some((start, end)) = selection.columns(row) else {
+                continue;
+            };
+            let (_, part) = mark_columns(line, start, end);
+            if !joined {
+                text.push('\n');
+            }
+            // A row filled to the edge continues on the next one, as with a long link.
+            let (_, whole) = mark_columns(line, 0, usize::MAX);
+            joined = whole.chars().map(char_display_width).sum::<usize>() == cols
+                && !whole.ends_with([' ', '\u{2500}']);
+            text.push_str(if joined { &part } else { part.trim_end() });
+        }
+        Some(text).filter(|t| !t.trim().is_empty())
+    }
+
     pub fn draw(&mut self, frame: &ComposedFrame, cols: usize, rows: usize) -> io::Result<()> {
         let Some(view) = &mut self.full else {
             return Ok(());
@@ -101,8 +172,15 @@ impl Screen {
         let mut out = String::with_capacity(4096);
         out.push_str("\x1b[?2026h\x1b[?25l");
         for (idx, line) in lines.iter().enumerate() {
+            let columns = view
+                .selection
+                .filter(|s| s.anchor != s.head)
+                .and_then(|s| s.columns(idx));
+            let marked = columns.map(|(start, end)| mark_columns(line, start, end).0);
+            let line = marked.as_ref().unwrap_or(line);
             out.push_str(&format!("\x1b[{};1H\x1b[0m\x1b[K{line}", idx + 1));
         }
+        view.drawn = lines;
         out.push_str(&format!(
             "\x1b[0m\x1b[{};{}H\x1b[?25h\x1b[?2026l",
             cursor_row + 1,
@@ -262,6 +340,51 @@ fn wrap_rows(text: &str, cols: usize) -> Vec<String> {
     rows
 }
 
+/// Returns `line` with columns `start..end` in reverse video, and the plain text in them.
+fn mark_columns(line: &str, start: usize, end: usize) -> (String, String) {
+    let mut marked = String::with_capacity(line.len() + 16);
+    let mut text = String::new();
+    let mut col = 0usize;
+    let mut inside = false;
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            // Rows only carry colour sequences, which may switch reverse video off.
+            marked.push(ch);
+            for c in chars.by_ref() {
+                marked.push(c);
+                if c == 'm' {
+                    break;
+                }
+            }
+            if inside {
+                marked.push_str("\x1b[7m");
+            }
+            continue;
+        }
+        let width = char_display_width(ch);
+        // A combining mark belongs to the character before it.
+        let selected = if width == 0 {
+            inside
+        } else {
+            col < end && col + width > start
+        };
+        if selected != inside {
+            marked.push_str(if selected { "\x1b[7m" } else { "\x1b[27m" });
+            inside = selected;
+        }
+        if selected {
+            text.push(ch);
+        }
+        marked.push(ch);
+        col += width;
+    }
+    if inside {
+        marked.push_str("\x1b[27m");
+    }
+    (marked, text)
+}
+
 /// Text with escape sequences and blank lines removed, one entry per line.
 pub fn plain_lines(bytes: &[u8]) -> Vec<String> {
     wrap_rows(&String::from_utf8_lossy(bytes), usize::MAX)
@@ -355,6 +478,36 @@ mod tests {
                 assert!(row < rows && col < cols);
             }
         }
+    }
+
+    #[test]
+    fn dragging_selects_text_in_either_direction() {
+        let select = |lines: &[&str], from: (usize, usize), to: (usize, usize)| {
+            let mut screen = Screen::new(true);
+            screen.full.as_mut().unwrap().drawn = lines.iter().map(|l| l.to_string()).collect();
+            screen.start_selection(from.0, from.1);
+            screen.extend_selection(to.0, to.1);
+            screen.selected_text(10)
+        };
+        let rows = ["\x1b[2mone\x1b[0m two  ", "three", "日本 x"];
+        assert_eq!(select(&rows, (4, 0), (2, 1)).unwrap(), "two\nthr");
+        assert_eq!(select(&rows, (2, 1), (4, 0)).unwrap(), "two\nthr");
+        assert_eq!(select(&rows, (1, 2), (2, 2)).unwrap(), "日本");
+        assert_eq!(select(&rows, (4, 0), (4, 0)), None);
+        assert_eq!(select(&rows, (20, 0), (30, 0)), None);
+        // A wrapped link is copied whole; the rule above the input line is not joined on.
+        assert_eq!(
+            select(&["https://ab", "c.de"], (0, 0), (9, 1)).unwrap(),
+            "https://abc.de"
+        );
+        assert_eq!(
+            select(&["──────────", "x"], (0, 0), (0, 1)).unwrap(),
+            "──────────\nx"
+        );
+        assert_eq!(
+            mark_columns("a\x1b[2mbc\x1b[0md", 1, 3).0,
+            "a\x1b[2m\x1b[7mbc\x1b[0m\x1b[7m\x1b[27md"
+        );
     }
 
     #[test]

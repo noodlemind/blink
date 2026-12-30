@@ -12,6 +12,7 @@
 ## Owning files
 - `blink/src/cli/composer.rs`
 - `blink/src/cli/screen.rs`
+- `blink/src/cli/clipboard.rs`
 - `blink/src/cli/composer/render.rs`
 - `blink/src/cli/composer/scope.rs`
 - `blink/src/cli/composer/tty.rs`
@@ -23,6 +24,7 @@
 - `blink/src/cli/repl/state.rs`
 - `blink/src/adapters/dates.rs`
 - `scripts/verify-pty.py`
+- `scripts/verify-windows-console.py` (Windows CI)
 
 ## How to reach it
 Launch `blink` with zero arguments on an interactive TTY (or `python3 scripts/verify-pty.py`), or drive piped stdin commands in tests via `run_repl_with_io`.
@@ -48,6 +50,7 @@ python3 scripts/verify-pty.py
 - `/nb` / `/notebooks` / `/settings` displays `home`, `active`, notebook list, `indexed`, and `cache`, and switches or creates validated notebooks cleanly.
 
 ## Gotchas
-- Mouse wheel reporting is on in full screen because terminals otherwise send the wheel as arrow keys, and `↑` on an empty prompt opens the last note for editing.
+- Dragging selects from the rows on screen and copies on release (`clipboard.rs`: the platform's tool plus OSC 52), because mouse reporting takes over the terminal's own selection.
+- Mouse reporting is on in full screen because terminals otherwise send the wheel as arrow keys, and `↑` on an empty prompt opens the last note for editing.
 - In interactive TTY raw mode (`blink/src/cli/composer/tty.rs`), `decode_escape` uses a `25ms` (`read_timeout(25)`) timeout to disambiguate standalone `Esc` from `Alt+...` / CSI sequences; sending `\x1b` (`Esc`) back-to-back with `\r` within `25ms` is interpreted as `Alt+Enter` (`KeyEvent::Newline`), so wait for the rendered UI marker before pressing `\r` in PTY scripts.
 - Wait for `composer.picker_kind != Some(LinkPickerKind::Page)` guard in `repl.rs` so `sync_focus` does not immediately wipe an opened `/page ` picker.

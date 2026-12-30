@@ -30,6 +30,8 @@ use crate::adapters::templates;
 use crate::engine::{Blink, CheckboxListOptions, RecallOptions};
 
 #[cfg(any(unix, windows))]
+use super::clipboard;
+#[cfg(any(unix, windows))]
 use super::composer::tty::{has_pending_input, read_key_event, term_size, term_width, RawTerminal};
 #[cfg(any(unix, windows))]
 use super::composer::{
@@ -332,6 +334,16 @@ where
             }
             other => other,
         };
+
+        if full_screen {
+            if let Some(redraw) = select_with_mouse(&mut stdout, &mut composer, &key) {
+                if redraw && pending_key.is_none() && !has_pending_input() {
+                    render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
+                }
+                continue;
+            }
+            stdout.clear_selection();
+        }
 
         let key = if full_screen {
             match (key, composer.scope.is_some()) {
@@ -1335,6 +1347,32 @@ fn settle_view<'a>(
         };
     }
     Ok(())
+}
+
+/// Drag to select, release to copy. Returns `None` for keys that are not mouse buttons,
+/// otherwise whether the screen changed.
+#[cfg(any(unix, windows))]
+fn select_with_mouse(
+    screen: &mut Screen,
+    composer: &mut ComposerState,
+    key: &KeyEvent,
+) -> Option<bool> {
+    match *key {
+        KeyEvent::MouseDown(col, row) => screen.start_selection(col, row),
+        KeyEvent::MouseDrag(col, row) => screen.extend_selection(col, row),
+        KeyEvent::MouseUp(col, row) => {
+            screen.extend_selection(col, row);
+            if let Some(text) = screen.selected_text(term_width()) {
+                composer.notice = Some(if clipboard::copy(&text) {
+                    "\u{2713} copied".into()
+                } else {
+                    "sent to your terminal's clipboard".into()
+                });
+            }
+        }
+        _ => return None,
+    }
+    Some(true)
 }
 
 /// Scrolls the full-screen view. Returns false for keys that do not scroll.

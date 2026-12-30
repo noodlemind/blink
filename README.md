@@ -51,7 +51,8 @@ blink help advanced                    # reindex, doctor, bench, extensions
 
 Run `blink` in a terminal. It opens full screen on today: your entries, tasks due today, unfinished tasks from earlier days, and recent notes when today is still empty. The input line stays at the bottom; views replace each other above it.
 
-- **Scroll** with `PgUp` / `PgDn` or the mouse wheel. To select text with the mouse, hold `Option` (iTerm2), `Fn` (Terminal.app), or `Shift` (most others).
+- **Scroll** with `PgUp` / `PgDn` or the mouse wheel.
+- **Copy** by dragging over text; it is on your clipboard when you let go.
 - **Prefer it in your shell?** `blink --inline`, or `export BLINK_INLINE=1` to make that the default. Output then stays in your terminal's own scrollback.
 
 Then start typing:
