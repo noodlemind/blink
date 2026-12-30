@@ -1509,7 +1509,13 @@ fn score_fts_parity(title: &str, body: &str, fm_text: &str, raw_query: &str) -> 
     } else {
         0.0
     };
-    Some(phrase + all_words).filter(|s| *s > 0.0)
+    // A word scores at most 15, so this puts any phrase match above any other.
+    let side_by_side = if phrase > 0.0 && words.len() > 1 {
+        15.0 * words.len() as f64
+    } else {
+        0.0
+    };
+    Some(phrase + all_words + side_by_side).filter(|s| *s > 0.0)
 }
 
 #[cfg(not(feature = "sqlite-index"))]

@@ -785,6 +785,46 @@ fn words_side_by_side_rank_first_indexed_or_not() {
 }
 
 #[test]
+fn a_long_note_with_the_phrase_ranks_above_a_short_one_without() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = Blink::with_home(home.path().to_path_buf());
+    let padding = "padding ".repeat(2000);
+    for (path, title, body) in [
+        (
+            "notes/long.md",
+            "overview",
+            format!("postgres billing {padding}"),
+        ),
+        (
+            "notes/short.md",
+            "billing postgres",
+            "then billing before postgres".into(),
+        ),
+    ] {
+        let content = format!("---\ntitle: {title}\n---\n\n# {title}\n\n{body}\n");
+        std::fs::create_dir_all(home.path().join("notebooks/active/notes")).unwrap();
+        std::fs::write(home.path().join("notebooks/active").join(path), content).unwrap();
+    }
+    let docs = engine
+        .query_docs(Some("postgres billing"), &[], None, 1)
+        .unwrap();
+    assert_eq!(docs[0].rel_path, "notes/long.md");
+    for no_index in [false, true] {
+        let options = RecallOptions {
+            limit: 1,
+            no_index,
+            ..Default::default()
+        };
+        let hits = engine.recall("postgres billing", options).unwrap();
+        assert!(
+            hits[0].path.ends_with("long.md"),
+            "no_index={no_index}: {}",
+            hits[0].path
+        );
+    }
+}
+
+#[test]
 fn misspelled_search_suggests_words_that_find_something() {
     let home = tempfile::tempdir().unwrap();
     let engine = Blink::with_home(home.path().to_path_buf());
