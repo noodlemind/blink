@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.14.0](https://github.com/noodlemind/blink/compare/v0.13.0...v0.14.0) (2026-12-30)
+
+
+### Features
+
+* open full screen with today's work and find notes by any words ([#116](https://github.com/noodlemind/blink/issues/116)) ([a82805d](https://github.com/noodlemind/blink/commit/a82805d1522ad9c26602bf9fe20ca64494c4749c))
+
+
+### Bug Fixes
+
+* always rank the exact phrase first in search ([#117](https://github.com/noodlemind/blink/issues/117)) ([c3a72d3](https://github.com/noodlemind/blink/commit/c3a72d374730a3ad2fe22889a215dc563643965f))
+* resolve P0-P5 audit, formal-model, security, and Codex review findings ([#114](https://github.com/noodlemind/blink/issues/114)) ([bfee327](https://github.com/noodlemind/blink/commit/bfee327d76cfd1a4d500a25b6e18d5b4106aa75a))
+
 ## [0.13.0](https://github.com/noodlemind/blink/compare/v0.12.1...v0.13.0) (2026-12-14)
 
 
