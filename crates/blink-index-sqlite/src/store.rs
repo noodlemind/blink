@@ -1160,8 +1160,8 @@ pub fn sanitize_fts_query(input: &str) -> String {
     if trimmed.is_empty() {
         return "\"\"".to_string();
     }
-    if trimmed.len() > 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        return format_fts_term(&trimmed[1..trimmed.len() - 1]);
+    if let Some(phrase) = blink_core::substrate::quoted_phrase(trimmed) {
+        return format_fts_term(phrase);
     }
 
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();

@@ -1441,8 +1441,7 @@ fn score_fts_parity(title: &str, body: &str, fm_text: &str, raw_query: &str) -> 
         s
     };
 
-    if trimmed.len() > 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        let phrase = &trimmed[1..trimmed.len() - 1];
+    if let Some(phrase) = blink_core::substrate::quoted_phrase(trimmed) {
         let allow_prefix = phrase.chars().last().is_some_and(|c| c.is_alphanumeric());
         return Some(term_score(phrase, allow_prefix)).filter(|s| *s > 0.0);
     }

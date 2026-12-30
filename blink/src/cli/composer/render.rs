@@ -64,6 +64,8 @@ pub struct ComposedFrame {
     pub menu_row: usize,
     pub cursor_row: usize,
     pub cursor_col: usize,
+    /// Columns it was composed for. Row numbers count lines wrapped at this width.
+    pub width: usize,
     /// True for panels such as `/tasks`, which take the place of the current view.
     pub menu_fills_view: bool,
 }
@@ -170,7 +172,7 @@ impl FrameRenderer {
     }
 
     pub fn compose(&self, state: &ComposerState, cols: usize, term_rows: usize) -> ComposedFrame {
-        let width = if state.scope.is_some() {
+        let width = if state.scope.is_some() || state.full_screen {
             cols.max(12)
         } else {
             cols.max(32)
@@ -914,6 +916,7 @@ impl FrameRenderer {
             menu_row,
             cursor_row: target_cursor_row,
             cursor_col: target_cursor_col,
+            width,
             menu_fills_view: scope.is_some()
                 && !(done_open || meet_open || picker_open || slash_open || matches_visible),
         }

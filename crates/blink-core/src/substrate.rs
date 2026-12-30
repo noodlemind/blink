@@ -1799,6 +1799,12 @@ enum TextMatcher {
     Phrase(String),
 }
 
+/// The text of a query that is one double-quoted phrase. `"a" OR "b"` is not one.
+pub fn quoted_phrase(query: &str) -> Option<&str> {
+    let inner = query.trim().strip_prefix('"')?.strip_suffix('"')?;
+    (!inner.is_empty() && !inner.contains('"')).then_some(inner)
+}
+
 impl TextMatcher {
     fn parse(query: &str) -> Self {
         let mut positive: Vec<&str> = Vec::new();
@@ -1806,11 +1812,11 @@ impl TextMatcher {
         for tok in query.split_whitespace() {
             if let Some(neg) = tok.strip_prefix('-') {
                 if !neg.is_empty() && !neg.starts_with('-') {
-                    excluded.push(neg.to_lowercase());
+                    excluded.push(neg.trim_matches('"').to_lowercase());
                     continue;
                 }
             }
-            positive.push(tok);
+            positive.push(tok.trim_matches('"'));
         }
 
         let has_or = positive.iter().any(|t| t.eq_ignore_ascii_case("OR"));
@@ -1827,9 +1833,8 @@ impl TextMatcher {
             };
         }
 
-        let quoted = query.len() > 2 && query.starts_with('"') && query.ends_with('"');
-        if quoted {
-            return Self::Phrase(query[1..query.len() - 1].to_lowercase());
+        if let Some(phrase) = quoted_phrase(query) {
+            return Self::Phrase(phrase.to_lowercase());
         }
         if !positive.is_empty() && (!excluded.is_empty() || positive.len() > 1) {
             let words: Vec<String> = positive

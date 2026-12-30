@@ -215,9 +215,7 @@ fn layout(
     cols: usize,
     rows: usize,
 ) -> (Vec<String>, usize, usize) {
-    let mut composer = wrap_rows(&frame.body, cols);
-    let mut menu = composer.split_off(frame.menu_row.min(composer.len()));
-    let mut cursor = frame.cursor_row.min(composer.len().saturating_sub(1));
+    let (mut composer, mut menu, mut cursor, cursor_col) = fit_frame(frame, cols);
     if composer.len() > rows {
         // A draft taller than the window: keep the cursor's part of it visible.
         let start = (cursor + 2)
@@ -257,11 +255,36 @@ fn layout(
     }
     let cursor_row = body.len() + cursor;
     body.append(&mut composer);
-    (
-        body,
-        cursor_row,
-        frame.cursor_col.min(cols.saturating_sub(1)),
-    )
+    (body, cursor_row, cursor_col)
+}
+
+/// Fits the composer to a window that may be narrower than it was composed for. The draft
+/// wraps; rules, status and menu rows are cut. Returns composer rows, menu rows, and the
+/// cursor's row and column.
+fn fit_frame(frame: &ComposedFrame, cols: usize) -> (Vec<String>, Vec<String>, usize, usize) {
+    let cols = cols.max(1);
+    let mut composer = Vec::new();
+    let mut menu = Vec::new();
+    let mut cursor = (0, 0);
+    for (idx, line) in wrap_rows(&frame.body, frame.width).iter().enumerate() {
+        let mut rows = wrap_rows(line, cols);
+        // The first row is a rule; the last two before the menu are a rule and the status.
+        let is_draft = idx > 0 && idx + 2 < frame.menu_row;
+        if !is_draft || rows.is_empty() {
+            rows.resize(1, String::new());
+        }
+        if idx == frame.cursor_row {
+            let extra = (frame.cursor_col / cols).min(rows.len() - 1);
+            let col = frame.cursor_col - extra * cols;
+            cursor = (composer.len() + extra, col.min(cols - 1));
+        }
+        if idx < frame.menu_row {
+            composer.append(&mut rows);
+        } else {
+            menu.append(&mut rows);
+        }
+    }
+    (composer, menu, cursor.0, cursor.1)
 }
 
 /// Splits text into rows of at most `cols` columns.
@@ -426,6 +449,7 @@ mod tests {
             menu_row: 4,
             cursor_row: 1,
             cursor_col: 7,
+            width: 40,
             menu_fills_view: fills,
         }
     }
@@ -476,6 +500,39 @@ mod tests {
                 let (lines, row, col) = layout(&mut v, &frame(&["m1", "m2"], false), cols, rows);
                 assert_eq!(lines.len(), rows, "{cols}x{rows}");
                 assert!(row < rows && col < cols);
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_windows_keep_the_cursor_on_the_draft() {
+        use crate::cli::composer::{ComposerState, FrameRenderer};
+        let mut state = ComposerState::new("Dec 30".into());
+        state.full_screen = true;
+        for text in ["", "hi", "a longer thought that wraps", &"word ".repeat(20)] {
+            state.buffer = text.into();
+            state.cursor = text.len();
+            for cols in [9, 11, 24, 31, 80] {
+                let frame = FrameRenderer::new().compose(&state, cols, 30);
+                let mut v = view(3, Position::Top);
+                let (lines, row, col) = layout(&mut v, &frame, cols, 30);
+                let at = format!("{text:?} at {cols}: {lines:#?}");
+                assert_eq!(lines.len(), 30, "{at}");
+                let rules: Vec<usize> =
+                    (0..30).filter(|i| lines[*i].contains('\u{2500}')).collect();
+                assert_eq!(rules.len(), 2, "{at}");
+                assert_eq!(rules[1], 28, "{at}");
+                assert!(rules[0] < row && row < rules[1], "row {row}, {at}");
+                let (_, plain) = mark_columns(&lines[row], 0, usize::MAX);
+                let before: usize = plain.chars().map(char_display_width).sum();
+                // The cursor sits just after the last character typed.
+                assert!(
+                    plain.ends_with(text.trim_end().chars().last().unwrap_or(' '))
+                        || col == 0
+                        || text.ends_with(' '),
+                    "{at}"
+                );
+                assert!(col <= before && col < cols, "col {col}, {at}");
             }
         }
     }

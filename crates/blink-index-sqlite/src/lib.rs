@@ -1629,6 +1629,11 @@ mod tests {
         );
         assert_eq!(sanitize_fts_query("\"b a\""), "(\"b a\" OR \"b a\"*)");
         assert_eq!(sanitize_fts_query("b"), "(\"b\" OR \"b\"*)");
+        // Quotes around separate terms are not one phrase.
+        assert_eq!(
+            sanitize_fts_query("\"b\" OR \"a\""),
+            "\"\"\"b\"\"\" OR \"\"\"a\"\"\""
+        );
         assert_eq!(sanitize_fts_query("foo/"), "\"foo/\"");
         assert_eq!(sanitize_fts_query(""), "\"\"");
     }

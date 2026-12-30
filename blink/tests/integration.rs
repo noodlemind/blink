@@ -755,6 +755,7 @@ fn note_search_finds_all_words_in_any_order_indexed_or_not() {
         assert_eq!(find("postgres invoice"), 0, "no_index={no_index}");
         assert_eq!(find("\"over postgres\""), 0, "no_index={no_index}");
         assert_eq!(find("\"postgres over\""), 1, "no_index={no_index}");
+        assert_eq!(find("\"dynamo\" OR \"invoice\""), 2, "no_index={no_index}");
     }
 }
 
