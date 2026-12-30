@@ -19,6 +19,7 @@ jobs:
   release-please:
     if: ${{ inputs.publish_tag == '' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
@@ -53,6 +54,7 @@ jobs:
             artifact: blink-windows-x86_64.exe
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,6 +63,9 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Both macOS targets build on the same runner type.
+          key: ${{ matrix.target }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -98,6 +103,7 @@ jobs:
     needs: [release-please, build]
     if: ${{ !cancelled() && (inputs.publish_tag != '' || (needs.release-please.outputs.release_created == 'true' && needs.build.result == 'success')) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write

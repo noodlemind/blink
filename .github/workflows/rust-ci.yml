@@ -2,7 +2,7 @@ name: Rust CI
 
 on:
   push:
-    branches: [main, 'cursor/**']
+    branches: [main]
   pull_request:
     branches: [main]
 
@@ -20,6 +20,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
@@ -31,6 +32,26 @@ jobs:
           node-version: '22'
       - name: Factory checks (fmt, clippy, arch, tests, no-default-features)
         run: npm run check
+
+  release-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      # Faster to link than the shipped profile. release.yml builds and smokes
+      # the published binaries with the full settings from Cargo.toml.
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Release build (workspace)
         run: cargo build --release --workspace
       - name: Native CLI smoke
@@ -52,6 +73,7 @@ jobs:
 
   deny:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
