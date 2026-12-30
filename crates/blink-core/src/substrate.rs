@@ -1827,9 +1827,22 @@ impl TextMatcher {
             };
         }
 
-        if !excluded.is_empty() && !positive.is_empty() {
-            let required = positive.into_iter().map(str::to_lowercase).collect();
-            return Self::AndNot { required, excluded };
+        let quoted = query.len() > 2 && query.starts_with('"') && query.ends_with('"');
+        if quoted {
+            return Self::Phrase(query[1..query.len() - 1].to_lowercase());
+        }
+        if !positive.is_empty() && (!excluded.is_empty() || positive.len() > 1) {
+            let words: Vec<String> = positive
+                .iter()
+                .filter(|t| t.chars().any(char::is_alphanumeric))
+                .map(|t| t.to_lowercase())
+                .collect();
+            if !words.is_empty() {
+                return Self::AndNot {
+                    required: words,
+                    excluded,
+                };
+            }
         }
 
         Self::Phrase(query.to_lowercase())

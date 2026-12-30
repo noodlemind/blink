@@ -160,6 +160,7 @@ pub fn list_nodes_markdown(
     let files = reader.list_files(None)?;
     let mut nodes: HashMap<String, NodeSummary> = HashMap::new();
     let mut counts: HashMap<String, u32> = HashMap::new();
+    let mut linked_as_page = std::collections::HashSet::new();
 
     for file in &files {
         let content = reader.read(&ReadRequest::file(file))?.body;
@@ -209,6 +210,9 @@ pub fn list_nodes_markdown(
                 if norm.is_empty() {
                     continue;
                 }
+                if link.kind != blink_core::markdown::LinkKind::Tag {
+                    linked_as_page.insert(norm.clone());
+                }
                 *counts.entry(norm.clone()).or_insert(0) += 1;
                 nodes.entry(norm.clone()).or_insert(NodeSummary {
                     norm_key: norm,
@@ -226,6 +230,11 @@ pub fn list_nodes_markdown(
     let q_norm = normalize_node_key(query);
     let mut result: Vec<NodeSummary> = nodes
         .into_values()
+        .filter(|n| {
+            n.kind != NodeKind::Virtual
+                || !matches!(n.norm_key.as_str(), "p1" | "p2" | "p3")
+                || linked_as_page.contains(&n.norm_key)
+        })
         .map(|mut n| {
             let mut c = counts.get(&n.norm_key).copied().unwrap_or(0);
             for a in &n.aliases {

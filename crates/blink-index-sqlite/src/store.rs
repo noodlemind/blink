@@ -400,6 +400,8 @@ impl Store {
         Ok(map)
     }
 
+    /// Lists pages. `#p1`..`#p3` are task priorities, so they only count as pages when linked
+    /// as `[[p1]]`.
     pub(crate) fn list_nodes(&self, query: &str, limit: u32) -> rusqlite::Result<Vec<NodeSummary>> {
         let q_norm = normalize_node_key(query);
         if q_norm.is_empty() {
@@ -412,7 +414,10 @@ impl Store {
                      FROM links
                      GROUP BY target_norm
                  ) lc ON lc.target_norm = n.norm_key
-                 WHERE n.kind IN ('zettel', 'virtual')
+                 WHERE n.kind IN ('zettel', 'virtual') AND NOT (n.kind = 'virtual'
+                     AND n.norm_key IN ('p1', 'p2', 'p3')
+                     AND NOT EXISTS (SELECT 1 FROM links
+                                     WHERE target_norm = n.norm_key AND kind != 'tag'))
                  ORDER BY bl_count DESC,
                           CASE n.kind WHEN 'zettel' THEN 0 WHEN 'virtual' THEN 1 ELSE 2 END,
                           n.title ASC
@@ -432,6 +437,10 @@ impl Store {
                  GROUP BY target_norm
              ) lc ON lc.target_norm = n.norm_key
              WHERE n.kind IN ('zettel', 'virtual')
+               AND NOT (n.kind = 'virtual'
+                   AND n.norm_key IN ('p1', 'p2', 'p3')
+                   AND NOT EXISTS (SELECT 1 FROM links
+                                   WHERE target_norm = n.norm_key AND kind != 'tag'))
                AND (
                    INSTR(n.norm_key, ?1) > 0
                    OR (n.zettel_id IS NOT NULL AND INSTR(LOWER(n.zettel_id), ?1) > 0)
@@ -720,7 +729,7 @@ impl Store {
         from: Option<&str>,
         to: Option<&str>,
     ) -> rusqlite::Result<Vec<FindHit>> {
-        let fts_query = sanitize_fts_query(query);
+        let fts_query = notes_fts_query(query);
         let mut sql = String::from(
             "SELECT d.docid, d.path, d.title, d.body, d.line_start, d.line_end, d.created_at, rank
              FROM documents_fts
@@ -767,6 +776,24 @@ impl Store {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         Ok(docs)
+    }
+
+    /// Every word in the notes with the number of files using it, unstemmed.
+    pub(crate) fn vocabulary(&self) -> rusqlite::Result<Vec<(String, u64)>> {
+        self.conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS temp.files_vocab
+             USING fts5vocab('main', 'files_fts', 'row')",
+        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT term, doc FROM temp.files_vocab")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as u64,
+            ))
+        })?;
+        rows.collect()
     }
 
     pub(crate) fn get_by_docid(&self, docid: &str) -> rusqlite::Result<Option<FindHit>> {
@@ -1123,6 +1150,31 @@ pub(crate) fn map_node_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<
     })
 }
 
+/// Query for searching notes: entries containing every word, in any order. The exact phrase
+/// is an extra alternative, so BM25 ranks entries with the words side by side first.
+/// Double quotes ask for the phrase alone; `OR` and `-word` work as in `sanitize_fts_query`.
+pub fn notes_fts_query(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.len() > 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        return format_fts_term(&trimmed[1..trimmed.len() - 1]);
+    }
+    let has_operator = trimmed.split_whitespace().any(|t| {
+        t.eq_ignore_ascii_case("OR")
+            || t.strip_prefix('-')
+                .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('-'))
+    });
+    let words: Vec<String> = trimmed
+        .split_whitespace()
+        .filter(|t| t.chars().any(char::is_alphanumeric))
+        .map(format_fts_term)
+        .collect();
+    if has_operator || words.len() < 2 {
+        return sanitize_fts_query(input);
+    }
+    format!("{} OR ({})", format_fts_term(trimmed), words.join(" AND "))
+}
+
+/// Query for structured document search, where several words are one phrase.
 pub fn sanitize_fts_query(input: &str) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {

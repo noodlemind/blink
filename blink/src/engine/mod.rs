@@ -413,6 +413,40 @@ impl Blink {
         }
     }
 
+    /// Spelling fix for a query that found nothing, returned only if it finds something.
+    pub fn suggest_query(&self, query: &str) -> Option<String> {
+        let vocabulary = self.vocabulary().ok()?;
+        let corrected = blink_core::fuzzy::correct_query(query, &vocabulary)?;
+        let options = RecallOptions {
+            limit: 1,
+            ..Default::default()
+        };
+        let found = self.recall(&corrected, options).ok()?;
+        (!found.is_empty()).then_some(corrected)
+    }
+
+    #[cfg(feature = "sqlite-index")]
+    fn vocabulary(&self) -> Result<Vec<(String, u64)>, Box<dyn std::error::Error>> {
+        Ok(self.index.vocabulary(&self.substrate)?)
+    }
+
+    #[cfg(not(feature = "sqlite-index"))]
+    fn vocabulary(&self) -> Result<Vec<(String, u64)>, Box<dyn std::error::Error>> {
+        let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        for file in self.substrate.list_files(None)? {
+            let body = self.substrate.read(&ReadRequest::file(&file))?.body;
+            let words: HashSet<String> = body
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_lowercase)
+                .collect();
+            for word in words {
+                *counts.entry(word).or_insert(0) += 1;
+            }
+        }
+        Ok(counts.into_iter().collect())
+    }
+
     pub fn recent(
         &self,
         limit: u32,

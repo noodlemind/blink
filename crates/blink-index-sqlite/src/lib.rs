@@ -25,7 +25,7 @@ pub mod types;
 pub use parsers::{
     file_display_label, find_whole_word_case_insensitive, line_contains_unlinked_term,
 };
-pub use store::{sanitize_fts_query, SCHEMA_VERSION};
+pub use store::{notes_fts_query, sanitize_fts_query, SCHEMA_VERSION};
 pub use types::*;
 
 pub type DocHitWithMeta = (FindHit, String, Option<String>, String);
@@ -832,6 +832,11 @@ impl SqliteIndex {
         })
     }
 
+    /// Words used in the notes, for spelling suggestions.
+    pub fn vocabulary(&self, reader: &dyn ReadPort) -> Result<Vec<(String, u64)>, IndexError> {
+        self.with_synced_store(reader, |store| Ok(store.vocabulary()?))
+    }
+
     pub fn recall_linked_for_query(
         &self,
         reader: &dyn ReadPort,
@@ -1618,6 +1623,23 @@ mod tests {
             "(\"hello world\" OR \"hello world\"*)"
         );
         assert_eq!(sanitize_fts_query("foo/"), "\"foo/\"");
+    }
+
+    #[test]
+    fn note_search_matches_all_words_in_any_order() {
+        let both = "((\"b\" OR \"b\"*) AND (\"a\" OR \"a\"*))";
+        assert_eq!(
+            notes_fts_query("b a"),
+            format!("(\"b a\" OR \"b a\"*) OR {both}")
+        );
+        assert_eq!(
+            notes_fts_query("b & a"),
+            format!("(\"b & a\" OR \"b & a\"*) OR {both}")
+        );
+        assert_eq!(notes_fts_query("\"b a\""), "(\"b a\" OR \"b a\"*)");
+        for unchanged in ["b", "a OR b", "a -b", "-b", "", "&"] {
+            assert_eq!(notes_fts_query(unchanged), sanitize_fts_query(unchanged));
+        }
     }
 
     #[test]

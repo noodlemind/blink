@@ -724,3 +724,78 @@ fn non_tty_recall_never_silently_captures_and_cli_flags_behave_cleanly() {
     let get_json: serde_json::Value = serde_json::from_slice(&get_ctx.stdout).unwrap();
     assert_eq!(get_json["docid"], note.docid);
 }
+
+#[test]
+fn note_search_finds_all_words_in_any_order_indexed_or_not() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = Blink::with_home(home.path().to_path_buf());
+    engine
+        .capture("decided to use postgres over dynamo for billing")
+        .unwrap();
+    engine.capture("billing invoice for Dana").unwrap();
+
+    for no_index in [false, true] {
+        let find = |query: &str| {
+            engine
+                .recall(
+                    query,
+                    RecallOptions {
+                        no_index,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .len()
+        };
+        assert_eq!(find("postgres billing"), 1, "no_index={no_index}");
+        assert_eq!(find("billing postgres"), 1, "no_index={no_index}");
+        assert_eq!(find("billing & postgres"), 1, "no_index={no_index}");
+        assert_eq!(find("postgres over"), 1, "no_index={no_index}");
+        assert_eq!(find("billing"), 2, "no_index={no_index}");
+        assert_eq!(find("postgres invoice"), 0, "no_index={no_index}");
+        assert_eq!(find("\"over postgres\""), 0, "no_index={no_index}");
+        assert_eq!(find("\"postgres over\""), 1, "no_index={no_index}");
+    }
+}
+
+#[test]
+fn misspelled_search_suggests_words_that_find_something() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = Blink::with_home(home.path().to_path_buf());
+    engine
+        .capture("database choice: postgres over dynamo")
+        .unwrap();
+
+    assert_eq!(engine.suggest_query("databse").as_deref(), Some("database"));
+    assert_eq!(
+        engine.suggest_query("postgers databse").as_deref(),
+        Some("postgres database")
+    );
+    assert_eq!(engine.suggest_query("database"), None);
+    assert_eq!(engine.suggest_query("zebra"), None);
+}
+
+#[test]
+fn task_priorities_are_not_listed_as_pages() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = Blink::with_home(home.path().to_path_buf());
+    engine
+        .capture_raw("- [ ] review the plan #p1 #work")
+        .unwrap();
+    let titles = |engine: &Blink| -> Vec<String> {
+        let nodes = engine.list_nodes("", 20).unwrap();
+        nodes.into_iter().map(|n| n.title).collect()
+    };
+    assert_eq!(titles(&engine), ["work"]);
+    assert!(engine.list_nodes("p1", 20).unwrap().is_empty());
+    assert_eq!(
+        engine
+            .recall("#p1", RecallOptions::default())
+            .unwrap()
+            .len(),
+        1
+    );
+
+    engine.capture("see [[p1]] for the launch").unwrap();
+    assert!(titles(&engine).contains(&"p1".to_string()));
+}

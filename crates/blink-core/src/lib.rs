@@ -13,6 +13,7 @@ pub mod domain;
 pub mod error;
 pub mod frontmatter;
 pub mod fs_safe;
+pub mod fuzzy;
 pub mod lock;
 pub mod markdown;
 pub mod paths;
