@@ -389,9 +389,16 @@ impl SqliteIndex {
                 sql_params.push(SqlValue::Text(val.to_string()));
             }
 
-            if trimmed_query.is_some() {
+            if let Some(q) = trimmed_query {
+                sql.push_str(" ORDER BY ");
+                if let Some(phrase) = store::side_by_side_query(q) {
+                    sql.push_str(
+                        "f.rowid IN (SELECT rowid FROM files_fts WHERE files_fts MATCH ?) DESC, ",
+                    );
+                    sql_params.push(SqlValue::Text(phrase));
+                }
                 sql.push_str(
-                    " ORDER BY bm25(files_fts, 10.0, 1.0, 4.0) ASC, f.mtime_ns DESC, f.rel_path ASC LIMIT ?",
+                    "bm25(files_fts, 10.0, 1.0, 4.0) ASC, f.mtime_ns DESC, f.rel_path ASC LIMIT ?",
                 );
             } else {
                 sql.push_str(" ORDER BY f.mtime_ns DESC, f.rel_path ASC LIMIT ?");
@@ -1636,6 +1643,17 @@ mod tests {
         );
         assert_eq!(sanitize_fts_query("foo/"), "\"foo/\"");
         assert_eq!(sanitize_fts_query(""), "\"\"");
+    }
+
+    #[test]
+    fn only_plain_words_have_a_side_by_side_form() {
+        use crate::store::side_by_side_query;
+        for plain in ["a b", "a - b", "a --b"] {
+            assert!(side_by_side_query(plain).is_some(), "{plain}");
+        }
+        for other in ["a", "a -", "a OR b", "a -b", "\"a b\"", ""] {
+            assert!(side_by_side_query(other).is_none(), "{other}");
+        }
     }
 
     #[test]

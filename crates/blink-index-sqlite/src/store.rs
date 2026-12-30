@@ -730,13 +730,21 @@ impl Store {
         to: Option<&str>,
     ) -> rusqlite::Result<Vec<FindHit>> {
         let fts_query = sanitize_fts_query(query);
-        let mut sql = String::from(
-            "SELECT d.docid, d.path, d.title, d.body, d.line_start, d.line_end, d.created_at, rank
+        let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(fts_query)];
+        let side_by_side = match side_by_side_query(query) {
+            Some(phrase) => {
+                params_vec.push(Box::new(phrase));
+                "d.id IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?2)"
+            }
+            None => "0",
+        };
+        let mut sql = format!(
+            "SELECT d.docid, d.path, d.title, d.body, d.line_start, d.line_end, d.created_at, rank,
+                    {side_by_side} AS side_by_side
              FROM documents_fts
              JOIN documents d ON d.id = documents_fts.rowid
-             WHERE documents_fts MATCH ?1 AND d.active = 1",
+             WHERE documents_fts MATCH ?1 AND d.active = 1"
         );
-        let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(fts_query)];
 
         if let Some(f) = from {
             sql.push_str(" AND d.created_at >= ?");
@@ -747,7 +755,7 @@ impl Store {
             params_vec.push(Box::new(format!("{t}T23:59:59.999Z")));
         }
 
-        sql.push_str(" ORDER BY rank LIMIT ?");
+        sql.push_str(" ORDER BY side_by_side DESC, rank LIMIT ?");
         params_vec.push(Box::new(limit));
 
         let params_refs: Vec<&dyn rusqlite::types::ToSql> =
@@ -756,7 +764,7 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_refs.as_slice(), |row| {
             let path: String = row.get(1)?;
-            Ok(FindHit {
+            let hit = FindHit {
                 docid: row.get(0)?,
                 path: PathBuf::from(path),
                 title: row.get(2)?,
@@ -765,17 +773,25 @@ impl Store {
                 line_end: row.get(5)?,
                 created_at: row.get(6)?,
                 score: row.get(7)?,
-            })
+            };
+            Ok((row.get::<_, bool>(8)?, hit))
         })?;
 
-        let mut docs: Vec<FindHit> = rows.filter_map(|r| r.ok()).collect();
-        apply_frecency(&mut docs);
-        docs.sort_by(|a, b| {
-            a.score
-                .partial_cmp(&b.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        Ok(docs)
+        let (phrase, words): (Vec<_>, Vec<_>) = rows
+            .filter_map(|r| r.ok())
+            .partition(|(side_by_side, _)| *side_by_side);
+        let mut out = Vec::with_capacity(phrase.len() + words.len());
+        for group in [phrase, words] {
+            let mut docs: Vec<FindHit> = group.into_iter().map(|(_, hit)| hit).collect();
+            apply_frecency(&mut docs);
+            docs.sort_by(|a, b| {
+                a.score
+                    .partial_cmp(&b.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            out.append(&mut docs);
+        }
+        Ok(out)
     }
 
     /// Every word in the notes with the number of files using it, unstemmed.
@@ -1152,8 +1168,8 @@ pub(crate) fn map_node_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<
 
 /// Turns what a person typed into an FTS5 query.
 ///
-/// Several words match text containing all of them, in any order. The exact phrase is an
-/// extra alternative, so BM25 ranks text with the words side by side first. Double quotes
+/// Several words match text containing all of them, in any order; see also
+/// [`side_by_side_query`], which callers use to rank the exact phrase first. Double quotes
 /// ask for exactly those words side by side, `OR` for any word, and `-word` excludes one.
 pub fn sanitize_fts_query(input: &str) -> String {
     let trimmed = input.trim();
@@ -1229,6 +1245,23 @@ pub fn sanitize_fts_query(input: &str) -> String {
         out.push_str(neg);
     }
     out
+}
+
+/// For plain queries of several words, a query matching only text that has them side by
+/// side. BM25 alone does not put those first: it favours short text and title matches.
+pub(crate) fn side_by_side_query(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    let is_operator = |t: &str| {
+        t.eq_ignore_ascii_case("OR")
+            || t.strip_prefix('-')
+                .is_some_and(|word| !word.is_empty() && !word.starts_with('-'))
+    };
+    let words = trimmed
+        .split_whitespace()
+        .filter(|t| t.chars().any(char::is_alphanumeric))
+        .count();
+    (words > 1 && !trimmed.contains('"') && !trimmed.split_whitespace().any(is_operator))
+        .then(|| format_fts_term(trimmed))
 }
 
 fn format_fts_term(raw: &str) -> String {
