@@ -45,7 +45,7 @@ Decomposed into `types.rs`, `parsers.rs`, `store.rs`, and `lib.rs`. Implements t
 
 - `src/engine/` — `Blink` facade (`mod.rs`, `doc.rs`, `types.rs`): `capture`, `recall`, `get`, `recent`, `doctor`, `doctor_verify`, `reindex`, structured doc/graph/trail/WAL ops, sessions, notes. No user I/O.
 - `src/adapters/` — checkboxes, natural dates, sessions, graph, `doc_graph`, typed WAL state machine (`wal.rs`), ripgrep fallback, archive, maintenance.
-- `src/cli/` — routing (`route.rs`), formatted output (`output.rs`), editor open (`open.rs`), block capture (`block.rs`), meet (`prompt.rs`), interactive composer (`composer.rs` + `composer/{render,scope,tty}.rs`) and REPL (`repl.rs` + `repl/{commands,editor,meeting,scope,state}.rs`).
+- `src/cli/` — routing (`route.rs`), formatted output (`output.rs`), editor open (`open.rs`), block capture (`block.rs`), meet (`prompt.rs`), interactive composer (`composer.rs` + `composer/{render,scope,tty}.rs`), full-screen output layer (`screen.rs`) and REPL (`repl.rs` + `repl/{commands,editor,meeting,scope,state}.rs`).
 - `src/web/` — local loopback browser companion (`mod.rs`, `http.rs`, `api.rs`, `security.rs`, `assets/`). No direct SQLite access; talks only to `Blink` facade.
 
 Capture writes the file before any index work. The CLI calls `Blink`; it does not open SQLite itself.
@@ -56,7 +56,7 @@ Capture writes the file before any index work. The CLI calls `Blink`; it does no
 
 | Input | Action |
 |---|---|
-| `blink` on a TTY | interactive REPL |
+| `blink` on a TTY | interactive REPL, full screen (`--inline` or `BLINK_INLINE=1` to stay in the shell) |
 | `blink + <words>` or `blink ++ <words>` | capture (`+` only when argv[0] is `+`) |
 | `blink ? <words>` or `blink search <words>` | recall (`?` only when argv[0] is `?` or the text starts with `"? "`) |
 | bare words | recall |

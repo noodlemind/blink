@@ -1,8 +1,9 @@
 # Interactive TUI Composer & REPL
 
 ## Sub-features
+- Full-screen home by default (`Screen`): today's entries, scheduled tasks, carryover, and recent notes at launch; `--inline`, `BLINK_INLINE=1`, or `TERM=dumb` keep it in the shell
 - Open-right rail composer (`FrameRenderer`, DEC Mode 2026 + OSC 133, `NO_COLOR`)
-- Supported `SLASH_COMMANDS`: `/today` (`/today all`), `/day`, `/page` (live auto-suggest + `/p`), `/search`, `/tasks`, `/links`, `/notes`, `/notebooks` (aliases `/nb`, `/notebook`, `/settings`, `/dashboard`; `/nb <name>` switches directly while `/notebooks <q>` filters the dashboard), `/done`, `/meet`, `/edit`, `/undo`, `/back`, `/forward`, `/clear`, `/help`, `/quit`
+- Supported `SLASH_COMMANDS`: `/today` (`/today all`), `/day`, `/page` (live auto-suggest + `/p`), `/search`, `/tasks`, `/links`, `/notes`, `/notebooks` (aliases `/nb`, `/notebook`, `/settings`, `/dashboard`; `/nb <name>` switches directly while `/notebooks <q>` filters the dashboard), `/done`, `/meet`, `/edit`, `/undo`, `/back`, `/forward`, `/web`, `/clear`, `/help`, `/quit`
 - Supported `MEET_SLASH_COMMANDS` inside `/meet` sessions: `/notes`, `/prep`, `/todo`, `/connect`, `/undo`, `/redo`, `/clear`, `/end`, `/cancel`, `/help`
 - Live natural-language date & recurrence preview (`today`, `tomorrow`, `next week`, etc.) across tasks and plain notes in `Today`/`Day`/`Zoom`/`Node`/`Meeting` (`Esc` keeps literal)
 - Inline edit (`↑` on empty), bullet nesting/zoom (`Tab`/`Shift+Tab`, `/zoom`), and `/connect`
@@ -10,6 +11,7 @@
 
 ## Owning files
 - `blink/src/cli/composer.rs`
+- `blink/src/cli/screen.rs`
 - `blink/src/cli/composer/render.rs`
 - `blink/src/cli/composer/scope.rs`
 - `blink/src/cli/composer/tty.rs`
@@ -34,6 +36,9 @@ python3 scripts/verify-pty.py
 ```
 
 ## Invariants
+- Full screen, the input line's row is the same whatever menu or panel is open; only a multi-line draft moves it. Command output replaces the view, except one-line results (shown as a notice) and meetings (appended).
+- `Screen` drops every escape sequence except colours, so note text cannot move the cursor or change terminal state.
+- The alternate screen is left exactly once on quit, `SIGTERM`/`SIGHUP`, panic, and while an external editor runs. Terminal scrollback is never erased (`\x1b[3J`).
 - `ComposerState::set_mode` clears stale `picker_kind`, `wiki_items`, `live_matches`, inline-edit, and defer state when switching views, while `OpenEditor` (`Ctrl+G`) clears `ReplState::pending_edit` / `edit_cursor`.
 - Jumping via `/today`, `/day`, `/page`, `/note`, or entering/exiting a Scope clears `zoom_stack`; switching notebooks clears the filter buffer before returning to `Today`.
 - Scope hotkeys (`Ctrl+R`, `Ctrl+S`, `Ctrl+T`, `Ctrl+X`) yield whenever `popup_open` is true, and `ScopeKind::Tasks` rejects empty `[ ]`/`[]` captures.
@@ -43,5 +48,6 @@ python3 scripts/verify-pty.py
 - `/nb` / `/notebooks` / `/settings` displays `home`, `active`, notebook list, `indexed`, and `cache`, and switches or creates validated notebooks cleanly.
 
 ## Gotchas
+- Mouse wheel reporting is on in full screen because terminals otherwise send the wheel as arrow keys, and `↑` on an empty prompt opens the last note for editing.
 - In interactive TTY raw mode (`blink/src/cli/composer/tty.rs`), `decode_escape` uses a `25ms` (`read_timeout(25)`) timeout to disambiguate standalone `Esc` from `Alt+...` / CSI sequences; sending `\x1b` (`Esc`) back-to-back with `\r` within `25ms` is interpreted as `Alt+Enter` (`KeyEvent::Newline`), so wait for the rendered UI marker before pressing `\r` in PTY scripts.
 - Wait for `composer.picker_kind != Some(LinkPickerKind::Page)` guard in `repl.rs` so `sync_focus` does not immediately wipe an opened `/page ` picker.

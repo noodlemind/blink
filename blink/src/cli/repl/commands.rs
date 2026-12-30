@@ -85,6 +85,7 @@ pub enum ReplCommand {
     HomeShow,
     HomeSet(String),
     HomeReset,
+    Web,
     Ext {
         name: String,
         args: Vec<String>,
@@ -391,6 +392,7 @@ impl ReplCommand {
             "/end" => Self::MeetEnd,
             "/cancel" => Self::MeetCancel,
             "/prep" => Self::MeetPrep,
+            "/web" | "/serve" => Self::Web,
             "/reindex" => Self::Reindex,
             "/recover" => Self::Recover,
             "/home" => {
@@ -523,6 +525,7 @@ pub(super) fn skips_scope_refresh(cmd: &ReplCommand) -> bool {
             | ReplCommand::Unknown(_)
             | ReplCommand::Usage(_)
             | ReplCommand::Clear
+            | ReplCommand::Web
     )
 }
 

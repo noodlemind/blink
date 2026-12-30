@@ -10,6 +10,8 @@ pub mod output;
 pub mod prompt;
 pub mod repl;
 pub mod route;
+#[cfg(any(unix, windows))]
+pub mod screen;
 pub mod todo;
 
 pub use app::{run, run_with_exit_code};

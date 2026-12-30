@@ -5,7 +5,7 @@ use crate::adapters::dates::{self, DetectedDate, DetectedRecurrence};
 use crate::adapters::graph::{NodeKind, NodeSummary};
 use crate::adapters::meeting::{self, MeetingSection, MeetingSuggestion, MeetingSuggestionKind};
 
-mod render;
+pub(super) mod render;
 mod scope;
 #[path = "composer/tty.rs"]
 mod tty_backend;
@@ -120,9 +120,15 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         takes_args: false,
     },
     SlashSpec {
+        name: "/web",
+        usage: "",
+        description: "open this notebook in your browser",
+        takes_args: false,
+    },
+    SlashSpec {
         name: "/clear",
         usage: "",
-        description: "clear screen & scrollback",
+        description: "clear the screen",
         takes_args: false,
     },
     SlashSpec {
@@ -179,7 +185,7 @@ pub const MEET_SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "/clear",
         usage: "",
-        description: "clear screen & scrollback",
+        description: "clear the screen",
         takes_args: false,
     },
     SlashSpec {
@@ -300,6 +306,8 @@ pub enum KeyEvent {
     AltDown,
     PageUp,
     PageDown,
+    ScrollUp,
+    ScrollDown,
     Tab,
     BackTab,
     Esc,
@@ -407,6 +415,7 @@ pub struct ComposerState {
     esc_empty_armed: bool,
     scope_edit_draft: Option<(String, usize)>,
     active_notebook: String,
+    pub full_screen: bool,
 }
 
 pub trait ComposerCallbacks {
@@ -456,6 +465,7 @@ impl ComposerState {
             esc_empty_armed: false,
             scope_edit_draft: None,
             active_notebook: "active".to_string(),
+            full_screen: false,
         }
     }
 
@@ -1729,6 +1739,8 @@ impl ComposerState {
             | KeyEvent::AltDown
             | KeyEvent::PageUp
             | KeyEvent::PageDown
+            | KeyEvent::ScrollUp
+            | KeyEvent::ScrollDown
             | KeyEvent::CtrlT
             | KeyEvent::CtrlX
             | KeyEvent::Resize => ComposerOutcome::Continue,

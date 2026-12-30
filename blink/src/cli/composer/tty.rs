@@ -2,7 +2,8 @@ use super::KeyEvent;
 
 #[cfg(any(unix, windows))]
 pub(super) mod tty_vt {
-    use std::io;
+    use std::io::{self, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     use super::KeyEvent;
@@ -41,6 +42,40 @@ pub(super) mod tty_vt {
                 None
             }
         }
+    }
+
+    /// Alternate screen plus wheel reporting. Without the latter, terminals turn the wheel
+    /// into arrow keys here, and Up on an empty prompt opens the last note for editing.
+    const ENTER_FULL_SCREEN: &[u8] = b"\x1b[?1049h\x1b[2J\x1b[H\x1b[?1000h\x1b[?1006h";
+    pub(super) const LEAVE_FULL_SCREEN: &[u8] = b"\x1b[?1006l\x1b[?1000l\x1b[?1049l";
+
+    /// True while the alternate screen is showing, so it is left exactly once.
+    pub(super) static FULL_SCREEN_SHOWN: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn enter_full_screen() {
+        if !FULL_SCREEN_SHOWN.swap(true, Ordering::AcqRel) {
+            let _ = io::stdout().write_all(ENTER_FULL_SCREEN);
+        }
+    }
+
+    pub(super) fn leave_full_screen() {
+        if FULL_SCREEN_SHOWN.swap(false, Ordering::AcqRel) {
+            let _ = io::stdout().write_all(LEAVE_FULL_SCREEN);
+            let _ = io::stdout().flush();
+        }
+    }
+
+    /// Returns to the normal screen before a panic message prints, so it is not lost.
+    pub(super) fn install_panic_hook() {
+        static INSTALLED: AtomicBool = AtomicBool::new(false);
+        if INSTALLED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            leave_full_screen();
+            previous(info);
+        }));
     }
 
     pub(super) static STDIN_BUF: Mutex<BufStdin> = Mutex::new(BufStdin::new());
@@ -158,6 +193,8 @@ pub(super) mod tty_vt {
             "5~" => KeyEvent::PageUp,
             "6~" => KeyEvent::PageDown,
             "Z" => KeyEvent::BackTab,
+            wheel if wheel.starts_with("<64;") && wheel.ends_with('M') => KeyEvent::ScrollUp,
+            wheel if wheel.starts_with("<65;") && wheel.ends_with('M') => KeyEvent::ScrollDown,
             "1;2A" => KeyEvent::ShiftUp,
             "1;2B" => KeyEvent::ShiftDown,
             "1;3A" => KeyEvent::AltUp,
@@ -307,6 +344,13 @@ pub mod unix_tty {
             unsafe {
                 let _ = libc::write(libc::STDOUT_FILENO, seq.as_ptr().cast(), seq.len());
             }
+            if tty_vt::FULL_SCREEN_SHOWN.swap(false, Ordering::AcqRel) {
+                let seq = tty_vt::LEAVE_FULL_SCREEN;
+                // SAFETY: as above; `seq` is a static byte slice.
+                unsafe {
+                    let _ = libc::write(libc::STDOUT_FILENO, seq.as_ptr().cast(), seq.len());
+                }
+            }
             if ORIG_TERMIOS_READY.load(Ordering::Acquire) {
                 // SAFETY: `ORIG_TERMIOS` was initialized before `ORIG_TERMIOS_READY` became true
                 // and is not mutated while `RAW_ACTIVE` is true; `tcsetattr` is async-signal-safe.
@@ -364,10 +408,11 @@ pub mod unix_tty {
     pub struct RawTerminal {
         orig: libc::termios,
         active: bool,
+        full_screen: bool,
     }
 
     impl RawTerminal {
-        pub fn enter() -> io::Result<Self> {
+        pub fn enter(full_screen: bool) -> io::Result<Self> {
             let mut orig = MaybeUninit::<libc::termios>::uninit();
             // SAFETY: `orig.as_mut_ptr()` points to valid uninitialized `termios` storage.
             if unsafe { libc::tcgetattr(libc::STDIN_FILENO, orig.as_mut_ptr()) } != 0 {
@@ -384,6 +429,7 @@ pub mod unix_tty {
             let mut term = Self {
                 orig,
                 active: false,
+                full_screen,
             };
             term.apply_raw()?;
             Ok(term)
@@ -400,6 +446,7 @@ pub mod unix_tty {
             }
             RAW_ACTIVE.store(false, Ordering::Release);
             let _ = io::stdout().write_all(b"\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[?25h");
+            tty_vt::leave_full_screen();
             let _ = io::stdout().flush();
             // SAFETY: `self.orig` is a valid `termios` obtained from `tcgetattr`.
             unsafe {
@@ -429,6 +476,10 @@ pub mod unix_tty {
                 return Err(io::Error::last_os_error());
             }
             RAW_ACTIVE.store(true, Ordering::Release);
+            if self.full_screen {
+                tty_vt::install_panic_hook();
+                tty_vt::enter_full_screen();
+            }
             let _ = io::stdout().write_all(b"\x1b[?2004h\x1b[>4;1m\x1b[>1u");
             let _ = io::stdout().flush();
             self.active = true;
@@ -701,13 +752,14 @@ pub mod win_tty {
         orig_in_mode: u32,
         orig_out_mode: u32,
         active: bool,
+        full_screen: bool,
     }
 
     // SAFETY: Windows console `HANDLE`s are thread-safe OS handles when owned exclusively by `RawTerminal`.
     unsafe impl Send for RawTerminal {}
 
     impl RawTerminal {
-        pub fn enter() -> io::Result<Self> {
+        pub fn enter(full_screen: bool) -> io::Result<Self> {
             // SAFETY: `GetStdHandle` is an FFI query returning the process standard handles.
             let in_handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
             // SAFETY: `GetStdHandle` is an FFI query returning the process standard handles.
@@ -735,6 +787,7 @@ pub mod win_tty {
                 orig_in_mode,
                 orig_out_mode,
                 active: false,
+                full_screen,
             };
             term.apply_raw()?;
             Ok(term)
@@ -750,6 +803,7 @@ pub mod win_tty {
                 return;
             }
             let _ = io::stdout().write_all(b"\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[?25h");
+            tty_vt::leave_full_screen();
             let _ = io::stdout().flush();
             // SAFETY: Restoring saved console modes on validated handles.
             unsafe {
@@ -783,6 +837,10 @@ pub mod win_tty {
                     SetConsoleMode(self.in_handle, self.orig_in_mode);
                 }
                 return Err(err);
+            }
+            if self.full_screen {
+                tty_vt::install_panic_hook();
+                tty_vt::enter_full_screen();
             }
             let _ = io::stdout().write_all(b"\x1b[?2004h\x1b[>4;1m\x1b[>1u");
             let _ = io::stdout().flush();

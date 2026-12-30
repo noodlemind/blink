@@ -32,6 +32,7 @@ use super::todo::{run_done, run_list};
 pub struct CliOptions {
     pub open: bool,
     pub no_open: bool,
+    pub inline: bool,
     pub port: Option<u16>,
     pub explain: bool,
     pub json: bool,
@@ -223,7 +224,7 @@ fn run_inner(args: Vec<String>) -> Result<i32, CliError> {
                 .map_err(|e| CliError::from_boxed("prompt", nb_label, e.into()))?;
             }
             let nb_for_engine = nb_override.clone();
-            run_prompt_lazy_with_home(home_override, nb_override, move || {
+            run_prompt_lazy_with_home(home_override, nb_override, opts.inline, move || {
                 Blink::with_home_and_notebook(resolved_home.clone(), nb_for_engine.as_deref())
                     .unwrap_or_else(|_| Blink::with_home(resolved_home.clone()))
             })
@@ -573,6 +574,7 @@ pub fn parse_args(args: Vec<String>) -> (Vec<String>, CliOptions) {
         match a.as_str() {
             "--open" => opts.open = true,
             "--no-open" => opts.no_open = true,
+            "--inline" => opts.inline = true,
             "--port" => {
                 if let Some(p) = iter.peek().and_then(|v| v.parse::<u16>().ok()) {
                     opts.port = Some(p);
@@ -910,6 +912,14 @@ fn dispatch(
                 },
             )?;
             print_matches(&results, opts.json, opts.verbose || opts.explain);
+            if results.is_empty() && !opts.json {
+                // Hints go to stderr so scripts reading stdout see only results.
+                if let Some(better) = engine.suggest_query(&query).filter(|_| !opts.no_index) {
+                    eprintln!("did you mean: blink search {better}");
+                } else if stdin_tty {
+                    eprintln!("(searched your notes; to save this instead: blink ++ {query})");
+                }
+            }
             Ok(())
         }
         RouteAction::Block => {

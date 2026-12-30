@@ -193,7 +193,7 @@ impl ScopePanelState {
             selected: None,
             scroll_offset: 0,
             show_completed: false,
-            page_size: scope_page_size(24),
+            page_size: scope_page_size(24, false),
         }
     }
 
@@ -417,8 +417,14 @@ impl ScopePanelState {
     }
 }
 
-pub(super) fn scope_page_size(rows: usize) -> usize {
-    rows.saturating_sub(6).min(12)
+/// Inline panels stay short; full screen, the list has the whole window.
+pub(super) fn scope_page_size(rows: usize, full_screen: bool) -> usize {
+    let available = rows.saturating_sub(6);
+    if full_screen {
+        available
+    } else {
+        available.min(12)
+    }
 }
 
 fn has_url(text: &str) -> bool {
@@ -445,7 +451,7 @@ impl ComposerState {
                 usize::from(scope.kind() == ScopeKind::Notebooks && scope.dashboard_info.is_some())
                     * 2;
             let frame_rows = 3 + extra + self.buffer.split('\n').count().max(1);
-            scope.page_size = scope_page_size(rows)
+            scope.page_size = scope_page_size(rows, self.full_screen)
                 .min(rows.saturating_sub(frame_rows))
                 .max(1);
             scope.scroll_offset = scope.window_start(scope.page_size);

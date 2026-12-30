@@ -12,7 +12,7 @@ pub fn print_capture(quiet: bool, json: bool, note: Option<&NoteRef>) {
         return;
     }
     if !quiet {
-        println!("\u{2713}");
+        println!("\u{2713} saved");
     }
 }
 
@@ -141,17 +141,19 @@ pub fn print_version() {
 pub fn print_help() {
     println!(
         "blink — capture and recall from the terminal\n\n  \
-         blink + <words>        save a thought\n  \
+         blink \"<words>\"        save a thought (quoted)\n  \
          blink ++ <words>       save a thought\n  \
-         blink ? <words>        find notes\n  \
-         blink search <words>   find notes\n  \
+         blink search <words>   find notes with all these words\n  \
+         blink <words>          same as search (unquoted)\n  \
          blink todo <words>     add a task\n  \
          blink todo             list open tasks\n  \
          blink todo done <text>  complete a task\n  \
-         blink                  keep writing (interactive)\n  \
+         blink                  open your notebook full screen (--inline to stay in the shell)\n  \
          blink web              open local browser UI\n  \
          blink block            write more than one line\n  \
          blink meet             capture a session\n\n\
+         In zsh, words like ? and * need quotes. To type them freely, add this to ~/.zshrc:\n  \
+         alias blink='noglob blink'\n\n\
          Notes default to ~/blink (override with `blink home <path>` or BLINK_HOME)."
     );
 }
@@ -177,6 +179,6 @@ pub fn print_advanced_help() {
          blink ext <name>        run external blink-<name> binary\n  \
          blink doc <op>          structured document & lifecycle commands (put/get/amend/supersede/retire/list/search/links/graph/path/trail/notebooks/batch)\n  \
          blink bench             performance benchmarks\n\n\
-         flags: --home <path> --notebook <name|path> --port <N> --no-open --version --json --batch --verify --where <k=v> --prefix <p> --limit <N> --depth <N> --direction <in|out|both> --kind <k> --format <fmt> --orphans --dangling --cycles --backlinks --context <N> --expect-rev <rev> --stdin --no-update-old --to <path> --op-id <id> --op <op> --actor <name> --reason <text> --set <k=v> --add <k=v> --remove <k=v> --unset <k> --reset --explain --open --no-index --days <N> -v/--verbose -q/--quiet"
+         flags: --home <path> --notebook <name|path> --port <N> --no-open --inline --version --json --batch --verify --where <k=v> --prefix <p> --limit <N> --depth <N> --direction <in|out|both> --kind <k> --format <fmt> --orphans --dangling --cycles --backlinks --context <N> --expect-rev <rev> --stdin --no-update-old --to <path> --op-id <id> --op <op> --actor <name> --reason <text> --set <k=v> --add <k=v> --remove <k=v> --unset <k> --reset --explain --open --no-index --days <N> -v/--verbose -q/--quiet"
     );
 }
