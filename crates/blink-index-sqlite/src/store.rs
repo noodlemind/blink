@@ -729,7 +729,7 @@ impl Store {
         from: Option<&str>,
         to: Option<&str>,
     ) -> rusqlite::Result<Vec<FindHit>> {
-        let fts_query = notes_fts_query(query);
+        let fts_query = sanitize_fts_query(query);
         let mut sql = String::from(
             "SELECT d.docid, d.path, d.title, d.body, d.line_start, d.line_end, d.created_at, rank
              FROM documents_fts
@@ -1150,35 +1150,18 @@ pub(crate) fn map_node_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<
     })
 }
 
-/// Query for searching notes: entries containing every word, in any order. The exact phrase
-/// is an extra alternative, so BM25 ranks entries with the words side by side first.
-/// Double quotes ask for the phrase alone; `OR` and `-word` work as in `sanitize_fts_query`.
-pub fn notes_fts_query(input: &str) -> String {
-    let trimmed = input.trim();
-    if trimmed.len() > 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        return format_fts_term(&trimmed[1..trimmed.len() - 1]);
-    }
-    let has_operator = trimmed.split_whitespace().any(|t| {
-        t.eq_ignore_ascii_case("OR")
-            || t.strip_prefix('-')
-                .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('-'))
-    });
-    let words: Vec<String> = trimmed
-        .split_whitespace()
-        .filter(|t| t.chars().any(char::is_alphanumeric))
-        .map(format_fts_term)
-        .collect();
-    if has_operator || words.len() < 2 {
-        return sanitize_fts_query(input);
-    }
-    format!("{} OR ({})", format_fts_term(trimmed), words.join(" AND "))
-}
-
-/// Query for structured document search, where several words are one phrase.
+/// Turns what a person typed into an FTS5 query.
+///
+/// Several words match text containing all of them, in any order. The exact phrase is an
+/// extra alternative, so BM25 ranks text with the words side by side first. Double quotes
+/// ask for the phrase alone, `OR` for any word, and `-word` excludes one.
 pub fn sanitize_fts_query(input: &str) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return "\"\"".to_string();
+    }
+    if trimmed.len() > 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        return format_fts_term(&trimmed[1..trimmed.len() - 1]);
     }
 
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
@@ -1204,7 +1187,17 @@ pub fn sanitize_fts_query(input: &str) -> String {
 
     if neg_terms.is_empty() {
         if !has_or {
-            return format_fts_term(trimmed);
+            let phrase = format_fts_term(trimmed);
+            let words: Vec<String> = pos_tokens
+                .iter()
+                .filter(|t| t.chars().any(char::is_alphanumeric))
+                .map(|t| format_fts_term(t))
+                .collect();
+            return if words.len() < 2 {
+                phrase
+            } else {
+                format!("{phrase} OR ({})", words.join(" AND "))
+            };
         }
         if pos_tokens.is_empty() {
             return "\"\"".to_string();

@@ -25,7 +25,7 @@ pub mod types;
 pub use parsers::{
     file_display_label, find_whole_word_case_insensitive, line_contains_unlinked_term,
 };
-pub use store::{notes_fts_query, sanitize_fts_query, SCHEMA_VERSION};
+pub use store::{sanitize_fts_query, SCHEMA_VERSION};
 pub use types::*;
 
 pub type DocHitWithMeta = (FindHit, String, Option<String>, String);
@@ -1617,29 +1617,20 @@ mod tests {
     use crate::store::apply_frecency;
 
     #[test]
-    fn sanitize_phrase() {
-        assert_eq!(
-            sanitize_fts_query("hello world"),
-            "(\"hello world\" OR \"hello world\"*)"
-        );
-        assert_eq!(sanitize_fts_query("foo/"), "\"foo/\"");
-    }
-
-    #[test]
-    fn note_search_matches_all_words_in_any_order() {
+    fn sanitize_words_and_phrases() {
         let both = "((\"b\" OR \"b\"*) AND (\"a\" OR \"a\"*))";
         assert_eq!(
-            notes_fts_query("b a"),
+            sanitize_fts_query("b a"),
             format!("(\"b a\" OR \"b a\"*) OR {both}")
         );
         assert_eq!(
-            notes_fts_query("b & a"),
+            sanitize_fts_query("b & a"),
             format!("(\"b & a\" OR \"b & a\"*) OR {both}")
         );
-        assert_eq!(notes_fts_query("\"b a\""), "(\"b a\" OR \"b a\"*)");
-        for unchanged in ["b", "a OR b", "a -b", "-b", "", "&"] {
-            assert_eq!(notes_fts_query(unchanged), sanitize_fts_query(unchanged));
-        }
+        assert_eq!(sanitize_fts_query("\"b a\""), "(\"b a\" OR \"b a\"*)");
+        assert_eq!(sanitize_fts_query("b"), "(\"b\" OR \"b\"*)");
+        assert_eq!(sanitize_fts_query("foo/"), "\"foo/\"");
+        assert_eq!(sanitize_fts_query(""), "\"\"");
     }
 
     #[test]

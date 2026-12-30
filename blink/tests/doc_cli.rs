@@ -998,8 +998,20 @@ fn cli_hardening_sealed_trails_flags_batch_utf8_and_registry() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(phrase_results.len(), 1);
+    // Both words match in any order; the words side by side rank first.
+    assert_eq!(phrase_results.len(), 2);
     assert_eq!(phrase_results[0]["rel_path"], "notes/rot-ok.md");
+    let quoted_hit = run_blink(
+        home.path(),
+        &["--json", "doc", "search", "\"rotation status\""],
+        None,
+    );
+    let quoted_results = parse_stdout_json(&quoted_hit)["data"]["results"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(quoted_results.len(), 1);
+    assert_eq!(quoted_results[0]["rel_path"], "notes/rot-ok.md");
 
     let tok_hit = run_blink(home.path(), &["--json", "doc", "search", "auth"], None);
     assert_eq!(tok_hit.status.code(), Some(0));
