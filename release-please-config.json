@@ -10,7 +10,8 @@
       "extra-files": [
         { "type": "json", "path": "package.json", "jsonpath": "$.version" },
         { "type": "toml", "path": "Cargo.toml", "jsonpath": "$.workspace.package.version" },
-        { "type": "toml", "path": "blink/Cargo.toml", "jsonpath": "$.package.version" }
+        { "type": "toml", "path": "blink/Cargo.toml", "jsonpath": "$.package.version" },
+        { "type": "toml", "path": "Cargo.lock", "jsonpath": "$.package[?(@.name.value=='blink')].version" }
       ]
     }
   }
