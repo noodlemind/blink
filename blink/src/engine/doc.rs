@@ -1441,6 +1441,10 @@ fn score_fts_parity(title: &str, body: &str, fm_text: &str, raw_query: &str) -> 
         s
     };
 
+    if let Some(phrase) = blink_core::substrate::quoted_phrase(trimmed) {
+        return Some(term_score(phrase, false)).filter(|s| *s > 0.0);
+    }
+
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     let has_or = tokens.contains(&"OR")
         || (tokens.len() > 1 && tokens.iter().any(|t| t.eq_ignore_ascii_case("OR")));
@@ -1491,12 +1495,21 @@ fn score_fts_parity(title: &str, body: &str, fm_text: &str, raw_query: &str) -> 
     }
 
     let allow_prefix = trimmed.chars().last().is_some_and(|c| c.is_alphanumeric());
-    let s = term_score(trimmed, allow_prefix);
-    if s > 0.0 {
-        Some(s)
+    let phrase = term_score(trimmed, allow_prefix);
+    let words: Vec<f64> = pos_tokens
+        .iter()
+        .filter(|t| t.chars().any(char::is_alphanumeric))
+        .map(|t| {
+            let allow_prefix = t.chars().last().is_some_and(|c| c.is_alphanumeric());
+            term_score(t, allow_prefix)
+        })
+        .collect();
+    let all_words = if words.len() > 1 && words.iter().all(|s| *s > 0.0) {
+        words.iter().sum()
     } else {
-        None
-    }
+        0.0
+    };
+    Some(phrase + all_words).filter(|s| *s > 0.0)
 }
 
 #[cfg(not(feature = "sqlite-index"))]

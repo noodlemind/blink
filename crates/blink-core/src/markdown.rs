@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 
 use crate::fs_safe::{open_readonly_nofollow, MAX_NOTE_BYTES};
 use crate::paths::sidecar_path;
-use crate::types::{BlockNode, Entry, ExtractedLink, LinkKind, NoteFrontmatter};
+pub use crate::types::LinkKind;
+use crate::types::{BlockNode, Entry, ExtractedLink, NoteFrontmatter};
 
 /// Compute the deterministic 6-character lowercase hex docid for an entry or block.
 pub fn compute_docid(path: &Path, line_start: u32, body: &str) -> String {

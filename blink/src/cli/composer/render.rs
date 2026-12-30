@@ -56,6 +56,20 @@ pub struct FrameRenderer {
     pub(super) cursor_row_from_top: usize,
 }
 
+/// The composer drawn as text, before it is placed on a terminal.
+pub struct ComposedFrame {
+    pub body: String,
+    pub total_rows: usize,
+    /// First row below the status line, where menus and panels start.
+    pub menu_row: usize,
+    pub cursor_row: usize,
+    pub cursor_col: usize,
+    /// Columns it was composed for. Row numbers count lines wrapped at this width.
+    pub width: usize,
+    /// True for panels such as `/tasks`, which take the place of the current view.
+    pub menu_fills_view: bool,
+}
+
 impl Default for FrameRenderer {
     fn default() -> Self {
         Self::new()
@@ -113,12 +127,8 @@ impl FrameRenderer {
         cols: usize,
         term_rows: usize,
     ) -> io::Result<()> {
-        let width = if state.scope.is_some() {
-            cols.max(12)
-        } else {
-            cols.max(32)
-        };
-        let mut frame = String::with_capacity(768);
+        let composed = self.compose(state, cols, term_rows);
+        let mut frame = String::with_capacity(composed.body.len() + 64);
         frame.push_str("\x1b[?2026h");
 
         if self.rendered_rows > 0 {
@@ -135,7 +145,39 @@ impl FrameRenderer {
                 frame.push_str("\x1b]133;A\x07");
             }
         }
+        frame.push_str(&composed.body);
 
+        let bottom_row = if self.rendered_rows > composed.total_rows {
+            frame.push_str("\n\x1b[J");
+            composed.total_rows
+        } else {
+            composed.total_rows - 1
+        };
+        let rows_up = bottom_row.saturating_sub(composed.cursor_row);
+        if rows_up > 0 {
+            frame.push_str(&format!("\x1b[{rows_up}A"));
+        }
+        frame.push('\r');
+        if composed.cursor_col > 0 {
+            frame.push_str(&format!("\x1b[{}C", composed.cursor_col));
+        }
+        frame.push_str("\x1b[?2026l");
+
+        writer.write_all(frame.as_bytes())?;
+        writer.flush()?;
+
+        self.rendered_rows = composed.total_rows;
+        self.cursor_row_from_top = composed.cursor_row;
+        Ok(())
+    }
+
+    pub fn compose(&self, state: &ComposerState, cols: usize, term_rows: usize) -> ComposedFrame {
+        let width = if state.scope.is_some() || state.full_screen {
+            cols.max(12)
+        } else {
+            cols.max(32)
+        };
+        let mut frame = String::with_capacity(768);
         let palette = AnsiPalette::for_color(self.use_color);
         let AnsiPalette {
             dim,
@@ -612,6 +654,8 @@ impl FrameRenderer {
         }
         total_rows += 1;
 
+        let menu_row = total_rows;
+
         let available_rows = if state.scope.is_some() {
             term_rows.saturating_sub(total_rows)
         } else {
@@ -789,7 +833,7 @@ impl FrameRenderer {
                     }
                 }
             }
-            let size = scope::scope_page_size(term_rows).min(rows_left);
+            let size = scope::scope_page_size(term_rows, state.full_screen).min(rows_left);
             let start = scope.window_start(size);
             if scope.kind() == super::ScopeKind::Notebooks
                 && scope.filtered_indices.is_empty()
@@ -866,28 +910,16 @@ impl FrameRenderer {
             }
         }
 
-        let bottom_row = if self.rendered_rows > total_rows {
-            frame.push_str("\n\x1b[J");
-            total_rows
-        } else {
-            total_rows - 1
-        };
-        let rows_up = bottom_row.saturating_sub(target_cursor_row);
-        if rows_up > 0 {
-            frame.push_str(&format!("\x1b[{rows_up}A"));
+        ComposedFrame {
+            body: frame,
+            total_rows,
+            menu_row,
+            cursor_row: target_cursor_row,
+            cursor_col: target_cursor_col,
+            width,
+            menu_fills_view: scope.is_some()
+                && !(done_open || meet_open || picker_open || slash_open || matches_visible),
         }
-        frame.push('\r');
-        if target_cursor_col > 0 {
-            frame.push_str(&format!("\x1b[{target_cursor_col}C"));
-        }
-        frame.push_str("\x1b[?2026l");
-
-        writer.write_all(frame.as_bytes())?;
-        writer.flush()?;
-
-        self.rendered_rows = total_rows;
-        self.cursor_row_from_top = target_cursor_row;
-        Ok(())
     }
 }
 

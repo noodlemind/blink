@@ -18,6 +18,11 @@ pub fn search(
     if query.trim().is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
+    // ripgrep matches one literal; word-by-word, quoted and operator queries need the entry
+    // matcher.
+    if query.split_whitespace().nth(1).is_some() || query.contains('"') {
+        return search_with_finder(finder, query, limit);
+    }
     let output = Command::new("rg")
         .arg("-F")
         .arg("--smart-case")

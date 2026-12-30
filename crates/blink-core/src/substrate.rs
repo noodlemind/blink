@@ -981,12 +981,15 @@ impl FindPort for MarkdownSubstrate {
                                 created_at: entry.created_at,
                                 score,
                             });
-                            if hits.len() >= query.limit as usize {
+                            if !matcher.ranks() && hits.len() >= query.limit as usize {
                                 return Ok(hits);
                             }
                         }
                     }
                 }
+                // Lower is better. The sort is stable, so equal scores stay newest first.
+                hits.sort_by(|a, b| a.score.total_cmp(&b.score));
+                hits.truncate(query.limit as usize);
                 Ok(hits)
             }
             FindScope::Recent { days } => {
@@ -1795,22 +1798,49 @@ enum TextMatcher {
     AndNot {
         required: Vec<String>,
         excluded: Vec<String>,
+        /// The words as typed, which rank higher when they appear side by side.
+        phrase: Option<String>,
     },
-    Phrase(String),
+    /// Text anywhere, including inside a word.
+    Literal(String),
+    /// A quoted phrase: whole words only.
+    Exact(String),
+}
+
+/// The text of a query that is one double-quoted phrase. `"a" OR "b"` is not one.
+pub fn quoted_phrase(query: &str) -> Option<&str> {
+    let inner = query.trim().strip_prefix('"')?.strip_suffix('"')?;
+    (!inner.is_empty() && !inner.contains('"')).then_some(inner)
+}
+
+/// Whether `phrase` appears in `text` without starting or ending inside a word.
+fn contains_whole_words(text: &str, phrase: &str) -> bool {
+    let is_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    !phrase.is_empty()
+        && text.match_indices(phrase).any(|(start, found)| {
+            let before = text[..start].chars().next_back();
+            let after = text[start + found.len()..].chars().next();
+            let starts_inside = is_word(before) && is_word(found.chars().next());
+            let ends_inside = is_word(after) && is_word(found.chars().next_back());
+            !starts_inside && !ends_inside
+        })
 }
 
 impl TextMatcher {
     fn parse(query: &str) -> Self {
+        if let Some(phrase) = quoted_phrase(query) {
+            return Self::Exact(phrase.trim().to_lowercase());
+        }
         let mut positive: Vec<&str> = Vec::new();
         let mut excluded: Vec<String> = Vec::new();
         for tok in query.split_whitespace() {
             if let Some(neg) = tok.strip_prefix('-') {
                 if !neg.is_empty() && !neg.starts_with('-') {
-                    excluded.push(neg.to_lowercase());
+                    excluded.push(neg.trim_matches('"').to_lowercase());
                     continue;
                 }
             }
-            positive.push(tok);
+            positive.push(tok.trim_matches('"'));
         }
 
         let has_or = positive.iter().any(|t| t.eq_ignore_ascii_case("OR"));
@@ -1827,12 +1857,28 @@ impl TextMatcher {
             };
         }
 
-        if !excluded.is_empty() && !positive.is_empty() {
-            let required = positive.into_iter().map(str::to_lowercase).collect();
-            return Self::AndNot { required, excluded };
+        if !positive.is_empty() && (!excluded.is_empty() || positive.len() > 1) {
+            let words: Vec<String> = positive
+                .iter()
+                .filter(|t| t.chars().any(char::is_alphanumeric))
+                .map(|t| t.to_lowercase())
+                .collect();
+            if !words.is_empty() {
+                let phrase = excluded.is_empty().then(|| query.to_lowercase());
+                return Self::AndNot {
+                    required: words,
+                    excluded,
+                    phrase,
+                };
+            }
         }
 
-        Self::Phrase(query.to_lowercase())
+        Self::Literal(query.to_lowercase())
+    }
+
+    /// Whether some matches score better than others.
+    fn ranks(&self) -> bool {
+        matches!(self, Self::Or { .. } | Self::AndNot { .. })
     }
 
     fn score(&self, title: &str, body: &str) -> Option<f64> {
@@ -1851,23 +1897,23 @@ impl TextMatcher {
                     None
                 }
             }
-            Self::AndNot { required, excluded } => {
+            Self::AndNot {
+                required,
+                excluded,
+                phrase,
+            } => {
                 if excluded.iter().any(|t| hay.contains(t.as_str())) {
                     return None;
                 }
                 if required.iter().all(|t| hay.contains(t.as_str())) {
-                    Some(-(required.len().max(1) as f64))
+                    let adjacent = phrase.as_ref().is_some_and(|p| hay.contains(p.as_str()));
+                    Some(-(required.len().max(1) as f64) - f64::from(u8::from(adjacent)))
                 } else {
                     None
                 }
             }
-            Self::Phrase(phrase) => {
-                if hay.contains(phrase.as_str()) {
-                    Some(-1.0)
-                } else {
-                    None
-                }
-            }
+            Self::Literal(text) => hay.contains(text.as_str()).then_some(-1.0),
+            Self::Exact(phrase) => contains_whole_words(&hay, phrase).then_some(-1.0),
         }
     }
 }

@@ -5,7 +5,7 @@ use crate::adapters::dates::{self, DetectedDate, DetectedRecurrence};
 use crate::adapters::graph::{NodeKind, NodeSummary};
 use crate::adapters::meeting::{self, MeetingSection, MeetingSuggestion, MeetingSuggestionKind};
 
-mod render;
+pub(super) mod render;
 mod scope;
 #[path = "composer/tty.rs"]
 mod tty_backend;
@@ -120,9 +120,15 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         takes_args: false,
     },
     SlashSpec {
+        name: "/web",
+        usage: "",
+        description: "open this notebook in your browser",
+        takes_args: false,
+    },
+    SlashSpec {
         name: "/clear",
         usage: "",
-        description: "clear screen & scrollback",
+        description: "clear the screen",
         takes_args: false,
     },
     SlashSpec {
@@ -179,7 +185,7 @@ pub const MEET_SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "/clear",
         usage: "",
-        description: "clear screen & scrollback",
+        description: "clear the screen",
         takes_args: false,
     },
     SlashSpec {
@@ -300,6 +306,12 @@ pub enum KeyEvent {
     AltDown,
     PageUp,
     PageDown,
+    ScrollUp,
+    ScrollDown,
+    /// Left button, as zero-based screen column and row.
+    MouseDown(usize, usize),
+    MouseDrag(usize, usize),
+    MouseUp(usize, usize),
     Tab,
     BackTab,
     Esc,
@@ -407,6 +419,7 @@ pub struct ComposerState {
     esc_empty_armed: bool,
     scope_edit_draft: Option<(String, usize)>,
     active_notebook: String,
+    pub full_screen: bool,
 }
 
 pub trait ComposerCallbacks {
@@ -456,6 +469,7 @@ impl ComposerState {
             esc_empty_armed: false,
             scope_edit_draft: None,
             active_notebook: "active".to_string(),
+            full_screen: false,
         }
     }
 
@@ -1729,6 +1743,11 @@ impl ComposerState {
             | KeyEvent::AltDown
             | KeyEvent::PageUp
             | KeyEvent::PageDown
+            | KeyEvent::ScrollUp
+            | KeyEvent::ScrollDown
+            | KeyEvent::MouseDown(..)
+            | KeyEvent::MouseDrag(..)
+            | KeyEvent::MouseUp(..)
             | KeyEvent::CtrlT
             | KeyEvent::CtrlX
             | KeyEvent::Resize => ComposerOutcome::Continue,
@@ -3774,6 +3793,17 @@ mod tests {
             out
         }
 
+        assert_eq!(
+            decode_seq(
+                b"\x1b[<0;3;5M\x1b[<32;9;5M\x1b[<0;9;6m\x1b[<2;1;1M\x1b[<65;4;4M\x1b[<0;0;1M"
+            ),
+            vec![
+                KeyEvent::MouseDown(2, 4),
+                KeyEvent::MouseDrag(8, 4),
+                KeyEvent::MouseUp(8, 5),
+                KeyEvent::ScrollDown,
+            ]
+        );
         // Unknown Alt+x and unknown SS3 ESC O P are ignored instead of firing Esc.
         assert_eq!(decode_seq(b"\x1bx\x1bOPa"), vec![KeyEvent::Char('a')]);
         // ESC B, ESC F, ESC d, ESC D, CSI 3;3~, Ctrl+B, Ctrl+F, Ctrl+Z, Ctrl+_.

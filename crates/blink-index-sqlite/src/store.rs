@@ -400,6 +400,8 @@ impl Store {
         Ok(map)
     }
 
+    /// Lists pages. `#p1`..`#p3` are task priorities, so they only count as pages when linked
+    /// as `[[p1]]`.
     pub(crate) fn list_nodes(&self, query: &str, limit: u32) -> rusqlite::Result<Vec<NodeSummary>> {
         let q_norm = normalize_node_key(query);
         if q_norm.is_empty() {
@@ -412,7 +414,10 @@ impl Store {
                      FROM links
                      GROUP BY target_norm
                  ) lc ON lc.target_norm = n.norm_key
-                 WHERE n.kind IN ('zettel', 'virtual')
+                 WHERE n.kind IN ('zettel', 'virtual') AND NOT (n.kind = 'virtual'
+                     AND n.norm_key IN ('p1', 'p2', 'p3')
+                     AND NOT EXISTS (SELECT 1 FROM links
+                                     WHERE target_norm = n.norm_key AND kind != 'tag'))
                  ORDER BY bl_count DESC,
                           CASE n.kind WHEN 'zettel' THEN 0 WHEN 'virtual' THEN 1 ELSE 2 END,
                           n.title ASC
@@ -432,6 +437,10 @@ impl Store {
                  GROUP BY target_norm
              ) lc ON lc.target_norm = n.norm_key
              WHERE n.kind IN ('zettel', 'virtual')
+               AND NOT (n.kind = 'virtual'
+                   AND n.norm_key IN ('p1', 'p2', 'p3')
+                   AND NOT EXISTS (SELECT 1 FROM links
+                                   WHERE target_norm = n.norm_key AND kind != 'tag'))
                AND (
                    INSTR(n.norm_key, ?1) > 0
                    OR (n.zettel_id IS NOT NULL AND INSTR(LOWER(n.zettel_id), ?1) > 0)
@@ -767,6 +776,24 @@ impl Store {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         Ok(docs)
+    }
+
+    /// Every word in the notes with the number of files using it, unstemmed.
+    pub(crate) fn vocabulary(&self) -> rusqlite::Result<Vec<(String, u64)>> {
+        self.conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS temp.files_vocab
+             USING fts5vocab('main', 'files_fts', 'row')",
+        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT term, doc FROM temp.files_vocab")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as u64,
+            ))
+        })?;
+        rows.collect()
     }
 
     pub(crate) fn get_by_docid(&self, docid: &str) -> rusqlite::Result<Option<FindHit>> {
@@ -1123,10 +1150,18 @@ pub(crate) fn map_node_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<
     })
 }
 
+/// Turns what a person typed into an FTS5 query.
+///
+/// Several words match text containing all of them, in any order. The exact phrase is an
+/// extra alternative, so BM25 ranks text with the words side by side first. Double quotes
+/// ask for exactly those words side by side, `OR` for any word, and `-word` excludes one.
 pub fn sanitize_fts_query(input: &str) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return "\"\"".to_string();
+    }
+    if let Some(phrase) = blink_core::substrate::quoted_phrase(trimmed) {
+        return format!("\"{phrase}\"");
     }
 
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
@@ -1152,7 +1187,17 @@ pub fn sanitize_fts_query(input: &str) -> String {
 
     if neg_terms.is_empty() {
         if !has_or {
-            return format_fts_term(trimmed);
+            let phrase = format_fts_term(trimmed);
+            let words: Vec<String> = pos_tokens
+                .iter()
+                .filter(|t| t.chars().any(char::is_alphanumeric))
+                .map(|t| format_fts_term(t))
+                .collect();
+            return if words.len() < 2 {
+                phrase
+            } else {
+                format!("{phrase} OR ({})", words.join(" AND "))
+            };
         }
         if pos_tokens.is_empty() {
             return "\"\"".to_string();

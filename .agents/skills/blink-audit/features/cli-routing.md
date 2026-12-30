@@ -30,6 +30,8 @@ node scripts/smoke-native.js && node scripts/smoke-native.js --launcher
 ```
 
 ## Invariants
+- Searching (`blink search`, bare words, live `?`, `blink doc search`) matches every word in any order, ranking the exact phrase first; a query wrapped in double quotes matches only the phrase.
+- When a search finds nothing, spelling suggestions and the `blink ++` hint go to `stderr`; `stdout` stays `no matches`.
 - `+idea` as a single non-spaced token recalls `+idea`, never captures.
 - `--` preserves every trailing token verbatim for routing.
 - Capture writes the Markdown file before any derived SQLite work.

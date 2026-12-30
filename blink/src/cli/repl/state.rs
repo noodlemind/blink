@@ -145,6 +145,8 @@ pub(super) struct ReplState {
     pub(super) redo_stack: Vec<UndoEntry>,
     pub(super) nav_back: Vec<NavLocation>,
     pub(super) nav_forward: Vec<NavLocation>,
+    /// Counts recorded changes, so callers can tell whether a command made one.
+    pub(super) mutations: u64,
 }
 
 impl ReplState {
@@ -169,6 +171,7 @@ impl ReplState {
             redo_stack: Vec::new(),
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
+            mutations: 0,
         }
     }
 
@@ -193,6 +196,16 @@ impl ReplState {
 
     pub(super) fn refresh_today_label(&mut self) {
         self.today_date = Local::now().format("%b %-d").to_string();
+    }
+
+    /// Where a new note goes, in words.
+    pub(super) fn focus_label(&self) -> String {
+        match &self.focus {
+            ReplFocus::Today | ReplFocus::Scope(_) => "today".into(),
+            ReplFocus::Day { label, .. } => label.clone(),
+            ReplFocus::Zoom { .. } => "this block".into(),
+            ReplFocus::Node { title, .. } => format!("[[{title}]]"),
+        }
     }
 
     pub(super) fn current_nav(&self) -> NavLocation {
@@ -223,6 +236,7 @@ impl ReplState {
     }
 
     pub(super) fn record_undo(&mut self, entry: UndoEntry) {
+        self.mutations += 1;
         if self.undo_stack.len() >= 50 {
             self.undo_stack.remove(0);
         }

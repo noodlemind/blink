@@ -54,6 +54,19 @@ fn plain_text_captures_immediately_and_double_slash_escapes() {
 }
 
 #[test]
+fn mistyped_slash_command_suggests_the_real_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut out = Vec::new();
+    run_repl_with_io(std::io::Cursor::new("/tdoay\n/zzzzzz\n"), &mut out, || {
+        Blink::with_home(dir.path().to_path_buf())
+    })
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("/tdoay (did you mean /today?)"), "{text}");
+    assert!(text.contains("/zzzzzz (try /help)"), "{text}");
+}
+
+#[test]
 fn unknown_slash_command_does_not_capture() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();

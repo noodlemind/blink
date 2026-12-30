@@ -30,14 +30,18 @@ use crate::adapters::templates;
 use crate::engine::{Blink, CheckboxListOptions, RecallOptions};
 
 #[cfg(any(unix, windows))]
+use super::clipboard;
+#[cfg(any(unix, windows))]
 use super::composer::tty::{has_pending_input, read_key_event, term_size, term_width, RawTerminal};
 #[cfg(any(unix, windows))]
 use super::composer::{
     ComposerCallbacks, ComposerOutcome, ComposerState, FrameRenderer, KeyEvent, LinkPickerKind,
-    ScopeItemId, SearchItemKind, SearchPopupItem, TodoSuggestion, SLASH_COMMANDS,
+    ScopeItemId, SearchItemKind, SearchPopupItem, TodoSuggestion,
 };
-use super::composer::{ComposerMode, ScopeKind};
+use super::composer::{ComposerMode, ScopeKind, SLASH_COMMANDS};
 use super::ext;
+#[cfg(any(unix, windows))]
+use super::screen::{plain_lines, Screen};
 
 mod commands;
 mod editor;
@@ -75,7 +79,7 @@ pub fn run_prompt_lazy<F>(init_engine: F) -> Result<(), Box<dyn std::error::Erro
 where
     F: FnOnce() -> Blink,
 {
-    run_prompt_lazy_with_home(None, None, init_engine)
+    run_prompt_lazy_with_home(None, None, false, init_engine)
 }
 
 /// Interactive REPL entrypoint with optional CLI `--home` and `--notebook` overrides,
@@ -83,6 +87,7 @@ where
 pub fn run_prompt_lazy_with_home<F>(
     home_override: Option<PathBuf>,
     nb_override: Option<String>,
+    inline: bool,
     init_engine: F,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
@@ -90,8 +95,11 @@ where
 {
     #[cfg(any(unix, windows))]
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        return run_interactive_repl(home_override, nb_override, init_engine);
+        let full_screen = !inline && !inline_requested_by_env();
+        return run_interactive_repl(home_override, nb_override, full_screen, init_engine);
     }
+    #[cfg(not(any(unix, windows)))]
+    let _ = inline;
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -125,6 +133,11 @@ where
     fn live_search(&mut self, query: &str) -> Vec<SearchPopupItem> {
         let eng = get_or_init(self.engine, self.init_opt);
         let mut items = scope::search_notes(eng, query, 3, 6);
+        if items.is_empty() {
+            if let Some(better) = eng.suggest_query(query) {
+                items = scope::search_notes(eng, &better, 3, 6);
+            }
+        }
         items.truncate(6);
         items
     }
@@ -223,9 +236,16 @@ fn filter_cached_meetings(items: &[MeetingSuggestion], query: &str) -> Vec<Meeti
 }
 
 #[cfg(any(unix, windows))]
+fn inline_requested_by_env() -> bool {
+    std::env::var("BLINK_INLINE").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "false"))
+        || std::env::var("TERM").is_ok_and(|term| term == "dumb")
+}
+
+#[cfg(any(unix, windows))]
 fn run_interactive_repl<F>(
     home_override: Option<PathBuf>,
     nb_override: Option<String>,
+    full_screen: bool,
     init_engine: F,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
@@ -235,10 +255,11 @@ where
     let _ttl_guard = InteractiveTtlGuard;
 
     let today_label = Local::now().format("%b %-d").to_string();
-    let mut raw_tty = RawTerminal::enter()?;
-    let mut stdout = io::stdout();
+    let mut raw_tty = RawTerminal::enter(full_screen)?;
+    let mut stdout = Screen::new(full_screen);
     let mut renderer = FrameRenderer::new();
     let mut composer = ComposerState::new(today_label.clone());
+    composer.full_screen = full_screen;
 
     let mut init_opt = Some(init_engine);
     let mut engine: Option<Blink> = None;
@@ -253,25 +274,26 @@ where
         AppPaths::from_home_and_notebook(resolved_home.clone(), nb_override.as_deref())
             .unwrap_or_else(|_| AppPaths::from_home(resolved_home));
     composer.set_active_notebook(probe_paths.notebook_name.clone());
-    let today = Local::now().date_naive();
-    let today_file = probe_paths.notebook_paths().daily_file_for(today);
-    if today_file.exists() {
-        if let Ok(text) = fs::read_to_string(&today_file) {
-            let _ = render_today_file_preview(
-                &mut stdout,
-                &mut state,
-                today,
-                &today_file,
-                &text,
-                use_color,
-            );
-        }
-    }
-
     let mut suggestions = SuggestionCache::new();
     let mut history = HistoryLog::new();
 
-    // Today's file, if present, is one read. SQLite stays closed until the first command.
+    #[cfg(feature = "web")]
+    let mut web_companion: Option<WebCompanion> = None;
+
+    // The prompt is usable at once; the day's entries and open tasks follow from the index.
+    if full_screen {
+        render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
+    }
+    if probe_paths.active_notebook.exists() {
+        let eng = get_or_init(&mut engine, &mut init_opt);
+        let limit = (!full_screen).then_some(5);
+        if let Err(err) = render_home(&mut stdout, &mut state, eng, limit, use_color) {
+            composer.notice = Some(format!("could not load today: {err}"));
+        }
+    }
+    if full_screen {
+        show_home(&mut stdout, use_color)?;
+    }
     render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
 
     let mut pending_key: Option<KeyEvent> = None;
@@ -313,6 +335,35 @@ where
             other => other,
         };
 
+        if full_screen {
+            if let Some(redraw) = select_with_mouse(&mut stdout, &mut composer, &key) {
+                if redraw && pending_key.is_none() && !has_pending_input() {
+                    render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
+                }
+                continue;
+            }
+            stdout.clear_selection();
+        }
+
+        let key = if full_screen {
+            match (key, composer.scope.is_some()) {
+                (KeyEvent::ScrollUp, true) => KeyEvent::Up,
+                (KeyEvent::ScrollDown, true) => KeyEvent::Down,
+                (key, false) if scroll_view(&mut stdout, &key) => {
+                    if pending_key.is_none() && !has_pending_input() {
+                        render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
+                    }
+                    continue;
+                }
+                (key, _) => key,
+            }
+        } else {
+            key
+        };
+
+        let mut update = ViewUpdate::Auto;
+        let nav_before = state.current_nav();
+        let mutations_before = state.mutations;
         let outcome = {
             let mut cb = InteractiveCallbacks {
                 engine: &mut engine,
@@ -325,15 +376,17 @@ where
 
         match outcome {
             ComposerOutcome::Continue => {
-                if pending_key.is_none() && !has_pending_input() {
-                    render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
+                if pending_key.is_some() || has_pending_input() {
+                    continue;
                 }
+                update = ViewUpdate::Keep;
             }
             ComposerOutcome::RedrawFull => {
                 renderer.clear(&mut stdout)?;
-                write!(stdout, "\x1b[3J\x1b[2J\x1b[H")?;
-                stdout.flush()?;
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
+                if !full_screen {
+                    write!(stdout, "\x1b[2J\x1b[H")?;
+                }
+                update = ViewUpdate::Keep;
             }
             ComposerOutcome::Exit => {
                 renderer.clear(&mut stdout)?;
@@ -344,7 +397,7 @@ where
                 state.push_nav_before(&NavLocation::Today);
                 state.focus = ReplFocus::Today;
                 composer.set_mode(state.to_composer_mode());
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
+                update = ViewUpdate::Refresh;
             }
             ComposerOutcome::SwitchNotebook(name) => {
                 renderer.clear(&mut stdout)?;
@@ -368,7 +421,6 @@ where
                     }
                 }
                 write!(stdout, "\x1b]133;D\x07")?;
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::ScopeToggleShowCompleted => {
                 let mut cb = InteractiveCallbacks {
@@ -378,7 +430,6 @@ where
                     history: &mut history,
                 };
                 scope::toggle_completed(&mut composer, &mut cb);
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::ScopeDeleteTask { ref_id } => {
                 let mut cb = InteractiveCallbacks {
@@ -390,7 +441,6 @@ where
                 if let Err(err) = scope::delete_task(&mut state, &mut composer, &mut cb, &ref_id) {
                     composer.notice = Some(err.to_string());
                 }
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             outcome @ (ComposerOutcome::ScopeToggleTask { .. }
             | ComposerOutcome::ScopeDeferTask { .. }
@@ -434,7 +484,6 @@ where
                 if let Err(err) = result {
                     composer.notice = Some(err.to_string());
                 }
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::OpenMeeting {
                 path,
@@ -458,7 +507,6 @@ where
                 write!(stdout, "\x1b]133;D\x07")?;
                 composer.set_mode(state.to_composer_mode());
                 suggestions.invalidate();
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::OpenSearchHit(item) => {
                 renderer.clear(&mut stdout)?;
@@ -497,7 +545,6 @@ where
                         history: &mut history,
                     },
                 );
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::EditSearchHit(item) => {
                 let read_res = {
@@ -522,7 +569,6 @@ where
                     }
                     Err(err) => composer.notice = Some(err.to_string()),
                 }
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::EditLast => {
                 let mut cb = InteractiveCallbacks {
@@ -532,9 +578,9 @@ where
                     history: &mut history,
                 };
                 open_inline_edit_last(&mut state, &mut composer, &mut cb);
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::CommitEdit(new_text) => {
+                update = ViewUpdate::Refresh;
                 renderer.clear(&mut stdout)?;
                 write!(stdout, "\x1b]133;C\x07")?;
                 match commit_inline_edit(
@@ -574,17 +620,16 @@ where
                 }
                 suggestions.invalidate();
                 write!(stdout, "\x1b]133;D\x07")?;
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::CancelEdit => {
                 state.pending_edit = None;
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::IndentLast => {
+                update = ViewUpdate::Refresh;
                 indent_last_target(&mut state, &mut engine, &mut init_opt, &mut composer);
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::OutdentFocus => {
+                update = ViewUpdate::Refresh;
                 outdent_current_focus(&mut state, &mut composer);
                 if matches!(state.focus, ReplFocus::Scope(_)) {
                     scope::sync_focus(
@@ -598,9 +643,9 @@ where
                         },
                     );
                 }
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::OpenEditor(draft) => {
+                update = ViewUpdate::Refresh;
                 renderer.clear(&mut stdout)?;
                 state.pending_edit = None;
                 state.edit_cursor = None;
@@ -633,9 +678,9 @@ where
                 } else {
                     composer.set_mode(state.to_composer_mode());
                 }
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::UndoLast => {
+                update = ViewUpdate::Refresh;
                 renderer.clear(&mut stdout)?;
                 let eng = get_or_init(&mut engine, &mut init_opt);
                 match perform_undo(&mut state, eng) {
@@ -676,7 +721,6 @@ where
                         selected,
                     );
                 }
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::NavBack => {
                 renderer.clear(&mut stdout)?;
@@ -699,7 +743,6 @@ where
                         history: &mut history,
                     },
                 );
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::NavForward => {
                 renderer.clear(&mut stdout)?;
@@ -722,9 +765,9 @@ where
                         history: &mut history,
                     },
                 );
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::ForceCapture(text) => {
+                update = ViewUpdate::Captured;
                 renderer.clear(&mut stdout)?;
                 write!(stdout, "\x1b]133;C\x07")?;
                 composer.push_history(&text);
@@ -748,7 +791,6 @@ where
                 {
                     composer.set_mode(state.to_composer_mode());
                 }
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
             ComposerOutcome::Submit(line) => {
                 renderer.clear(&mut stdout)?;
@@ -794,6 +836,7 @@ where
                         | ReplCommand::Clear
                         | ReplCommand::Quit
                 ) && !line.trim().is_empty()
+                    && !full_screen
                 {
                     let meet_indent = state.meeting_indent().map(|d| {
                         if line.trim_start().starts_with('/') {
@@ -805,11 +848,16 @@ where
                     echo_submitted_command(&mut stdout, &line, meet_indent, use_color)?;
                 }
                 let is_unzoom = matches!(parsed, ReplCommand::Unzoom);
+                update = ViewUpdate::for_command(&parsed);
+                let is_web = matches!(parsed, ReplCommand::Web);
                 let is_template_use = matches!(parsed, ReplCommand::TemplateUse(_));
                 let should_quit = match parsed {
                     ReplCommand::Clear => {
-                        write!(stdout, "\x1b[3J\x1b[2J\x1b[H")?;
-                        stdout.flush()?;
+                        if full_screen {
+                            stdout.show(Vec::new(), false);
+                        } else {
+                            write!(stdout, "\x1b[2J\x1b[H")?;
+                        }
                         false
                     }
                     ReplCommand::SearchInteractive => {
@@ -880,10 +928,26 @@ where
                             .map(|e| e.paths().notebook_name.as_str())
                             .or(state.notebook_override.as_deref());
                         let res = ext::run_external_with_context(name, args, ext_home, ext_nb);
+                        if full_screen {
+                            // Its output is on the normal screen; let it be read first.
+                            println!("\npress enter to return to blink");
+                            let _ = io::stdin().read_line(&mut String::new());
+                        }
                         let _ = raw_tty.resume();
                         if let Err(err) = res {
                             writeln!(stdout, "error: {err}")?;
                         }
+                        false
+                    }
+                    #[cfg(feature = "web")]
+                    ReplCommand::Web => {
+                        let eng = get_or_init(&mut engine, &mut init_opt);
+                        composer.notice = Some(match open_web_companion(&mut web_companion, eng) {
+                            Ok(url) => {
+                                format!("opened {url} \u{00b7} stays up until you quit blink")
+                            }
+                            Err(err) => format!("error: could not start the web view: {err}"),
+                        });
                         false
                     }
                     ReplCommand::EditCurrent => {
@@ -1104,7 +1168,7 @@ where
                 if let Some(eng) = engine.as_ref() {
                     composer.set_active_notebook(eng.paths().notebook_name.clone());
                 }
-                let saved_notice = if is_unzoom {
+                let saved_notice = if is_unzoom || is_web {
                     composer.notice.clone()
                 } else {
                     None
@@ -1143,18 +1207,266 @@ where
                 if let Some(notice) = saved_notice {
                     composer.notice = Some(notice);
                 }
-                render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
             }
         }
+
+        let state_nav_changed = nav_before != state.current_nav();
+        let mutated = mutations_before != state.mutations;
+        settle_view(
+            &mut stdout,
+            &mut state,
+            &mut composer,
+            || get_or_init(&mut engine, &mut init_opt),
+            ViewChange {
+                update,
+                navigated: state_nav_changed,
+                mutated,
+            },
+            use_color,
+        )?;
+        render_composer(&mut renderer, &mut stdout, &mut composer, &mut state)?;
     }
 
     Ok(())
 }
 
+/// What a finished command means for the full-screen view.
+#[cfg(any(unix, windows))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewUpdate {
+    /// Longer output becomes the view; a single line is shown as a notice.
+    Auto,
+    /// Output is the view, however short.
+    Show,
+    /// Redraw the place the user is in, which may have changed.
+    Refresh,
+    /// As `Refresh`, reporting where the new note went.
+    Captured,
+    Keep,
+}
+
+#[cfg(any(unix, windows))]
+impl ViewUpdate {
+    fn for_command(cmd: &ReplCommand) -> Self {
+        match cmd {
+            ReplCommand::Clear | ReplCommand::Noop => Self::Keep,
+            ReplCommand::Capture(_) | ReplCommand::Omnibar(_) => Self::Captured,
+            ReplCommand::Search(_)
+            | ReplCommand::Recent { .. }
+            | ReplCommand::Get { .. }
+            | ReplCommand::Backlinks(_)
+            | ReplCommand::Nodes(_)
+            | ReplCommand::TemplateList => Self::Show,
+            ReplCommand::EditCurrent | ReplCommand::EditPage(_) | ReplCommand::Unzoom => {
+                Self::Refresh
+            }
+            other if command_mutates_vault(other) => Self::Refresh,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct ViewChange {
+    update: ViewUpdate,
+    navigated: bool,
+    mutated: bool,
+}
+
+/// Turns what a command wrote into the next full-screen view. Does nothing inline, where
+/// the output is already on the terminal.
+#[cfg(any(unix, windows))]
+fn settle_view<'a>(
+    screen: &mut Screen,
+    state: &mut ReplState,
+    composer: &mut ComposerState,
+    engine: impl FnOnce() -> &'a Blink,
+    change: ViewChange,
+    use_color: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !screen.is_full() {
+        return Ok(());
+    }
+    let output = screen.take_pending();
+    let lines = plain_lines(&output);
+    let failed = lines.len() == 1 && lines[0].starts_with("error:");
+    let at_end = matches!(state.focus, ReplFocus::Today);
+
+    if change.update == ViewUpdate::Keep {
+        return Ok(());
+    }
+    if state.is_in_meeting() {
+        // A meeting reads as a running transcript, so its output adds to the view.
+        if change.navigated {
+            screen.show(output, true);
+        } else {
+            screen.append(&output);
+        }
+        return Ok(());
+    }
+    // Arriving somewhere with nothing but a confirmation: show the place itself.
+    let only_confirmed = change.navigated && lines.len() <= 1;
+    let refresh =
+        only_confirmed || matches!(change.update, ViewUpdate::Refresh | ViewUpdate::Captured);
+    let has_view = !lines.is_empty()
+        && !failed
+        && !only_confirmed
+        && (change.navigated
+            || change.update == ViewUpdate::Show
+            || (lines.len() > 1 && !(refresh && change.mutated)));
+    if has_view {
+        if !change.navigated && matches!(state.focus, ReplFocus::Scope(_)) {
+            // An open panel would cover the output; /back returns to it.
+            state.push_nav_before(&NavLocation::Today);
+            state.focus = ReplFocus::Today;
+            composer.scope = None;
+            composer.set_mode(state.to_composer_mode());
+        }
+        let day = change.navigated || lines[0].starts_with('\u{25c7}');
+        screen.show(output, at_end && day);
+        return Ok(());
+    }
+    if refresh && !failed {
+        let nav = state.current_nav();
+        match nav {
+            // Panels draw themselves over the view.
+            NavLocation::Scope(_) => {}
+            NavLocation::Today => {
+                render_home(screen, state, engine(), None, use_color)?;
+                show_home(screen, use_color)?;
+            }
+            _ => {
+                navigate_to_location(screen, state, engine(), &nav, use_color)?;
+                let content = screen.take_pending();
+                if change.navigated {
+                    screen.show(content, false);
+                } else {
+                    screen.update(content);
+                }
+            }
+        }
+    }
+    if composer.notice.is_none() {
+        composer.notice = if change.update == ViewUpdate::Captured && change.mutated {
+            Some(format!("\u{2713} saved to {}", state.focus_label()))
+        } else {
+            lines.into_iter().next()
+        };
+    }
+    Ok(())
+}
+
+/// Drag to select, release to copy. Returns `None` for keys that are not mouse buttons,
+/// otherwise whether the screen changed.
+#[cfg(any(unix, windows))]
+fn select_with_mouse(
+    screen: &mut Screen,
+    composer: &mut ComposerState,
+    key: &KeyEvent,
+) -> Option<bool> {
+    match *key {
+        KeyEvent::MouseDown(col, row) => screen.start_selection(col, row),
+        KeyEvent::MouseDrag(col, row) => screen.extend_selection(col, row),
+        KeyEvent::MouseUp(col, row) => {
+            screen.extend_selection(col, row);
+            if let Some(text) = screen.selected_text(term_width()) {
+                composer.notice = Some(if clipboard::copy(&text) {
+                    "\u{2713} copied".into()
+                } else {
+                    "sent to your terminal's clipboard".into()
+                });
+            }
+        }
+        _ => return None,
+    }
+    Some(true)
+}
+
+/// Scrolls the full-screen view. Returns false for keys that do not scroll.
+#[cfg(any(unix, windows))]
+fn scroll_view(screen: &mut Screen, key: &KeyEvent) -> bool {
+    match key {
+        KeyEvent::PageUp => screen.scroll_pages(-1),
+        KeyEvent::PageDown => screen.scroll_pages(1),
+        KeyEvent::ScrollUp => screen.scroll_lines(-3),
+        KeyEvent::ScrollDown => screen.scroll_lines(3),
+        _ => return false,
+    }
+    true
+}
+
+/// Shows the rendered home, or a short introduction when there is nothing to list.
+#[cfg(any(unix, windows))]
+fn show_home(screen: &mut Screen, use_color: bool) -> io::Result<()> {
+    let mut content = screen.take_pending();
+    if content.is_empty() {
+        let (dim, reset) = if use_color {
+            ("\x1b[2m", "\x1b[0m")
+        } else {
+            ("", "")
+        };
+        writeln!(content)?;
+        for line in [
+            "Nothing here yet.",
+            "",
+            "Type a thought and press \u{21b5} to save it to today.",
+            "[] buy milk tomorrow    adds a task",
+            "?milk                   searches everything",
+            "/                       shows all commands",
+        ] {
+            writeln!(content, "  {dim}{line}{reset}")?;
+        }
+    }
+    screen.show(content, true);
+    Ok(())
+}
+
+#[cfg(all(feature = "web", any(unix, windows)))]
+struct WebCompanion {
+    server: crate::web::RunningServer,
+    notebook: PathBuf,
+}
+
+/// Opens the browser view of the current notebook, starting its server the first time.
+#[cfg(all(feature = "web", any(unix, windows)))]
+fn open_web_companion(
+    companion: &mut Option<WebCompanion>,
+    eng: &Blink,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let notebook = eng.paths().active_notebook.clone();
+    if let Some(running) = companion.as_ref().filter(|c| c.notebook == notebook) {
+        // The start link works once; after that the browser holds a session cookie.
+        let url = running.server.base_url();
+        open_url_in_browser(&url)?;
+        return Ok(url);
+    }
+    if let Some(old) = companion.take() {
+        old.server.stop();
+    }
+    let home = eng.paths().root.clone();
+    let name = eng.paths().notebook_name.clone();
+    let by_name = AppPaths::from_home_and_notebook(home.clone(), Some(&name))
+        .is_ok_and(|paths| paths.active_notebook == notebook);
+    let server = crate::web::start_server(crate::web::WebConfig {
+        home,
+        notebook: Some(if by_name {
+            name
+        } else {
+            notebook.to_string_lossy().into_owned()
+        }),
+        port: None,
+        open_browser: true,
+    })?;
+    let url = server.base_url();
+    open_url_in_browser(&server.url())?;
+    *companion = Some(WebCompanion { server, notebook });
+    Ok(url)
+}
+
 #[cfg(any(unix, windows))]
 fn render_composer(
     renderer: &mut FrameRenderer,
-    stdout: &mut impl Write,
+    screen: &mut Screen,
     composer: &mut ComposerState,
     state: &mut ReplState,
 ) -> io::Result<()> {
@@ -1170,7 +1482,11 @@ fn render_composer(
     }
     let (cols, rows) = term_size();
     composer.set_terminal_height(rows);
-    renderer.render_with_height(stdout, composer, cols, rows)
+    if screen.is_full() {
+        screen.draw(&renderer.compose(composer, cols, rows), cols, rows)
+    } else {
+        renderer.render_with_height(screen, composer, cols, rows)
+    }
 }
 
 /// Testable line-oriented REPL loop (used when stdin/stdout are piped or in integration tests).
@@ -2132,7 +2448,7 @@ where
         ReplCommand::MeetEnd => {
             if state.is_in_meeting() {
                 pop_meeting_focus(state);
-                writeln!(writer, "\u{2713}")?;
+                writeln!(writer, "\u{2713} meeting ended")?;
             } else {
                 writeln!(writer, "not inside a meeting (use /quit to exit blink)")?;
             }
@@ -2245,11 +2561,21 @@ where
                 writeln!(writer, "error: {err}")?;
             }
         }
+        ReplCommand::Web => {
+            writeln!(writer, "run `blink web` to open this notebook in a browser")?;
+        }
         ReplCommand::Usage(msg) => {
             writeln!(writer, "{msg}")?;
         }
         ReplCommand::Unknown(cmd) => {
-            writeln!(writer, "unknown command \u{00b7} {cmd} (try /help)")?;
+            let known = SLASH_COMMANDS.iter().map(|spec| (spec.name, 0));
+            match blink_core::fuzzy::closest(&cmd.to_lowercase(), known) {
+                Some(name) => writeln!(
+                    writer,
+                    "unknown command \u{00b7} {cmd} (did you mean {name}?)"
+                )?,
+                None => writeln!(writer, "unknown command \u{00b7} {cmd} (try /help)")?,
+            }
         }
     }
     Ok(false)
@@ -2735,47 +3061,67 @@ fn clean_preview_line(line: &str) -> String {
     }
 }
 
+/// The launch view: today's entries, what is scheduled for today, unfinished tasks from
+/// earlier days, and recent notes when today is still empty. Writes nothing if all are empty.
 #[cfg(any(unix, windows))]
-fn render_today_file_preview<W: Write>(
+fn render_home<W: Write>(
     writer: &mut W,
     state: &mut ReplState,
-    today: NaiveDate,
-    path: &Path,
-    text: &str,
+    eng: &Blink,
+    max_items: Option<usize>,
     use_color: bool,
-) -> io::Result<()> {
-    let parsed = parse_entries(text, path);
-    if parsed.is_empty() {
+) -> Result<(), Box<dyn std::error::Error>> {
+    state.refresh_today_label();
+    let today = Local::now().date_naive();
+    let view = eng.open_day(today)?;
+    let carryover = eng.list_rollover_checkboxes(today)?;
+    let recent: Vec<_> = if view.entries.is_empty() {
+        eng.recent(20, 30)?
+            .into_iter()
+            .filter(|hit| {
+                normalize_checkbox_capture(hit.display.trim_start_matches("- ")).is_none()
+            })
+            .take(5)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if view.entries.is_empty()
+        && view.scheduled.is_empty()
+        && carryover.is_empty()
+        && recent.is_empty()
+    {
         return Ok(());
     }
-    let entries = parsed
-        .into_iter()
-        .map(|entry| {
-            let display = entry
-                .body
-                .lines()
-                .next()
-                .map(clean_preview_line)
-                .unwrap_or_default();
-            crate::engine::SearchResult {
-                display,
-                docid: entry.docid,
-                path: path.display().to_string(),
-                line_start: entry.line_start,
-                line_end: entry.line_end,
-                score: 0.0,
-                body: entry.body,
-            }
-        })
-        .collect();
-    let view = DayView {
-        date: today,
-        date_str: today.format("%Y-%m-%d").to_string(),
-        path: path.to_path_buf(),
-        entries,
-        scheduled: Vec::new(),
-    };
-    render_day_view(writer, state, &view, use_color, Some(5))
+    render_day_view(writer, state, &view, use_color, max_items)?;
+    if !carryover.is_empty() {
+        render_rollover_summary(writer, state, &carryover, today, false, use_color)?;
+    }
+    if !recent.is_empty() {
+        let (dim, bold, reset) = if use_color {
+            ("\x1b[2m", "\x1b[1m", "\x1b[0m")
+        } else {
+            ("", "", "")
+        };
+        writeln!(
+            writer,
+            "  {bold}Recent{reset}  {dim}/notes to browse{reset}"
+        )?;
+        for hit in recent {
+            state.last_docids.push(hit.docid.clone());
+            let day = Path::new(&hit.path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("");
+            writeln!(
+                writer,
+                "  [{}] {}  {dim}{day}{reset}",
+                state.last_docids.len(),
+                clean_preview_line(&hit.display)
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(any(unix, windows))]

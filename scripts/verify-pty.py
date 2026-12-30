@@ -35,13 +35,13 @@ def strip_ansi(text: str) -> str:
 
 
 class PtySession:
-    def __init__(self, binary: str, env: dict[str, str], rows: int = 30, cols: int = 100) -> None:
+    def __init__(self, binary: str, env: dict[str, str], rows: int = 30, cols: int = 100, args: list[str] | None = None) -> None:
         self.master_fd, slave_fd = pty.openpty()
         self.proc = None
         try:
             fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
             self.proc = subprocess.Popen(
-                [binary],
+                [binary, *(args or [])],
                 stdin=slave_fd,
                 stdout=slave_fd,
                 stderr=slave_fd,
@@ -194,7 +194,7 @@ def find_forbidden_non_md_files(notebook_dir: str) -> list[str]:
     return bad
 
 
-def run_journeys(binary: str) -> dict:
+def run_journeys(binary: str, inline: bool) -> dict:
     temp_root = tempfile.mkdtemp(prefix="blink-pty-audit-")
     home_dir = os.path.join(temp_root, "home")
     cache_dir = os.path.join(temp_root, "cache")
@@ -221,7 +221,8 @@ def run_journeys(binary: str) -> dict:
     env.pop("VISUAL", None)
 
     scenarios: list[dict] = []
-    session = PtySession(binary, env)
+    env.pop("BLINK_INLINE", None)
+    session = PtySession(binary, env, args=["--inline"] if inline else [])
     try:
         t0 = time.monotonic()
         session.wait_for(["today ·"], timeout_s=5.0, label="initial composer")
@@ -302,6 +303,10 @@ def run_journeys(binary: str) -> dict:
         session.send("/quit\r")
         exit_code = session.wait_exit(timeout_s=5.0)
         assert exit_code == 0, f"Expected exit code 0 on /quit, got {exit_code}"
+        entered, left = session.raw_log.count("\x1b[?1049h"), session.raw_log.count("\x1b[?1049l")
+        expected = (0, 0) if inline else (1, 1)
+        assert (entered, left) == expected, f"Alternate screen enter/leave was {(entered, left)}, expected {expected}"
+        assert "\x1b[3J" not in session.raw_log, "Terminal scrollback must never be erased"
         scenarios.append({"name": "notebooks_dashboard_and_switch", "ok": True, "ms": round((time.monotonic() - t4) * 1000)})
 
         t5 = time.monotonic()
@@ -333,6 +338,91 @@ def run_journeys(binary: str) -> dict:
         shutil.rmtree(temp_root, ignore_errors=True)
 
 
+CURSOR_RE = re.compile(r"\x1b\[(\d+);\d+H\x1b\[\?25h")
+
+
+def run_full_screen_journey(binary: str) -> dict:
+    """Open tasks show at launch, and the input line never moves."""
+    t0 = time.monotonic()
+    temp_root = tempfile.mkdtemp(prefix="blink-pty-full-")
+    active_dir = os.path.join(temp_root, "home", "notebooks", "active")
+    os.makedirs(active_dir)
+    today = datetime.date.today()
+    yesterday = today - datetime.timedelta(days=1)
+    with open(os.path.join(active_dir, f"{yesterday.isoformat()}.md"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "- 09:10 chose postgres over dynamo for billing\n"
+            "- [ ] send contract\n"
+            f"- [ ] book flights [[{today.isoformat()}]]\n"
+        )
+    env = {
+        **os.environ,
+        "BLINK_HOME": os.path.join(temp_root, "home"),
+        "BLINK_CACHE_DIR": os.path.join(temp_root, "cache"),
+        "TERM": "xterm-256color",
+    }
+    env.pop("BLINK_NOTEBOOK", None)
+    env.pop("BLINK_INLINE", None)
+    # Stand-in clipboard tools, so a run never touches the real clipboard.
+    bin_dir = os.path.join(temp_root, "bin")
+    copied = os.path.join(temp_root, "copied.txt")
+    os.makedirs(bin_dir)
+    for tool in ("pbcopy", "wl-copy", "xclip"):
+        path = os.path.join(bin_dir, tool)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(f'#!/bin/sh\ncat > "{copied}"\n')
+        os.chmod(path, 0o755)
+    env["PATH"] = bin_dir + os.pathsep + env["PATH"]
+    env.setdefault("DISPLAY", ":0")
+    session = PtySession(binary, env)
+    try:
+        session.wait_for(
+            ["Scheduled (1)", "book flights", "Carryover (1)", "send contract", "Recent"],
+            label="open tasks at launch",
+        )
+        raw_from = len(session.raw_log)
+        for keys, expected in [
+            ("/", "/today"),
+            ("ta", "/tasks"),
+            ("\x15", "/ commands"),
+            ("?billing postgres", "chose postgres over dynamo"),
+            ("\x15", "/ commands"),
+            ("?postgers", "chose postgres over dynamo"),
+            ("\x15", "/ commands"),
+            ("/tdoay\r", "did you mean /today?"),
+            ("a new thought\r", "saved to today"),
+            ("/tasks\r", "esc exit"),
+            ("/help\r", "natural gestures"),
+            ("/back\r", "esc exit"),
+            ("\x1b", "/ commands"),
+        ]:
+            pos = session.mark()
+            session.send(keys)
+            session.wait_for([expected], start_pos=pos, label=f"after {keys!r}")
+        pos = session.mark()
+        session.send("/today\r")
+        session.wait_for(["a new thought"], start_pos=pos, label="today before selecting")
+        row = max(int(m) for m in re.findall(r"\x1b\[(\d+);1H(?:(?!\x1b\[\d+;1H).)*?a new thought", session.raw_log))
+        pos = session.mark()
+        session.send(f"\x1b[<0;1;{row}M\x1b[<32;40;{row}M\x1b[<32;90;{row}M\x1b[<0;90;{row}m")
+        session.wait_for(["copied"], start_pos=pos, label="drag to copy")
+        with open(copied, encoding="utf-8") as fh:
+            assert "a new thought" in fh.read(), "Dragging must copy the selected text"
+        assert "\x1b]52;c;" in session.raw_log, "Copy must also reach the terminal's clipboard"
+
+        rows = set(CURSOR_RE.findall(session.raw_log[raw_from:]))
+        assert rows == {"28"}, f"Input line moved between rows {sorted(rows)}"
+
+        pos = session.mark()
+        os.kill(session.proc.pid, 15)
+        session.wait_exit()
+        assert "\x1b[?1049l" in session.raw_log, "SIGTERM must leave the alternate screen"
+        return {"name": "full_screen_home_and_fixed_input", "ok": True, "ms": round((time.monotonic() - t0) * 1000)}
+    finally:
+        session.close()
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+
 def write_report(report_path: str, payload: dict) -> None:
     parent = os.path.dirname(os.path.abspath(report_path))
     if parent:
@@ -350,7 +440,10 @@ def main() -> int:
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     try:
         binary = resolve_binary(repo_root, args.binary)
-        result = run_journeys(binary)
+        result = run_journeys(binary, inline=False)
+        inline_result = run_journeys(binary, inline=True)
+        result["scenarios"] += [{**s, "name": f"inline_{s['name']}"} for s in inline_result["scenarios"]]
+        result["scenarios"].append(run_full_screen_journey(binary))
     except Exception as exc:
         err_payload = {"ok": False, "error": str(exc)}
         if args.report:

@@ -32,11 +32,11 @@ npx @clype/blink "quick note"
 ## Quick Start
 
 ```bash
-blink                                  # open interactive notebook (›)
+blink                                  # open your notebook full screen
 blink "deploy pipeline tomorrow"       # one-shot quick note capture
 echo "multi-line idea" | blink         # capture from stdin
 blink todo "review PR next week #p1"   # add a scheduled task
-blink search kubernetes                # instant offline search
+blink search billing postgres          # finds notes with all these words, in any order
 blink web                              # open local browser companion UI (alias: serve)
 blink meet "Sprint Sync"               # start a meeting capture session
 blink open "Sprint Sync"               # open top match in $VISUAL / $EDITOR
@@ -49,9 +49,15 @@ blink help advanced                    # reindex, doctor, bench, extensions
 
 ## Interactive Terminal UI (`blink`)
 
-Run `blink` on a TTY and start typing:
+Run `blink` in a terminal. It opens full screen on today: your entries, tasks due today, unfinished tasks from earlier days, and recent notes when today is still empty. The input line stays at the bottom; views replace each other above it.
 
-- **Just type** — captures a timestamped note (with live natural-date recognition) into your active focus (`Today`, `[[Page]]`, zoomed block, or `/meet`), or searches live with `?` (or `Ctrl+R`).
+- **Scroll** with `PgUp` / `PgDn` or the mouse wheel.
+- **Copy** by dragging over text; it is on your clipboard when you let go.
+- **Prefer it in your shell?** `blink --inline`, or `export BLINK_INLINE=1` to make that the default. Output then stays in your terminal's own scrollback.
+
+Then start typing:
+
+- **Just type** — captures a timestamped note (with live natural-date recognition) into your active focus (`Today`, `[[Page]]`, zoomed block, or `/meet`), or searches live with `?` (or `Ctrl+R`). Misspelled searches fall back to the closest words in your notes.
 - **`/page [name]`** — live auto-suggest picker for existing pages (with `Tab` completion and `Enter` to open or create).
 - **`/today [all]`** — jump to Today's full entries and scheduled/carryover tasks (shows up to 10 carryover items by default; `/today all` shows every carryover task without truncation).
 - **`/nb` (or `/notebooks`, `/settings`)** — settings & multi-notebook dashboard showing your home directory, cache path, active notebook, indexed entry count, and every available notebook; filter, create, or switch notebooks live with `/nb <name>`.
@@ -59,6 +65,7 @@ Run `blink` on a TTY and start typing:
 - **`Tab` / `Shift+Tab` on an empty prompt** — nest bullets under the last entry or step back out (`Shift+Enter` or trailing `\` creates multi-line nested blocks).
 - **`Esc Esc` or `/undo` / `/redo`** — uniform undo and redo across daily notes, pages, and `/meet` sessions.
 - **`/connect [[Page]]` or `/connect #[Tag]`** — attach a page link or multi-word tag to your last capture (or `/connect u1` to link an unlinked mention).
+- **`/web`** — open the current notebook in your browser; it stays available until you quit Blink.
 - **`Ctrl+G`** — hand off the current draft or focused page to `$VISUAL` / `$EDITOR`.
 
 ## Links, Tags, Priorities & Natural Dates
@@ -156,6 +163,14 @@ Use quoted text or `blink ++ <words>` when calling Blink from global hotkey scri
 ```bash
 blink "buy milk"
 blink ++ buy milk
+```
+
+Quoted text is saved (`✓ saved`); unquoted words search. Wrap a search in quotes inside quotes to match an exact phrase: `blink search '"buy milk"'`.
+
+**zsh** treats an unquoted `?` or `*` as a file pattern and stops with `no matches found` before Blink runs. To type them freely, add this to `~/.zshrc`:
+
+```bash
+alias blink='noglob blink'
 ```
 
 ## Local Browser Companion (`blink web`)

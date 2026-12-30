@@ -832,6 +832,11 @@ impl SqliteIndex {
         })
     }
 
+    /// Words used in the notes, for spelling suggestions.
+    pub fn vocabulary(&self, reader: &dyn ReadPort) -> Result<Vec<(String, u64)>, IndexError> {
+        self.with_synced_store(reader, |store| Ok(store.vocabulary()?))
+    }
+
     pub fn recall_linked_for_query(
         &self,
         reader: &dyn ReadPort,
@@ -1612,12 +1617,25 @@ mod tests {
     use crate::store::apply_frecency;
 
     #[test]
-    fn sanitize_phrase() {
+    fn sanitize_words_and_phrases() {
+        let both = "((\"b\" OR \"b\"*) AND (\"a\" OR \"a\"*))";
         assert_eq!(
-            sanitize_fts_query("hello world"),
-            "(\"hello world\" OR \"hello world\"*)"
+            sanitize_fts_query("b a"),
+            format!("(\"b a\" OR \"b a\"*) OR {both}")
+        );
+        assert_eq!(
+            sanitize_fts_query("b & a"),
+            format!("(\"b & a\" OR \"b & a\"*) OR {both}")
+        );
+        assert_eq!(sanitize_fts_query("\"b a\""), "\"b a\"");
+        assert_eq!(sanitize_fts_query("b"), "(\"b\" OR \"b\"*)");
+        // Quotes around separate terms are not one phrase.
+        assert_eq!(
+            sanitize_fts_query("\"b\" OR \"a\""),
+            "\"\"\"b\"\"\" OR \"\"\"a\"\"\""
         );
         assert_eq!(sanitize_fts_query("foo/"), "\"foo/\"");
+        assert_eq!(sanitize_fts_query(""), "\"\"");
     }
 
     #[test]
